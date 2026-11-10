@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List, Generator
 
 from core.memory import MemoryCore, SemanticMemory
+from core.command_normalizer import match_open_app_command, resolve_app_target, strip_command_prefixes
 from core.research import HardenedResearchEngine
 from core.scheduler import ReminderEngine
 from core.dispatcher import SafeOSDispatcher
@@ -47,6 +48,14 @@ from core.mcp_client import LibraMCPClient
 from tools.chrome_agent import ChromeProfileManager
 from tools.gui_control import GUIControlAgent
 from core.vram_governor import get_vram_governor
+
+
+def _should_fast_path_open_app(text: str, known_apps: Dict[str, Any] | Any) -> Optional[str]:
+    # fast path: anchored start-of-command only; see core/command_normalizer.py
+    target = match_open_app_command(text)
+    if not target:
+        return None
+    return resolve_app_target(target, known_apps)
 
 
 def condense_spelling(text: str) -> str:
@@ -1981,12 +1990,26 @@ class LocalLLM:
         # -------------------------------------------------------------
         # 8.2 APP CONTROL (Dynamic Game Discovery + Static Allowlist)
         # -------------------------------------------------------------
+        # fast path: anchored start-of-command only; see core/command_normalizer.py
+        known_apps_llm = {app: app for app in getattr(self.dispatcher, "ALLOWLIST", set())}
+        known_apps_llm["chrome"] = "chrome"
+        known_apps_llm["google chrome"] = "chrome"
+        disc = getattr(self.dispatcher, "discovery", None)
+        if disc and hasattr(disc, "ACRONYM_MAP"):
+            for k in disc.ACRONYM_MAP:
+                if k not in known_apps_llm:
+                    known_apps_llm[k] = k
+
+        matched_target = _should_fast_path_open_app(cmd_query or prompt, known_apps_llm)
         open_app_match = (
             re.search(r"^(?:please\s+)?(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", cmd_query)
-            or re.search(r"\b(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", cmd_query)
             or re.search(r"^(?:please\s+)?(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", q_lower)
         )
-        if open_app_match:
+        raw_app = ""
+        if matched_target:
+            raw_app = matched_target
+            open_app_match = True
+        elif open_app_match:
             raw_app = open_app_match.group(1).strip()
             # Strip trailing conversational politeness / suffixes (e.g. ", can you", "for me", "please", "now")
             raw_app = re.sub(
@@ -1996,6 +2019,7 @@ class LocalLLM:
                 flags=re.IGNORECASE,
             ).strip().rstrip(".?!")
 
+        if open_app_match:
             # ABSOLUTE SAFETY GUARD: If raw_app contains security scan keywords, delegate to virus scanner!
             if any(w in raw_app.lower() for w in ["security scan", "virus scan", "malware scan", "scan for viruses", "scan on", "scan for", "security test"]):
                 open_app_match = False
