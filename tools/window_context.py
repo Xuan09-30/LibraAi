@@ -85,6 +85,57 @@ APP_FRIENDLY_NAMES = {
     "explorer.exe": ("File Explorer", "system"),
 }
 
+NON_GAME_EXECUTABLES: frozenset[str] = frozenset({
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "code.exe",
+    "notepad.exe",
+})
+
+
+def _is_known_non_game_exe(exe_name: Optional[str]) -> bool:
+    if not exe_name:
+        return False
+    clean = os.path.basename(str(exe_name)).lower().strip()
+    return clean in NON_GAME_EXECUTABLES
+
+
+def classify_app_category(exe_name: Optional[str], window_title: Optional[str]) -> str:
+    clean_exe = os.path.basename(str(exe_name)).lower().strip() if exe_name else ""
+    title = (window_title or "").strip()
+    title_lower = title.lower()
+
+    category = "general"
+    if clean_exe in APP_FRIENDLY_NAMES:
+        category = APP_FRIENDLY_NAMES[clean_exe][1]
+
+    if category == "general":
+        if "visual studio code" in title_lower or "cursor" in title_lower or "pycharm" in title_lower:
+            category = "ide"
+        elif any(b in title_lower for b in ["google chrome", "microsoft edge", "mozilla firefox", "brave", "opera"]):
+            category = "browser"
+        elif any(t in title_lower for t in ["powershell", "command prompt", "windows terminal"]):
+            category = "terminal"
+        elif (
+            (
+                any(g in title_lower for g in [
+                    "overwatch", "valorant", "counter-strike", "apex legends", "league of legends",
+                    "dota", "fortnite", "palworld", "roblox", "stardew valley", "genshin impact",
+                    "minecraft", "honkai", "star rail", "zenless", "elden ring", "helldivers",
+                    "cyberpunk", "warframe", "destiny", "pubg", "rainbow six"
+                ])
+                or clean_exe.endswith("-shipping.exe")
+                or "game" in clean_exe
+            )
+            and not _is_known_non_game_exe(exe_name)
+        ):
+            category = "game"
+
+    return category
+
 
 IGNORE_PROCESSES = {
     "python.exe", "pythonw.exe", "libra.exe", "TextInputHost.exe",
@@ -441,11 +492,11 @@ class ActiveWindowEngine:
                     proc_name = _get_safe_process_name(info["pid"])
                     if proc_name:
                         info["process_name"] = proc_name
-                        proc_lower = proc_name.lower()
+                        proc_lower = os.path.basename(proc_name).lower().strip()
                         if proc_lower in APP_FRIENDLY_NAMES:
                             info["app_label"], info["app_category"] = APP_FRIENDLY_NAMES[proc_lower]
                         else:
-                            info["app_label"] = os.path.splitext(proc_name)[0].replace("_", " ").title()
+                            info["app_label"] = os.path.splitext(proc_lower)[0].replace("_", " ").title()
                         # Anti-Cheat Safe Mode: NEVER call proc.memory_info() (OpenProcess) on game or anti-cheat processes
                         if info["app_category"] not in ("game", "anticheat") and proc_lower not in ANTI_CHEAT_PROCESSES and PSUTIL_AVAILABLE:
                             try:
@@ -465,39 +516,38 @@ class ActiveWindowEngine:
     def _enrich_parsed_metadata(self, info: Dict[str, Any]):
         """Parses IDE active file/project or Browser tab title from window_title."""
         title = (info.get("window_title") or "").strip()
-        proc_lower = (info.get("process_name") or "").lower()
+        raw_proc = info.get("process_name") or ""
+        proc_lower = os.path.basename(str(raw_proc)).lower().strip() if raw_proc else ""
 
-        if proc_lower in APP_FRIENDLY_NAMES and info.get("app_category", "general") == "general":
-            info["app_label"], info["app_category"] = APP_FRIENDLY_NAMES[proc_lower]
+        if proc_lower in APP_FRIENDLY_NAMES:
+            friendly_label, friendly_cat = APP_FRIENDLY_NAMES[proc_lower]
+            if not info.get("app_label") or info.get("app_label") == "Desktop":
+                info["app_label"] = friendly_label
+            if info.get("app_category", "general") == "general":
+                info["app_category"] = friendly_cat
 
+        if info.get("app_category") not in ("assistant",):
+            info["app_category"] = classify_app_category(raw_proc, title)
         category = info.get("app_category", "general")
 
-        # Also infer category from window title if process name wasn't matched
+        # Also infer label from window title if process name wasn't matched
         title_lower = title.lower()
-        if category == "general":
-            if "visual studio code" in title_lower or "cursor" in title_lower or "pycharm" in title_lower:
-                category = "ide"
-                info["app_category"] = "ide"
-                if "visual studio code" in title_lower:
-                    info["app_label"] = "VS Code"
-            elif any(b in title_lower for b in ["google chrome", "microsoft edge", "mozilla firefox", "brave"]):
-                category = "browser"
-                info["app_category"] = "browser"
+        generic_labels = {
+            "", "desktop", "unknown", "unknown client",
+            os.path.splitext(proc_lower)[0].replace("_", " ").title().lower() if proc_lower else "",
+        }
+        curr_label_low = (info.get("app_label") or "").strip().lower()
+        if curr_label_low in generic_labels:
+            if category == "ide" and "visual studio code" in title_lower:
+                info["app_label"] = "VS Code"
+            elif category == "browser":
                 if "google chrome" in title_lower:
                     info["app_label"] = "Google Chrome"
                 elif "microsoft edge" in title_lower:
                     info["app_label"] = "Microsoft Edge"
-            elif any(t in title_lower for t in ["powershell", "command prompt", "windows terminal"]):
-                category = "terminal"
-                info["app_category"] = "terminal"
+            elif category == "terminal":
                 info["app_label"] = "Terminal"
-            elif (
-                any(g in title_lower for g in ["overwatch", "valorant", "counter-strike", "apex legends", "league of legends", "dota", "fortnite", "palworld", "roblox", "stardew valley", "genshin impact", "minecraft", "honkai", "star rail", "zenless", "elden ring", "helldivers", "cyberpunk", "warframe", "destiny", "pubg", "rainbow six"])
-                or proc_lower.endswith("-shipping.exe")
-                or "game" in proc_lower
-            ):
-                category = "game"
-                info["app_category"] = "game"
+            elif category == "game":
                 for g_cand in ["overwatch", "valorant", "apex legends", "counter-strike", "league of legends", "dota", "fortnite", "palworld", "roblox", "minecraft", "genshin impact", "elden ring", "cyberpunk"]:
                     if g_cand in title_lower:
                         info["app_label"] = g_cand.title()
