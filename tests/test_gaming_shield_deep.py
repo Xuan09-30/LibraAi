@@ -62,29 +62,23 @@ def test_gaming_shield_consecutive_hit_verification():
 
 
 def test_gaming_shield_post_stt_address_filter():
-    def gaming_shield_filter(user_text: str, is_game_active: bool, in_followup: bool) -> bool:
-        """Simulates the Gaming Shield post-STT check in gui.py."""
-        if is_game_active and not in_followup:
-            text_lower = user_text.lower()
-            has_wake_address = bool(re.search(r"\b(?:hey\s+)?libra\b", text_lower)) or "libra" in text_lower
-            return has_wake_address
-        return True
-
     # In-game ambient chatter / callouts -> MUST BE DISCARDED (return False)
-    assert not gaming_shield_filter("push B site", is_game_active=True, in_followup=False)
-    assert not gaming_shield_filter("can you drop me a heal", is_game_active=True, in_followup=False)
-    assert not gaming_shield_filter("bro look at my ping", is_game_active=True, in_followup=False)
-    assert not gaming_shield_filter("nice shot man", is_game_active=True, in_followup=False)
-    assert not gaming_shield_filter("lib", is_game_active=True, in_followup=False)
+    assert not WakeWordBooster.verify_post_stt_wake_address("push B site", is_game_active=True, in_followup_mode=False)
+    assert not WakeWordBooster.verify_post_stt_wake_address("can you drop me a heal", is_game_active=True, in_followup_mode=False)
+    assert not WakeWordBooster.verify_post_stt_wake_address("bro look at my ping", is_game_active=True, in_followup_mode=False)
+    assert not WakeWordBooster.verify_post_stt_wake_address("nice shot man", is_game_active=True, in_followup_mode=False)
+    assert not WakeWordBooster.verify_post_stt_wake_address("lib", is_game_active=True, in_followup_mode=False)
 
     # Genuine user commands addressing Libra in-game -> MUST BE ALLOWED (return True)
-    assert gaming_shield_filter("Hey Libra what time is it", is_game_active=True, in_followup=False)
-    assert gaming_shield_filter("Libra set a timer for 10 minutes", is_game_active=True, in_followup=False)
-    assert gaming_shield_filter("libra lower volume", is_game_active=True, in_followup=False)
-    assert gaming_shield_filter("hey libra", is_game_active=True, in_followup=False)
+    assert WakeWordBooster.verify_post_stt_wake_address("Hey Libra what time is it", is_game_active=True, in_followup_mode=False)
+    assert WakeWordBooster.verify_post_stt_wake_address("Libra set a timer for 10 minutes", is_game_active=True, in_followup_mode=False)
+    assert WakeWordBooster.verify_post_stt_wake_address("libra lower volume", is_game_active=True, in_followup_mode=False)
+    assert WakeWordBooster.verify_post_stt_wake_address("hey libra", is_game_active=True, in_followup_mode=False)
 
-    # When NOT in game -> all spoken inputs pass through
-    assert gaming_shield_filter("what is the weather today", is_game_active=False, in_followup=False)
+    # When NOT in game -> wake-word check ALSO applies outside follow-up mode!
+    assert not WakeWordBooster.verify_post_stt_wake_address("what is the weather today", is_game_active=False, in_followup_mode=False)
+    assert WakeWordBooster.verify_post_stt_wake_address("Hey Libra what is the weather today", is_game_active=False, in_followup_mode=False)
+    assert WakeWordBooster.verify_post_stt_wake_address("what is the weather today", is_game_active=False, in_followup_mode=True)
 
 
 def test_game_process_recognition():

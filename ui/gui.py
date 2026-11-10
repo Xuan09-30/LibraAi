@@ -150,7 +150,17 @@ from core.code_reloader import CodeReloader
 from core.version import LIBRA_VERSION, get_full_version_string
 from ui.spotlight_bar import SpotlightBar
 from ui.memory_vault_widget import MemoryVaultWidget
+from typing import Optional, Any, Mapping, Dict
 from core.dictation import get_dictation_controller
+from core.command_normalizer import match_open_app_command, resolve_app_target, strip_command_prefixes
+
+
+def _should_fast_path_open_app(text: str, known_apps: Mapping[str, Any] | Any) -> Optional[str]:
+    # fast path: anchored start-of-command only; see core/command_normalizer.py
+    target = match_open_app_command(text)
+    if not target:
+        return None
+    return resolve_app_target(target, known_apps)
 
 warnings.filterwarnings("ignore")
 
@@ -635,9 +645,12 @@ class VoiceAssistantWorker(QThread):
                     break
 
             user_text = None
+            from_text_input = False
             if not self.text_input_queue.empty():
                 try:
                     user_text = self.text_input_queue.get_nowait()
+                    if user_text:
+                        from_text_input = True
                 except queue.Empty:
                     user_text = None
 
@@ -695,6 +708,7 @@ class VoiceAssistantWorker(QThread):
                             except queue.Empty:
                                 user_text = None
                             if user_text:
+                                from_text_input = True
                                 break
 
                         # Dynamic 1.0s game detection poll during standby listening
@@ -849,6 +863,7 @@ class VoiceAssistantWorker(QThread):
                             except queue.Empty:
                                 user_text = None
                             if user_text:
+                                from_text_input = True
                                 break
 
                         now = time.time()
@@ -904,19 +919,26 @@ class VoiceAssistantWorker(QThread):
                 self.status_changed.emit("Ready")
                 continue
 
-            # Gaming Shield Post-STT Verification:
-            # When gaming, verify that the transcription actually addressed "Libra"
-            # to filter out ambient teammate/Discord callouts or conversational chatter.
-            if is_game_active and not in_followup_mode:
-                text_lower = user_text.lower()
-                has_wake_address = bool(re.search(r"\b(?:hey\s+)?libra\b", text_lower)) or "libra" in text_lower
-                if not has_wake_address:
+            # Universal Post-STT Wake-Word / Explicit-Address Verification:
+            # Always verify that spoken audio explicitly addressed "Libra" unless in an active
+            # desktop follow-up conversation (gaming mode additionally raises pre-STT threshold
+            # and strictly forbids follow-up bypass).
+            if not ww_booster.verify_post_stt_wake_address(
+                user_text,
+                is_game_active=is_game_active,
+                in_followup_mode=in_followup_mode,
+                from_text_input=from_text_input,
+            ):
+                if is_game_active:
                     print(f"[Gaming Shield] Discarded ambient in-game chatter: '{user_text}'. (Wake word 'Libra' not verified)")
                     self.log_received.emit("SYSTEM", f"Gaming Shield: Suppressed in-game chatter '{user_text}'.")
-                    ww_booster.clear_followup_window()
-                    in_followup_mode = False
-                    self.status_changed.emit("Ready")
-                    continue
+                else:
+                    print(f"[WakeWord Gate] Discarded unaddressed ambient audio: '{user_text}'. (Wake word 'Libra' not verified)")
+                    self.log_received.emit("SYSTEM", f"WakeWord Gate: Suppressed unaddressed ambient audio '{user_text}'.")
+                ww_booster.clear_followup_window()
+                in_followup_mode = False
+                self.status_changed.emit("Ready")
+                continue
 
             print(f"[Captured Input]: {user_text}")
             self.log_received.emit("USER", user_text)
@@ -935,7 +957,7 @@ class VoiceAssistantWorker(QThread):
 
             # Direct Voice Window Commands (e.g. "show yourself", "come out", "hide yourself")
             clean_cmd = re.sub(r"[^a-zA-Z\s]", " ", user_text).strip().lower()
-            clean_cmd_stripped = re.sub(r"^(?:hey\s+libra|libra|please)\s+", "", clean_cmd).strip().lower()
+            clean_cmd_stripped = strip_command_prefixes(clean_cmd)
 
             SHOW_PHRASES = {
                 "show yourself", "show interface", "open interface", "come out",
@@ -976,6 +998,19 @@ class VoiceAssistantWorker(QThread):
                 in_followup_mode = False
                 self.status_changed.emit("Ready")
                 continue
+
+            # fast path: anchored start-of-command only; see core/command_normalizer.py
+            gui_known_apps = {}
+            if hasattr(llm, "dispatcher") and llm.dispatcher:
+                gui_known_apps = {app: app for app in getattr(llm.dispatcher, "ALLOWLIST", set())}
+                gui_known_apps["chrome"] = "chrome"
+                gui_known_apps["google chrome"] = "chrome"
+                disc = getattr(llm.dispatcher, "discovery", None)
+                if disc and hasattr(disc, "ACRONYM_MAP"):
+                    for k in disc.ACRONYM_MAP:
+                        if k not in gui_known_apps:
+                            gui_known_apps[k] = k
+            fast_app_target = _should_fast_path_open_app(user_text, gui_known_apps)
 
             # STATE 4: REASON & EXECUTE VIA LLM CORE
             self.status_changed.emit("Thinking...")
