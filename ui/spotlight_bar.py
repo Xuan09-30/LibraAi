@@ -209,6 +209,13 @@ class SpotlightBar(QWidget):
         self.setFixedWidth(720)
 
         self.init_ui()
+        if sys.platform == "win32" and not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                hwnd = int(self.winId())
+                if hwnd:
+                    ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+            except Exception:
+                pass
 
         # Wire global hotkey
         self.hotkey_thread = GlobalHotkeyThread(self)

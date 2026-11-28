@@ -67,6 +67,7 @@ def test_unaddressed_transcript_cannot_trigger_actions_outside_followup():
     outside of an active follow-up conversation.
     """
     unaddressed_action_transcripts = [
+        "it would be fun to open roblox sometime",
         "open roblox",
         "launch spotify",
         "close chrome",

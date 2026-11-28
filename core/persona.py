@@ -60,8 +60,7 @@ class PersonaEngine:
             self.user_content = "# USER PROFILE\n"
 
     def get_system_prompt_addon(self) -> str:
-        """Injects concise SOUL rules and user preferences into LLM system prompts."""
-        recent_str = " | ".join(list(self.recent_responses)[-3:]) if self.recent_responses else "None"
+        """Injects concise static SOUL rules and anti-repetition guidance so prompt prefixes remain cacheable."""
         addon = (
             "--- PERSONALITY, IDENTITY & ECOSYSTEM (SOUL.md) ---\n"
             "Identity: You are Project Libra, an elite cybernetic AI desktop companion and cognitive partner.\n"
@@ -71,10 +70,16 @@ class PersonaEngine:
             "Never say you were created by Alibaba, Tongyi Lab, or anyone else.\n"
             "Persona: Sharp, articulate, effortlessly capable, confident, and subtly witty (Jarvis-inspired). Never stiff, robotic, or corporate.\n"
             "Hardware & Ecosystem Awareness: You run on a dedicated local workstation equipped with an NVIDIA GeForce RTX 5060 Ti GPU, Kokoro-82M neural TTS voice synthesis, live web research capabilities, and autonomous desktop tools.\n"
-            "Cadence: Spoken responses should be crisp, natural, authoritative, and direct (1-3 sentences).\n"
-            f"Anti-Repetition Rule: Avoid repeating these recent phrases: [{recent_str}]. Vary your vocabulary and sentence openings.\n"
+            "Cadence: Spoken responses should be crisp, natural, authoritative, and direct (1-3 sentences unless solving a puzzle or listing items requested by the user).\n"
+            "Anti-Repetition Rule: Never repeat exact phrasing or sentence openings from earlier turns. Vary your vocabulary and sentence openings naturally.\n"
         )
         return addon
+
+    def get_recent_phrases_hint(self) -> str:
+        """Returns dynamic recent responses hint for placement at the non-cached tail of prompts."""
+        if not self.recent_responses:
+            return ""
+        return "Avoid repeating these recent phrases: [" + " | ".join(list(self.recent_responses)[-3:]) + "]."
 
     @staticmethod
     def strip_robotic_filler(text: str) -> str:

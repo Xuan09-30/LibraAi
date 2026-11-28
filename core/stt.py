@@ -120,27 +120,42 @@ class SpeechToText:
             if self.use_faster:
                 segments, info = self.model.transcribe(
                     audio_np,
-                    beam_size=1,
+                    beam_size=2,
                     language="en",
                     condition_on_previous_text=False,
                     temperature=0.0,
                     initial_prompt=self.initial_prompt,
-                    vad_filter=True
+                    vad_filter=True,
+                    vad_parameters={
+                        "min_silence_duration_ms": 900,
+                        "speech_pad_ms": 300,
+                        "threshold": 0.35,
+                    },
                 )
                 seg_list = list(segments)
 
-                # Set no_speech_prob on info if not natively present
-                if not hasattr(info, "no_speech_prob"):
-                    if not seg_list:
+                # Filter per-segment instead of letting a single pause discard an entire long utterance
+                if hasattr(info, "no_speech_prob"):
+                    if info.no_speech_prob > 0.60:
+                        return ""
+                    kept_segments = seg_list
+                else:
+                    kept_segments = [
+                        s for s in seg_list
+                        if not (
+                            getattr(s, "no_speech_prob", 0.0) > 0.72
+                            and getattr(s, "avg_logprob", -0.3) < -1.0
+                        )
+                    ]
+                    if not kept_segments:
                         info.no_speech_prob = 1.0
-                    else:
-                        info.no_speech_prob = max((getattr(s, "no_speech_prob", 0.0) for s in seg_list), default=0.0)
+                        return ""
+                    info.no_speech_prob = min(
+                        (getattr(s, "no_speech_prob", 0.0) for s in kept_segments),
+                        default=0.0,
+                    )
 
-                # Filter out hallucinations: if info.no_speech_prob > 0.60, return an empty string ""
-                if info.no_speech_prob > 0.60:
-                    return ""
-
-                text = " ".join([seg.text for seg in seg_list]).strip()
+                text = " ".join([seg.text for seg in kept_segments]).strip()
             else:
                 result = self.model.transcribe(
                     audio_np, 

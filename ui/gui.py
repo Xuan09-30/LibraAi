@@ -407,8 +407,8 @@ class VoiceAssistantWorker(QThread):
         except Exception as web_err:
             print(f"[Web Agent Startup Warning]: {web_err}")
 
-        vad_detector = SileroVADDetector(sample_rate=16000, silence_cutoff_sec=0.8)
-        self.telemetry_update.emit("VAD_DETECTOR", "SILERO ONNX [0.8s CUTOFF]")
+        vad_detector = SileroVADDetector(sample_rate=16000, silence_cutoff_sec=1.6)
+        self.telemetry_update.emit("VAD_DETECTOR", "SILERO ONNX [1.6s CUTOFF]")
 
         # 1. Initialize persistent PyAudio input stream with retry for Windows audio boot
         self.pa = None
@@ -889,7 +889,7 @@ class VoiceAssistantWorker(QThread):
 
                 if user_text is None:
                     if in_followup_mode:
-                        self.status_changed.emit("Listening...")
+                        self.status_changed.emit("Listening (follow-up)...")
                     else:
                         self.status_changed.emit("Listening...")
 
@@ -901,8 +901,8 @@ class VoiceAssistantWorker(QThread):
                         vad_detector.audio_buffer.append(preroll_audio)
                         ww_booster.clear_preroll()
 
-                    followup_wait_timeout = 10.0 if in_followup_mode else 15.0
-                    max_recording_time = 25.0
+                    followup_wait_timeout = 12.0 if in_followup_mode else 15.0
+                    max_recording_time = 30.0
                     listen_start_time = time.time()
                     speech_start_time = None
                     full_audio = None
@@ -958,6 +958,10 @@ class VoiceAssistantWorker(QThread):
 
                     if user_text is None:
                         if full_audio is None or len(full_audio) < 16000 * 0.3:
+                            if in_followup_mode and ww_booster.is_in_followup_window() and locals().get("followup_empty_retries", 0) < 2:
+                                followup_empty_retries = locals().get("followup_empty_retries", 0) + 1
+                                continue
+                            ww_booster.clear_followup_window()
                             in_followup_mode = False
                             self.status_changed.emit("Ready")
                             continue
@@ -974,10 +978,15 @@ class VoiceAssistantWorker(QThread):
                             user_text = None
 
             if not user_text or not user_text.strip():
+                if in_followup_mode and ww_booster.is_in_followup_window() and locals().get("followup_empty_retries", 0) < 2:
+                    followup_empty_retries = locals().get("followup_empty_retries", 0) + 1
+                    continue
                 ww_booster.clear_followup_window()
                 in_followup_mode = False
                 self.status_changed.emit("Ready")
                 continue
+
+            followup_empty_retries = 0
 
             # Universal Post-STT Wake-Word / Explicit-Address Verification:
             # Always verify that spoken audio explicitly addressed "Libra" unless in an active
@@ -1192,7 +1201,14 @@ class VoiceAssistantWorker(QThread):
                 )
 
                 is_oneshot_action = response_data.get("action") in [
-                    "close_app", "schedule_timer", "system_control", "media_control"
+                    "close_app", "shutdown", "schedule_timer", "system_control", "media_control", "media_action"
+                ]
+
+                is_conversational_turn = response_data.get("action") in [
+                    "chat", "analyze_screen", "web_search", "web_research", "deep_research",
+                    "lookup_entity", "weather", "world_time", "time", "places_search",
+                    "place_detail", "compare_candidates", "recall_memory", "remember_fact",
+                    "document_rag", "data_science", "clarify"
                 ]
 
                 is_question = (
@@ -1206,14 +1222,11 @@ class VoiceAssistantWorker(QThread):
                     in_followup_mode = False
                     ww_booster.reset()
                     followup_turn_count = 0
-                elif is_question:
-                    ww_booster.set_followup_window(5.0)
+                elif is_question or is_conversational_turn:
+                    ww_booster.set_followup_window(12.0)
                     in_followup_mode = True
                     followup_turn_count += 1
-                elif followup_turn_count == 0 and response_data.get("action") in ["chat", "analyze_screen", "web_research"]:
-                    ww_booster.set_followup_window(3.5)
-                    in_followup_mode = True
-                    followup_turn_count = 1
+                    followup_empty_retries = 0
                 else:
                     in_followup_mode = False
                     ww_booster.reset()
@@ -1382,6 +1395,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
 
         self.init_ui()
         _ = self.winId()
+        self._apply_capture_exclusion()
         self.init_tray_icon()
         self.main_hotkey_thread = None
         if start_worker:
@@ -1979,9 +1993,22 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         except Exception:
             pass
 
+    def _apply_capture_exclusion(self):
+        """Makes Libra's window pass-through (WDA_EXCLUDEFROMCAPTURE) to screen capture APIs so she sees right behind herself."""
+        if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        try:
+            hwnd = int(self.winId())
+            if hwnd:
+                # WDA_EXCLUDEFROMCAPTURE = 0x00000011 (Windows 10 2004+ / Windows 11)
+                ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except Exception:
+            pass
+
     def show_interface(self):
         # 1. Center on screen if not positioned or offscreen
         self.center_on_screen()
+        self._apply_capture_exclusion()
         # 2. Qt level restore & activate
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)

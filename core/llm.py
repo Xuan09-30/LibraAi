@@ -284,7 +284,8 @@ class LocalLLM:
 
             plan_res["voice_response"] = human_voice
             self.session_state["last_action"] = action
-            self._record_turn(prompt, human_voice)
+            if not plan_res.pop("_turn_recorded", False):
+                self._record_turn(prompt, human_voice)
         else:
             if tone_info.get("urgency") == "high":
                 plan_res["voice_response"] = self.sentiment.modulate_response(
@@ -321,7 +322,9 @@ class LocalLLM:
         as_json: bool = False,
         timeout: int = 90,
         include_history: bool = False,
-        keep_alive: Optional[str] = None
+        keep_alive: Optional[str] = None,
+        extra_context: str = "",
+        num_predict: Optional[int] = None,
     ) -> str:
         url = f"{self.host}/api/chat"
         messages = []
@@ -329,32 +332,28 @@ class LocalLLM:
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
 
-        # ONLY pass conversational history for 'chat', not for structured routing
+        # Pass recent conversational history cleanly after static system prompt to preserve KV prefix cache
         if include_history and self.conversation_history:
-            if len(self.conversation_history) > 8 and hasattr(self, "distiller") and self.distiller:
-                older_turns = self.conversation_history[:-6]
-                summary = self.distiller._build_summary(older_turns)
-                messages.append({
-                    "role": "system",
-                    "content": f"[Conversation Context Summary: {summary}]"
-                })
-                messages.extend(self.conversation_history[-6:])
-            else:
-                messages.extend(self.conversation_history[-6:])
+            messages.extend(self.conversation_history[-10:])
+
+        if extra_context and extra_context.strip():
+            messages.append({"role": "system", "content": extra_context.strip()})
 
         messages.append({"role": "user", "content": prompt})
 
-        num_predict = 64 if as_json else 256
+        if num_predict is None:
+            num_predict = 64 if as_json else 280
         temp = 0.0 if as_json else 0.7
 
-        # Dynamic VRAM Keep-Alive Management (Task 6):
-        # 15m for primary conversational model (qwen3:8b); 0s for ephemeral routing/classification
+        # Dynamic VRAM Keep-Alive Management:
+        # Never evict the primary chat model (qwen3:8b) after router/JSON calls.
+        chat_model = self.models.get("chat", "qwen3:8b")
         if keep_alive is None:
             clean_m = (model or "").lower()
-            if as_json or "router" in clean_m or any(sec in clean_m for sec in ["coder", "vl"]):
-                keep_alive = "0s"
-            elif "qwen3:8b" in clean_m or model == self.models.get("chat"):
+            if model == chat_model or "qwen3:8b" in clean_m:
                 keep_alive = "15m"
+            elif as_json or "router" in clean_m or any(sec in clean_m for sec in ["coder", "vl"]):
+                keep_alive = "2m" if "vl" in clean_m else "0s"
             else:
                 keep_alive = "0s"
 
@@ -442,6 +441,7 @@ class LocalLLM:
             "model": target_model,
             "messages": messages,
             "stream": True,
+            "think": False,
             "keep_alive": "60m",
             "options": {
                 "temperature": 0.7,
@@ -1992,32 +1992,19 @@ class LocalLLM:
         # -------------------------------------------------------------
         # fast path: anchored start-of-command only; see core/command_normalizer.py
         known_apps_llm = {app: app for app in getattr(self.dispatcher, "ALLOWLIST", set())}
-        known_apps_llm["chrome"] = "chrome"
-        known_apps_llm["google chrome"] = "chrome"
+        for util_app in ("chrome", "google chrome", "notepad", "calculator", "paint", "cmd", "powershell", "task manager"):
+            known_apps_llm.setdefault(util_app, util_app)
         disc = getattr(self.dispatcher, "discovery", None)
-        if disc and hasattr(disc, "ACRONYM_MAP"):
-            for k in disc.ACRONYM_MAP:
-                if k not in known_apps_llm:
-                    known_apps_llm[k] = k
+        if disc:
+            for k in getattr(disc, "ACRONYM_MAP", {}):
+                known_apps_llm.setdefault(k, k)
+            for k in getattr(disc, "discovered_apps", {}):
+                if k:
+                    known_apps_llm.setdefault(str(k).lower(), str(k).lower())
 
         matched_target = _should_fast_path_open_app(cmd_query or prompt, known_apps_llm)
-        open_app_match = (
-            re.search(r"^(?:please\s+)?(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", cmd_query)
-            or re.search(r"^(?:please\s+)?(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", q_lower)
-        )
-        raw_app = ""
-        if matched_target:
-            raw_app = matched_target
-            open_app_match = True
-        elif open_app_match:
-            raw_app = open_app_match.group(1).strip()
-            # Strip trailing conversational politeness / suffixes (e.g. ", can you", "for me", "please", "now")
-            raw_app = re.sub(
-                r"(?:[,\s]+(?:can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|if\s+you\s+can|for\s+me|please|thanks|thank\s+you|right\s+now|now|immediately|asap|again))+\s*[\.\?!]*$",
-                "",
-                raw_app,
-                flags=re.IGNORECASE,
-            ).strip().rstrip(".?!")
+        open_app_match = bool(matched_target)
+        raw_app = matched_target or ""
 
         if open_app_match:
             # ABSOLUTE SAFETY GUARD: If raw_app contains security scan keywords, delegate to virus scanner!
@@ -2182,10 +2169,8 @@ class LocalLLM:
                     plan_res["voice_response"] = f"Allowlisted launch prepared for {app_id}."
                 return self._process_response(plan_res, prompt, dry_run=dry_run)
 
-        close_app_match = not any(w in q_lower for w in ["skill", "learn", "teach", "how to"]) and (
-            re.search(r"^(?:(?:okay|alright|now|first|please|can\s+you(?:\s+please)?|i\s+want\s+you\s+to|i\s+want\s+to)\s+)*\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?(.+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", cmd_query)
-            or re.search(r"\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", cmd_query)
-            or re.search(r"\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", q_lower)
+        close_app_match = not any(w in q_lower for w in ["skill", "learn", "teach", "how to"]) and "?" not in prompt and (
+            re.search(r"^(?:(?:okay|alright|now|first|please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|i\s+want\s+you\s+to|i\s+want\s+to)\s+)*\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?(.+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you|\s+thanks|\s+please)*[\.\!]*$", cmd_query)
         )
         if close_app_match:
             if client_scope != "local_desktop":
@@ -2309,7 +2294,7 @@ class LocalLLM:
         # -------------------------------------------------------------
         screen_match = (
             re.search(
-                r"\b(?:look\s+at\s+my\s+screen|what\s+is\s+(?:on|showing\s+on|visible\s+on)\s+my\s+screen|what\s+is\s+my\s+screen\s+showing|what's\s+the\s+first\s+thing\s+that\s+you\s+see\s+on\s+my\s+screen|what\s+do\s+you\s+see\s+on\s+my\s+screen|see\s+on\s+my\s+screen|can\s+you\s+see\s+my\s+screen|can\s+you\s+see\s+(?:it|this)\s+properly|read\s+(?:the\s+error|the\s+text|what's)\s+on\s+my\s+screen|analyze\s+my\s+screen|check\s+my\s+screen)\b",
+                r"\b(?:look(?:\s+back)?\s+(?:at\s+)?(?:my\s+|the\s+)?screen|look\s+back\s+my\s+screen|read(?:\s+back)?\s+(?:the\s+error|the\s+text|what(?:'s|\s+is)|of\s+the\s+\w+)?\s*(?:at\s+|on\s+)?(?:my\s+|the\s+)?screen|read\s+back\s+my\s+screen|what(?:'s|\s+is)\s+(?:on|showing\s+on|visible\s+on)\s+(?:my\s+|the\s+)?screen|what\s+is\s+my\s+screen\s+showing|what's\s+the\s+first\s+thing\s+that\s+you\s+see\s+on\s+my\s+screen|what\s+do\s+you\s+see\s+on\s+(?:my\s+|the\s+)?screen|see\s+on\s+(?:my\s+|the\s+)?screen|can\s+you\s+see\s+(?:my\s+|the\s+)?screen|can\s+you\s+see\s+(?:it|this)\s+properly|analyze\s+(?:my\s+|the\s+)?screen|check\s+(?:my\s+|the\s+)?screen(?:\s+again)?|inspect\s+(?:my\s+|the\s+)?screen)\b",
                 q_lower,
             )
             or re.search(
@@ -2317,15 +2302,29 @@ class LocalLLM:
                 q_lower,
             )
             or (
-                self.session_state.get("last_action") == "analyze_screen"
-                and any(w in q_lower for w in ["see that", "see it", "see my", "showing", "in-game", "game name", "ign", "screen", "window", "league", "photo", "folder"])
+                (self.session_state.get("last_action") == "analyze_screen" or bool(self.session_state.get("last_screen_context")))
+                and any(w in q_lower for w in ["see that", "see it", "see my", "showing", "in-game", "game name", "ign", "screen", "window", "league", "photo", "folder", "read back", "look back"])
             )
         )
         if screen_match:
             if client_scope != "local_desktop":
                 return self._sandbox_blocked_response("analyze_screen", client_scope=client_scope)
             w_info = self.window_engine.get_active_window_info(dry_run=dry_run)
-            res = self.model_mgr.analyze_screen(prompt, window_info=w_info, dry_run=dry_run)
+            conv_ctx_lines = []
+            if self.session_state.get("last_screen_context"):
+                conv_ctx_lines.append(f"Previous screen reading: {self.session_state['last_screen_context'][:350]}")
+            for turn in self.conversation_history[-4:]:
+                role_lbl = "User" if turn.get("role") == "user" else "Libra"
+                txt = (turn.get("content") or "").strip()
+                if txt:
+                    conv_ctx_lines.append(f"{role_lbl}: {txt[:220]}")
+            conv_ctx_str = "\n".join(conv_ctx_lines)
+            res = self.model_mgr.analyze_screen(
+                prompt,
+                window_info=w_info,
+                dry_run=dry_run,
+                conversation_context=conv_ctx_str,
+            )
             plan_res = {
                 "action": "analyze_screen",
                 "args": {"prompt": prompt, "active_window": w_info.get("app_label")},
@@ -2334,6 +2333,8 @@ class LocalLLM:
             }
             if not dry_run:
                 self.session_state["last_action"] = "analyze_screen"
+                if res.get("status") == "analyzed" and res.get("vision_response"):
+                    self.session_state["last_screen_context"] = res.get("vision_response")
                 self._record_turn(prompt, plan_res["voice_response"])
             return plan_res
 
@@ -3164,14 +3165,16 @@ class LocalLLM:
         elif is_chitchat:
             chosen_action = "chat"
         else:
+            router_model = self.models.get("router", "qwen3:8b")
+            chat_model = self.models.get("chat", "qwen3:8b")
             raw_json = self.call_ollama(
-                model=self.models.get("router", "qwen3:8b"),
+                model=router_model,
                 prompt=f'Query: "{cleaned_query}"',
                 system_prompt=system_prompt,
                 as_json=True,
                 timeout=20,
                 include_history=False,
-                keep_alive="0s"
+                keep_alive="15m" if router_model == chat_model else "0s"
             )
 
             parsed = extract_valid_json(raw_json)
@@ -3195,7 +3198,6 @@ class LocalLLM:
                 res_data = self.execute_research(search_query, prompt=prompt)
                 plan_res["voice_response"] = res_data["voice_response"]
                 plan_res["sources"] = res_data["sources"]
-                self._record_turn(prompt, res_data["voice_response"])
             return self._process_response(plan_res, prompt, dry_run=dry_run)
         else:
             plan_res = {"action": "chat", "args": {}}
@@ -3217,12 +3219,14 @@ class LocalLLM:
                     ctx_blocks.append("\n".join(live_lines))
                 except Exception:
                     pass
+                if self.session_state.get("last_screen_context"):
+                    ctx_blocks.append(f"[Last Screen Observation]\n{self.session_state['last_screen_context'][:700]}")
                 # Phase 1: Ingest verified semantic facts
                 if hasattr(self.memory, "format_semantic_facts_prompt"):
                     sem_facts = self.memory.format_semantic_facts_prompt()
                     if sem_facts:
-                        ctx_blocks.append(sem_facts)
-                # Phase 1: Ingest Markovian State
+                        ctx_blocks.append(sem_facts[:800])
+                # Phase 1: Ingest bounded Markovian State
                 if hasattr(self.memory, "get_markov_state"):
                     m_state = self.memory.get_markov_state()
                     if m_state.get("rolling_summary") or m_state.get("active_goal"):
@@ -3230,36 +3234,48 @@ class LocalLLM:
                         if m_state.get("active_goal"):
                             m_lines.append(f"- Active Goal: {m_state['active_goal']}")
                         if m_state.get("rolling_summary"):
-                            m_lines.append(f"- Summary of Preceding Dialog: {m_state['rolling_summary']}")
+                            rs = str(m_state["rolling_summary"])
+                            if len(rs) > 700:
+                                rs = rs[-700:]
+                            m_lines.append(f"- Summary of Preceding Dialog: {rs}")
                         ctx_blocks.append("\n".join(m_lines))
                 if relevant_memories:
-                    ctx_blocks.append("Stored Facts:\n" + "\n".join([f"- {r['content']}" for r in relevant_memories]))
+                    ctx_blocks.append("Stored Facts:\n" + "\n".join([f"- {r['content'][:180]}" for r in relevant_memories]))
                 if relevant_episodes:
-                    ctx_blocks.append("Past Conversations:\n" + "\n".join([f"- User asked: '{e['user_text']}' -> Libra answered: '{e['assistant_text']}'" for e in relevant_episodes]))
-                mem_ctx = "\n\n".join(ctx_blocks) if ctx_blocks else "No prior user context recorded."
+                    ctx_blocks.append("Past Conversations:\n" + "\n".join([f"- User asked: '{e['user_text'][:120]}' -> Libra answered: '{e['assistant_text'][:140]}'" for e in relevant_episodes]))
+                recent_hint = self.persona.get_recent_phrases_hint() if hasattr(self.persona, "get_recent_phrases_hint") else ""
+                if recent_hint:
+                    ctx_blocks.append(recent_hint)
+                mem_ctx = "\n\n".join(ctx_blocks) if ctx_blocks else ""
+
+                # Static invariant system prompt prefix -> preserves Ollama KV prefix cache across turns!
                 sys_inst = (
                     f"You are Libra, an elite autonomous cybernetic desktop assistant. Date: {datetime.now().strftime('%A, %B %d, %Y')}. Location: {self.city}.\n"
-                    f"<user_context>\n{mem_ctx}\n</user_context>\n"
                     f"{self.persona.get_system_prompt_addon()}\n"
-                    "Respond conversationally in 1-2 spoken sentences.\n"
-                    "CRITICAL MEMORY & CONTEXT RULES:\n"
-                    "- NEVER quote, parrot, or copy past assistant answers from <user_context>.\n"
-                    "- DO NOT mention past locations, weather, UV index, or past topics unless the user is explicitly asking about them.\n"
-                    "- If the user makes casual remarks, gaming chatter, or speaks in another language, respond directly, politely, and briefly in 1 sentence. Do NOT hallucinate past conversations.\n"
-                    "ABSOLUTE RULE: NEVER tell the user to 'search online yourself', 'check a weather website', or 'I don't have real-time access'. You are equipped with live weather, web search, and desktop tools.\n"
-                    "CRITICAL: NEVER claim you have created a folder, opened a folder, or launched an application if you are in 'chat' mode. Only report actions when a tool actually executed them."
+                    "CRITICAL CONVERSATION & REASONING RULES:\n"
+                    "- Answer directly right away! NEVER stall by asking 'Would you like me to begin?' when the user already asked you to help or solve something.\n"
+                    "- Stay strictly faithful to the active conversation history and [Last Screen Observation]. If the user tells you a guess was WRONG, discard that guess completely and form a fresh valid answer.\n"
+                    "- When solving word/grouping puzzles (e.g. NYT Connections): output EXACTLY 4 unique words per group (never 5 words, never reuse the same word across two groups), and infer obvious speech-to-text homophones against words on the board.\n"
+                    "- NEVER quote or parrot irrelevant past facts from context. Keep casual chat concise (1-2 spoken sentences), without markdown asterisks.\n"
+                    "- ABSOLUTE RULE: NEVER tell the user to 'search online yourself' or 'I don't have real-time access'.\n"
+                    "- CRITICAL: NEVER claim you created/opened a folder or launched an app in 'chat' mode."
                 )
+                is_puzzle_or_solve = any(
+                    k in q_lower
+                    for k in ["connection", "puzzle", "solve", "guess", "group", "categor", "explain"]
+                ) or bool(self.session_state.get("last_screen_context"))
                 reply = self.call_ollama(
                     self.models.get("chat", "qwen3:8b"),
                     cleaned_query,
                     system_prompt=sys_inst,
-                    timeout=30,
-                    include_history=True
+                    timeout=35,
+                    include_history=True,
+                    extra_context=f"<turn_context>\n{mem_ctx}\n</turn_context>" if mem_ctx else "",
+                    num_predict=380 if is_puzzle_or_solve else 240,
                 )
                 clean_reply = re.sub(r"\{.*?\}", "", reply, flags=re.DOTALL).strip() or reply
                 intercepted = self._intercept_lazy_refusal(prompt, clean_reply, dry_run=False)
                 if intercepted is not None:
-                    self._record_turn(prompt, intercepted.get("voice_response", ""))
                     return self._process_response(intercepted, prompt, dry_run=False)
 
                 # Anti-hallucination & anti-echo deduplication guard
@@ -3270,14 +3286,13 @@ class LocalLLM:
                     (last_asst_voice and clean_reply.strip().lower() == last_asst_voice.strip().lower())
                     or ("kuantan" in lower_reply and "kuantan" not in prompt_lower)
                     or ("paku teh" in lower_reply and "paku teh" not in prompt_lower)
-                    or ("uv" in lower_reply and "uv" not in prompt_lower)
+                    or (bool(re.search(r"\buv\b", lower_reply)) and not bool(re.search(r"\buv\b", prompt_lower)))
                     or ("no need to pretend" in lower_reply)
                 ):
-                    clean_reply = "Understood. Let me know if you need any assistance, or enjoy your game!"
+                    clean_reply = "Understood. Let me know how else I can help."
 
                 plan_res["voice_response"] = clean_reply or "Understood. How can I assist you?"
                 self.session_state["last_voice_response"] = plan_res["voice_response"]
-                self._record_turn(prompt, plan_res["voice_response"])
             else:
                 plan_res["voice_response"] = "Dry-run response."
             return self._process_response(plan_res, prompt, dry_run=dry_run)
@@ -3474,15 +3489,23 @@ class LocalLLM:
         return {"action": "lookup_entity", "voice_response": voice_text or summary[:200]}
 
     def _record_turn(self, user_text: str, assistant_text: str):
-        """Maintains the sliding window conversation history (max 6 turns) with Markovian compression and logs episodic memory."""
+        """Maintains the sliding window conversation history (max 10 messages / 5 turns) with deduplication & Markovian compression."""
+        if (
+            len(self.conversation_history) >= 2
+            and self.conversation_history[-2].get("role") == "user"
+            and self.conversation_history[-2].get("content") == user_text
+            and self.conversation_history[-1].get("role") == "assistant"
+            and self.conversation_history[-1].get("content") == assistant_text
+        ):
+            return
         if user_text:
             self.conversation_history.append({"role": "user", "content": user_text})
         if assistant_text:
             self.conversation_history.append({"role": "assistant", "content": assistant_text})
-        # Phase 1: Markovian Sliding Window Compression (strictly <= 6 turns)
-        if len(self.conversation_history) > 6:
-            turns_to_fold = self.conversation_history[:-6]
-            self.conversation_history = self.conversation_history[-6:]
+        # Phase 1: Markovian Sliding Window Compression (keep up to 10 messages = 5 full turns live)
+        if len(self.conversation_history) > 10:
+            turns_to_fold = self.conversation_history[:-10]
+            self.conversation_history = self.conversation_history[-10:]
             if hasattr(self.memory, "fold_conversation_into_markov"):
                 try:
                     active_goal = self.session_state.get("active_goal", "")

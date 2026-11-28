@@ -833,6 +833,83 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         raise HTTPException(status_code=404, detail="Service worker not found")
 
+    def _render_legal_page(title: str, body_html: str) -> HTMLResponse:
+        html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{title} - Project Libra</title>
+  <style>
+    body {{
+      margin: 0; padding: 40px 20px; background: #131314; color: #e3e3e3;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+      line-height: 1.65; display: flex; justify-content: center;
+    }}
+    main {{
+      max-width: 760px; width: 100%; background: #1e1f20; border: 1px solid #3c4043;
+      border-radius: 16px; padding: 36px 40px; box-sizing: border-box;
+    }}
+    h1 {{ margin-top: 0; font-size: 28px; color: #ffffff; }}
+    h2 {{ margin-top: 28px; font-size: 18px; color: #a8c7fa; }}
+    p, li {{ color: #c4c7c5; font-size: 15px; }}
+    a {{ color: #a8c7fa; }}
+    .meta {{ font-size: 13px; color: #8e918f; margin-bottom: 24px; }}
+  </style>
+</head>
+<body>
+  <main>
+    {body_html}
+    <p style="margin-top: 32px;"><a href="/">Return to Project Libra</a></p>
+  </main>
+</body>
+</html>"""
+        return HTMLResponse(html, status_code=200)
+
+    @app.get("/privacy", response_class=HTMLResponse)
+    async def get_privacy_policy():
+        """Public Privacy Policy page for Google OAuth verification and end users."""
+        return _render_legal_page(
+            "Privacy Policy",
+            """
+            <h1>Privacy Policy</h1>
+            <p class="meta">Last updated: November 18, 2026 &middot; Project Libra</p>
+            <p>Project Libra ("we", "our", or "the Application") respects your privacy. This Privacy Policy explains how we collect, use, and protect information when you use Project Libra and sign in with Google OAuth.</p>
+            <h2>1. Information We Collect</h2>
+            <p>When you choose to sign in with Google, Project Libra requests only basic profile scopes (<code>openid</code>, <code>email</code>, and <code>profile</code>):</p>
+            <ul>
+              <li>Your Google email address</li>
+              <li>Your display name and profile picture (if provided by Google)</li>
+            </ul>
+            <h2>2. How We Use Your Information</h2>
+            <p>We use this information solely to authenticate your identity, manage your login session, and isolate your workspace/conversation history within Project Libra.</p>
+            <h2>3. Data Storage and Sharing</h2>
+            <p>Session and profile data are stored locally on the host server running Project Libra. We do not sell, rent, or share your personal data with third parties or use Google user data for advertising.</p>
+            <h2>4. Data Deletion &amp; Contact</h2>
+            <p>You may revoke Project Libra's access at any time from your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener">Google Account Permissions</a> page. To request deletion of your local account data or ask questions, contact <a href="mailto:chenxuanchuah@gmail.com">chenxuanchuah@gmail.com</a>.</p>
+            """,
+        )
+
+    @app.get("/terms", response_class=HTMLResponse)
+    async def get_terms_of_service():
+        """Public Terms of Service page for Google OAuth verification and end users."""
+        return _render_legal_page(
+            "Terms of Service",
+            """
+            <h1>Terms of Service</h1>
+            <p class="meta">Last updated: November 18, 2026 &middot; Project Libra</p>
+            <p>By accessing or using Project Libra, you agree to these Terms of Service.</p>
+            <h2>1. Acceptable Use</h2>
+            <p>You agree to use Project Libra only for lawful purposes and in accordance with any access permissions granted by the host administrator.</p>
+            <h2>2. Accounts and Authentication</h2>
+            <p>You are responsible for maintaining the security of your Google or other authentication credentials used to access Project Libra.</p>
+            <h2>3. Disclaimer</h2>
+            <p>Project Libra is provided on an "as is" and "as available" basis without warranties of any kind, either express or implied.</p>
+            <h2>4. Contact</h2>
+            <p>If you have questions about these Terms, please contact <a href="mailto:chenxuanchuah@gmail.com">chenxuanchuah@gmail.com</a>.</p>
+            """,
+        )
+
     # -----------------------------------------------------------------------
 
     # MULTIMODAL FILE UPLOADS & ASSETS API (Images, PDFs, Documents)
@@ -1250,6 +1327,99 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             "voice": "af_heart",
             "model": "Kokoro-82M"
         }
+
+    # -----------------------------------------------------------------------
+    # PERSONAL GMAIL & GOOGLE CALENDAR ASSISTANT (DESKTOP OAUTH, HOST ONLY)
+    # -----------------------------------------------------------------------
+    _google_assistant_instance = None
+
+    def _get_google_assistant():
+        nonlocal _google_assistant_instance
+        if _google_assistant_instance is None:
+            from tools.gmail_calendar_assistant import GmailCalendarAssistant
+            _google_assistant_instance = GmailCalendarAssistant()
+        return _google_assistant_instance
+
+    class CalendarProposeRequest(BaseModel):
+        summary: str
+        start_iso: str
+        end_iso: str
+        description: str = ""
+        location: str = ""
+        calendar_id: str = "primary"
+        timezone_name: str = "Asia/Kuala_Lumpur"
+
+    class CalendarConfirmRequest(BaseModel):
+        ticket_token: str
+        approved: bool = True
+
+    @app.get("/api/google-assistant/gmail/scan")
+    async def api_google_assistant_scan_gmail(
+        max_results: int = Query(20, ge=1, le=50),
+        query: str = Query(""),
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Personal Gmail access is restricted to Host.")
+        assistant = _get_google_assistant()
+        messages = await asyncio.to_thread(assistant.scan_gmail_messages, max_results=max_results, query=query)
+        return {"status": "success", "count": len(messages), "messages": messages}
+
+    @app.get("/api/google-assistant/subscriptions")
+    async def api_google_assistant_subscriptions(
+        within_days: int = Query(14, ge=1, le=365),
+        active_only: bool = Query(True),
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Subscription tracker is restricted to Host.")
+        assistant = _get_google_assistant()
+        return {
+            "status": "success",
+            "subscriptions": assistant.tracker.list_subscriptions(active_only=active_only),
+            "upcoming_renewals": assistant.tracker.upcoming_renewals(within_days=within_days),
+            "spend_summary": assistant.tracker.spend_summary(),
+        }
+
+    @app.get("/api/google-assistant/calendar/events")
+    async def api_google_assistant_calendar_events(
+        max_results: int = Query(10, ge=1, le=50),
+        calendar_id: str = Query("primary"),
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Personal Calendar access is restricted to Host.")
+        assistant = _get_google_assistant()
+        events = await asyncio.to_thread(assistant.list_upcoming_events, max_results=max_results, calendar_id=calendar_id)
+        return {"status": "success", "count": len(events), "events": events}
+
+    @app.post("/api/google-assistant/calendar/propose")
+    async def api_google_assistant_calendar_propose(
+        req: CalendarProposeRequest,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Personal Calendar access is restricted to Host.")
+        assistant = _get_google_assistant()
+        return assistant.propose_calendar_event(
+            summary=req.summary,
+            start_iso=req.start_iso,
+            end_iso=req.end_iso,
+            description=req.description,
+            location=req.location,
+            calendar_id=req.calendar_id,
+            timezone_name=req.timezone_name,
+        )
+
+    @app.post("/api/google-assistant/calendar/confirm")
+    async def api_google_assistant_calendar_confirm(
+        req: CalendarConfirmRequest,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Personal Calendar access is restricted to Host.")
+        assistant = _get_google_assistant()
+        return await asyncio.to_thread(assistant.confirm_calendar_event, ticket_token=req.ticket_token, approved=req.approved)
 
 
     # -----------------------------------------------------------------------

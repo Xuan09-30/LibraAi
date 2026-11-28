@@ -1,20 +1,24 @@
 import os
-
 import re
-
 import hmac
 import json
-
 import sqlite3
-
 import sqlite_vec
-
 import requests
-
 import hashlib
+import threading
+import collections
 from datetime import datetime, timedelta
-
 from typing import Optional, List, Dict, Any, Tuple
+
+_LESSON_STOPWORDS = frozenset({
+    "and", "the", "for", "are", "but", "not", "you", "all", "can", "had",
+    "her", "was", "one", "our", "out", "has", "his", "how", "its", "may",
+    "new", "now", "old", "see", "way", "who", "did", "get", "let", "put",
+    "say", "she", "too", "use", "with", "this", "that", "have", "from",
+    "they", "been", "will", "what", "when", "your", "here", "just", "very",
+    "then", "back", "good", "well", "try", "tried", "state", "mode", "set",
+})
 
 try:
 
@@ -121,6 +125,9 @@ class SemanticMemory:
         self._is_syncing_from_disk = False
 
         self._vault_observer = None
+
+        self._embed_cache: "collections.OrderedDict[str, list[float]]" = collections.OrderedDict()
+        self._embed_cache_lock = threading.Lock()
 
         self._init_db()
 
@@ -826,13 +833,21 @@ class SemanticMemory:
 
     def embed_text(self, text: str) -> list[float]:
 
-        """Queries Ollama /api/embeddings with model nomic-embed-text."""
+        """Queries Ollama /api/embeddings with model nomic-embed-text (cached in RAM)."""
 
         clean_text = text.strip()
 
         if not clean_text:
 
             return [0.0] * self.dim
+
+        cache = getattr(self, "_embed_cache", None)
+        cache_lock = getattr(self, "_embed_cache_lock", None)
+        if cache is not None and cache_lock is not None:
+            with cache_lock:
+                if clean_text in cache:
+                    cache.move_to_end(clean_text)
+                    return list(cache[clean_text])
 
         try:
 
@@ -861,7 +876,11 @@ class SemanticMemory:
                 emb = data.get("embedding", [])
 
                 if emb and len(emb) == self.dim:
-
+                    if cache is not None and cache_lock is not None:
+                        with cache_lock:
+                            cache[clean_text] = list(emb)
+                            if len(cache) > 256:
+                                cache.popitem(last=False)
                     return emb
 
             print(f"[SemanticMemory Embedding Warning]: HTTP {resp.status_code} - {resp.text}")
@@ -1539,12 +1558,15 @@ class SemanticMemory:
 
             all_lesson_tokens = set()
             active_id_set = {r[0] for r in active_rows}
-            for _, trig, err_act, _ in active_rows:
-                all_lesson_tokens.update(re.findall(r"[a-z0-9]{3,}", f"{trig} {err_act}".lower()))
+            for _, trig, _, _ in active_rows:
+                toks = set(re.findall(r"[a-z0-9]{3,}", (trig or "").lower())) - _LESSON_STOPWORDS
+                all_lesson_tokens.update(toks)
 
-            if not (q_tokens & all_lesson_tokens):
+            meaningful_q_tokens = q_tokens - _LESSON_STOPWORDS
+            if not (meaningful_q_tokens & all_lesson_tokens):
                 return []
 
+            strict_vec_threshold = min(threshold, 0.45)
             emb = self.embed_text(clean_q)
             if emb and any(emb):
                 sql = """
@@ -1556,7 +1578,7 @@ class SemanticMemory:
                 """
                 cursor.execute(sql, (sqlite_vec.serialize_float32(emb),))
                 for lid, trig, err_act, corr_act, dist in cursor.fetchall():
-                    if lid in active_id_set and lid not in seen_ids and float(dist) <= threshold:
+                    if lid in active_id_set and lid not in seen_ids and float(dist) <= strict_vec_threshold:
                         matched_lessons.append({
                             "id": lid,
                             "context_trigger": trig,
@@ -1838,8 +1860,10 @@ class SemanticMemory:
         summary_lines = []
 
         if current_state.get("rolling_summary"):
-
-            summary_lines.append(current_state["rolling_summary"])
+            for seg in str(current_state["rolling_summary"]).split(" | "):
+                seg_c = seg.strip()
+                if seg_c and (not summary_lines or summary_lines[-1] != seg_c):
+                    summary_lines.append(seg_c)
 
         for turn in turns_to_fold:
 
@@ -1910,12 +1934,16 @@ class SemanticMemory:
             # Create compact 1-line turn summary
 
             short_content = content[:90] + "..." if len(content) > 90 else content
+            line = f"{role.capitalize()}: {short_content}"
+            if not summary_lines or summary_lines[-1] != line:
+                summary_lines.append(line)
 
-            summary_lines.append(f"{role.capitalize()}: {short_content}")
-
-        # Keep rolling summary bounded to last 6 folded summaries (~350-400 tokens max)
-
-        trimmed_summary = " | ".join(summary_lines[-6:])
+        # Keep rolling summary strictly bounded to last 6 folded turns (~600-900 chars max)
+        kept = summary_lines[-6:]
+        trimmed_summary = " | ".join(kept)
+        while len(trimmed_summary) > 900 and len(kept) > 1:
+            kept.pop(0)
+            trimmed_summary = " | ".join(kept)
 
         current_state["rolling_summary"] = trimmed_summary
 

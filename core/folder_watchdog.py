@@ -147,11 +147,18 @@ class AutomatedFolderWatchdog:
             return
 
         filename = os.path.basename(path)
-        # Skip temp / uninstaller shortcuts and dev environment folders
+        f_low = filename.lower()
         p_low = path.lower()
-        if any(sw in filename.lower() for sw in ("unins", "update", "temp", "tmp", "~$")):
+        # Skip temp / uninstaller shortcuts and dev environment folders
+        if any(sw in f_low for sw in ("unins", "update", "temp", "tmp", "~$")):
             return
         if any(sw in p_low for sw in ("site-packages", "venv", "node_modules", ".git", "cache", "logs", "__pycache__")):
+            return
+        # Ignore routine file-access 'modified' events on active executables (they fire while apps run)
+        if event_type == "modified" and ext == ".exe":
+            return
+        noisy_exes = {"ollama.exe", "llama-server.exe", "language_server.exe", "python.exe", "pythonw.exe", "antigravity.exe"}
+        if event_type == "modified" and f_low in noisy_exes:
             return
 
         self.stats["program_events_count"] += 1

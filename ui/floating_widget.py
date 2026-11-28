@@ -63,6 +63,13 @@ class FloatingHUDPill(QWidget):
         self.setFixedSize(520, 48)
         self._init_ui()
         self.center_top_on_screen()
+        if sys.platform == "win32" and not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                hwnd = int(self.winId())
+                if hwnd:
+                    ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+            except Exception:
+                pass
 
         if register_hotkey:
             self.register_global_hotkey()

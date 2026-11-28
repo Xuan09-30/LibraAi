@@ -11,17 +11,6 @@ Whenever a similar ambiguous query or command arises, Libra consults these lesso
 
 ## 3. Naming & Parameter Preferences
 <!-- Dynamic counterfactual corrections appended below -->
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 17:58)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 21:06)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 21:06)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 22:07)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 22:34)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 22:45)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-17 22:47)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-18 09:05)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-19 09:48)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-19 16:25)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-19 16:36)
 
 ## 4. Screen Vision & In-Game Grounding
 - **Trigger**: `what is my screen showing` / `can you see my screen` / `can you see my in-game name` | **Avoid**: Text-only fallback hallucinations (`LibraTest`, `LibraTestUser`) | **Corrected Action**: Attach thread to input desktop, retrieve active window metadata (`League of Legends`, etc.) via `ActiveWindowEngine`, capture real display pixels with `ImageGrab`, and run `qwen2.5vl:7b`. If text is occluded or blurry, truthfully state that the fine text is not legible. Never invent player names or active windows.
@@ -52,10 +41,4 @@ Whenever a similar ambiguous query or command arises, Libra consults these lesso
 - **Trigger**: Developer or AI assistant updates code files (`.py`, `.html`) | **Avoid**: Running stale versions in memory without detecting updates, or restarting into broken syntax crash loops | **Corrected Action**: Run background `CodeReloader` via `watchdog` monitoring `PROJECT_ROOT` (excluding logs, venv, caches, and vendor scripts). Debounce file events (1.5s), validate Python syntax with `ast.parse()` prior to reload, display desktop and terminal notifications, cleanly release IPC socket (`libra_instance_ipc`), and relaunch `pythonw.exe` preserving window visibility state.
 
 
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-21 17:37)
 - **Windows Startup & Process Singleton**: Never register in both `HKCU\...\Run` and `shell:startup` simultaneously (Windows will execute both at logon). Always use an atomic Windows Named Mutex (`CreateMutexW`) before importing heavy modules (Torch/Whisper) to guarantee zero-latency single-instance protection and avoid GPU/PyAudio port collisions. To guarantee UI window focus on Windows 11 boot, use VK_MENU Alt pulse + `AttachThreadInput` + `SetWindowPos(HWND_TOPMOST -> HWND_NOTOPMOST)` with staggered timer pulses.
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-10-26 01:01)
-- **Trigger**: `navigate cinejoy.pk` | **Avoid**: `Foreign ad overlays and DOM layout delays on cinejoy.pk` | **Corrected Action**: `Executed loop recovery: dismissed ad pop-ups with Ctrl+W, grounded DOM elements via CDP/OCR, and verified resume state.` (2026-10-31 12:26)
-- **Trigger**: `navigate cinejoy.pk` | **Avoid**: `Foreign ad overlays and DOM layout delays on cinejoy.pk` | **Corrected Action**: `Executed loop recovery: dismissed ad pop-ups with Ctrl+W, grounded DOM elements via CDP/OCR, and verified hannibal on my pc state.` (2026-10-31 13:58)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-11-01 00:47)
-- **Trigger**: `open my project folder` | **Avoid**: `OldDrafts` | **Corrected Action**: `LibraAi` (2026-11-01 01:31)

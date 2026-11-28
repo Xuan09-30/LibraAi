@@ -165,7 +165,7 @@ ACTION_CLAUSE_PATTERNS = [
     r"\b(?:open|show|reveal|find)\s+(?:the\s+|that\s+)?[a-zA-Z0-9_\-\s]+\s+(?:folder|on\s+here|in\s+file\s+explorer)\b",
     r"\b(?:enable|turn\s+on|activate|disable|turn\s+off|exit)\s+game\s+mode\b",
     r"\b(?:deep\s+research|heavy\s+research|think\s+deeply|analyze\s+in\s+depth)\b",
-    r"\b(?:look\s+at|what\s+is\s+on|read\s+the\s+error\s+on)\s+my\s+screen\b",
+    r"\b(?:look(?:\s+back)?\s+(?:at\s+)?(?:my\s+|the\s+)?screen|read(?:\s+back)?\s+(?:the\s+error\s+on\s+)?(?:my\s+|the\s+)?screen|what\s+is\s+on\s+my\s+screen)\b",
     r"\b(?:clipboard|what\s+i\s+copied)\b",
     r"\b(?:read|analyze|search\s+in)\s+my\s+[a-zA-Z0-9_\-\s]+(?:\.pdf|\.docx|\.txt|\.py|\.md)?\b",
     r"\b(?:switch\s+to|set\s+up|activate|prepare\s+for|start|launch)\s+(?:coding|study|gaming)\s+(?:mode|workspace)\b",
@@ -574,7 +574,7 @@ class SupervisorHub:
         sub_steps = self.split_compound_intent(prompt)
 
         # PREACT DETERMINISTIC ACTION MACRO FAST-PATH (<5ms)
-        _DYNAMIC_NO_MACRO_ACTIONS = {"chat", "clarify", "error", "active_window", "weather", "world_time", "time", "run_learned_skill", "lookup_entity", "web_search", "deep_research", "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory", "recall_memory", "document_rag"}
+        _DYNAMIC_NO_MACRO_ACTIONS = {"chat", "clarify", "error", "active_window", "analyze_screen", "weather", "world_time", "time", "run_learned_skill", "lookup_entity", "web_search", "deep_research", "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory", "recall_memory", "document_rag"}
         if len(sub_steps) == 1 and hasattr(self.llm, "memory") and hasattr(self.llm.memory, "get_action_macro"):
             cached_macro = self.llm.memory.get_action_macro(scoped_trigger) or self.llm.memory.get_action_macro(intent_signature)
             if cached_macro is None and client_scope == "local_desktop":

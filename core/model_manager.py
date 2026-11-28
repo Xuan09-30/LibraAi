@@ -136,10 +136,14 @@ class ModelManager:
             spec["active_model"] = desired_model
             target_model = desired_model
 
-        # Prevent VRAM overflow: Evict prior loaded model when switching models or to heavy/specialized profiles
-        should_evict = (
-            (self.current_loaded_model and self.current_loaded_model != desired_model)
-            or (profile_key in ["heavy_research", "vision", "game_mode"] and self.current_loaded_model)
+        # Prevent VRAM overflow: Evict prior loaded model when switching to a different model
+        should_evict = bool(
+            self.current_loaded_model
+            and self.current_loaded_model != target_model
+            and (
+                self.current_loaded_model != desired_model
+                or profile_key in ["heavy_research", "vision", "game_mode"]
+            )
         )
         if should_evict and self.current_loaded_model:
             self.evict_model(self.current_loaded_model, dry_run=dry_run)
@@ -267,10 +271,18 @@ class ModelManager:
 
         return capture_result.get("image")
 
-    def analyze_screen(self, prompt: str = "", active_window_only: bool = False, window_info: Optional[Dict[str, Any]] = None, dry_run: bool = False) -> Dict[str, Any]:
+    def analyze_screen(
+        self,
+        prompt: str = "",
+        active_window_only: bool = False,
+        window_info: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
+        conversation_context: str = "",
+    ) -> Dict[str, Any]:
         """
         Captures the active foreground window or primary display and analyzes it using qwen2.5vl:7b.
-        Integrates ground-truth active window metadata to prevent any hallucinations.
+        Integrates ground-truth active window metadata and recent conversational context
+        so visual follow-ups and puzzle solving stay grounded.
         """
         clean_prompt = prompt or "Describe what you see on the screen concisely in 1-2 spoken sentences."
         target_scope = "active window" if active_window_only else "full screen"
@@ -293,13 +305,13 @@ class ModelManager:
             bbox = self._get_active_window_bbox() if active_window_only else None
             screenshot = self.capture_screenshot(bbox=bbox)
             if screenshot:
-                if screenshot.width > 1280:
-                    scale = 1280.0 / screenshot.width
-                    new_size = (1280, int(screenshot.height * scale))
+                if screenshot.width > 1600:
+                    scale = 1600.0 / screenshot.width
+                    new_size = (1600, int(screenshot.height * scale))
                     screenshot = screenshot.resize(new_size)
 
                 buffer = io.BytesIO()
-                screenshot.save(buffer, format="JPEG", quality=85)
+                screenshot.save(buffer, format="JPEG", quality=88)
                 b64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
             else:
                 print("[ModelManager Screen Capture Warning]: Screenshot returned None from worker thread.")
@@ -327,14 +339,14 @@ class ModelManager:
                 "voice_response": "I was unable to capture your screen display."
             }
 
+        ctx_block = f"Recent Context:\n{conversation_context.strip()}\n" if (conversation_context or "").strip() else ""
         vision_instruction = (
             f"{grounding_context}"
+            f"{ctx_block}"
             f"User Query: {clean_prompt}\n"
-            "Guidelines: Answer in 1-2 spoken sentences. State accurately what is visible on the screen. "
-            "If the user asks for their in-game name, username, or fine text, inspect the screenshot carefully. "
-            "If the text is clearly legible, state it exactly. If it is blurry, small, occluded, or not visible, "
-            "truthfully state that you cannot clearly read the name or text on screen. "
-            "NEVER invent, guess, or hallucinate names, windows, or folders."
+            "Guidelines: Read the screen pixels accurately and answer directly in natural spoken English (no markdown asterisks).\n"
+            "- If looking at a puzzle or word game (like NYT Connections), list ALL remaining ungrouped words clearly and carefully verify any rules (e.g. groups of 4 unique words, never reusing words, never suggesting groups the user already said were wrong).\n"
+            "- If the user asks about their screen, username, or fine text, state only what is genuinely visible and legible. If blurry or cut off, say so honestly. NEVER invent names, words, or windows."
         )
 
         payload = {
@@ -347,8 +359,8 @@ class ModelManager:
                 }
             ],
             "stream": False,
-            "keep_alive": "2m",
-            "options": {"temperature": 0.1, "num_predict": 120}
+            "keep_alive": "5m",
+            "options": {"temperature": 0.1, "num_predict": 320}
         }
 
         try:
