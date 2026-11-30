@@ -2,6 +2,24 @@
 
 All notable changes to Project Libra are documented in this file.
 
+## [Unreleased] - Web App Connector Framework (Discord, WhatsApp, Spotify)
+
+### Added
+- **Generic Web App Connector Framework (`tools/connectors/base.py`, `tools/connectors/__init__.py`)**:
+  - One connector = one file + one JSON schema registered in `ConnectorRegistry` and dynamically exposed in `SupervisorHub` (`local_desktop` only).
+  - Isolated per-connector persistent Playwright profiles (`.libra_profiles/<connector>`, gitignored) with headed `first_run_login()` (Libra never sees passwords, 2FA, CAPTCHAs, or QR codes).
+  - Centralized structure-based ARIA/role/label `SELECTORS` per connector + `health_check()` reporting exact broken selectors after UI updates; never guesses when a selector fails.
+  - Strict JSON schema validation, Green/Amber risk tiers with spoken confirmation read-back bound to exact `(recipient, text)`, sliding-window send rate limiter (`max_sends_per_minute=3`), `<<<UNTRUSTED_EXTERNAL_DATA>>>` prompt-injection delimiter wrapping, automatic Gaming Mode disable, and local-only `logs/connector_actions.jsonl` audit log (never logging others' message contents).
+- **Discord Web Connector (`tools/connectors/discord_connector.py`)**: `send_discord_message(contact, text)` via isolated Playwright `Ctrl+K` quick switcher with fuzzy contact matching and disambiguation, `discord_health_check`, `discord_login`.
+- **WhatsApp Web Connector (`tools/connectors/whatsapp_connector.py`)**: `send_whatsapp_message(contact, text)` with QR login detection, fuzzy contact matching and disambiguation, `whatsapp_health_check`, `whatsapp_login`.
+- **Spotify Connector (`tools/connectors/spotify_connector.py`) & Extended `tools/spotify_agent.py`**: Official Spotify Web API (`play`, `pause`, `search`, `queue`, `volume`) with OAuth credentials and token caching stored exclusively in Windows Credential Manager via `keyring` (`KeyringSpotifyCacheHandler`), plus isolated Playwright Web Player fallback when API is unavailable.
+- **Natural-language voice routing (`core/llm.py`)**: Voice commands for Discord/WhatsApp messaging, spoken Amber confirmation (`confirm`/`cancel`), contact disambiguation, health checks, first-run login, and Spotify queue/volume/search.
+- **Mocked-page test suite (`tests/test_web_connectors.py`)**: HTML-DOM-backed Playwright page tests for Discord, WhatsApp, and Spotify plus framework security/isolation tests.
+
+### Security
+- **Removed hardcoded Spotify Client ID & Client Secret** from `tools/spotify_agent.py` and migrated credential/token storage to `keyring`.
+- Added `.libra_profiles/`, `.cache*`, and `*.cookies` to `.gitignore`.
+
 ## [Unreleased] - Phase 1: Gaming Mode (Zero-Stutter & Anti-Cheat Safe)
 
 ### Added

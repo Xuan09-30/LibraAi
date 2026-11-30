@@ -62,5 +62,12 @@
         "max_cpu_threads": 2,
         "allow_large_vram_bypass": false,
         "status_log_interval_sec": 30.0
+    },
+    "connectors": {
+        "profiles_dir": ".libra_profiles",
+        "max_sends_per_minute": 3,
+        "confirmation_ttl_sec": 120,
+        "default_timeout_ms": 15000,
+        "audit_log_path": "logs/connector_actions.jsonl"
     }
 }

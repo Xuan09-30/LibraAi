@@ -166,6 +166,9 @@ class LocalLLM:
         self.vram_governor.register_listener(self._on_gaming_mode_event)
         self.vram_governor.start()
         self.gui_control = GUIControlAgent()
+        from tools.connectors import get_connector_registry
+        self.connector_registry = get_connector_registry()
+        self.pending_connector_disambiguation: Optional[Dict[str, Any]] = None
         self.pending_chrome_profile: Optional[List[Dict[str, str]]] = None
         self.conversation_history = []
         self.last_context: Dict[str, Any] = {
@@ -1072,6 +1075,203 @@ class LocalLLM:
         ]
         return any(sig in q_lower for sig in realtime_signals) or any(re.search(pat, q_lower) for pat in temporal_news_signals)
 
+    def _handle_web_connector_intent(
+        self,
+        prompt: str,
+        cleaned_query: str,
+        q_lower: str,
+        dry_run: bool = True,
+        client_scope: str = "local_desktop",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Routes natural-language requests for registered Web App Connectors
+        (Discord, WhatsApp, Spotify) plus spoken Amber confirmation & contact disambiguation.
+        Strictly local_desktop-only and automatically blocked in Gaming Mode.
+        """
+        registry = getattr(self, "connector_registry", None)
+        if registry is None:
+            return None
+
+        # A. Spoken Amber Confirmation Resolution (yes/confirm vs no/cancel)
+        pending_conf = registry.get_pending_confirmation()
+        if pending_conf is not None and client_scope == "local_desktop":
+            confirm_re = r"^(?:yes|yeah|yep|confirm|confirmed|send\s+it|yes\s+send\s+it|go\s+ahead|do\s+it|proceed)[\.\?!]*$"
+            cancel_re = r"^(?:no|nope|cancel|abort|never\s*mind|stop|don't\s+send|do\s+not\s+send)[\.\?!]*$"
+            if re.search(confirm_re, q_lower):
+                res = registry.execute(
+                    tool_name=pending_conf["tool_name"],
+                    args=pending_conf["args"],
+                    confirmed=True,
+                    confirmation_id=pending_conf["confirmation_id"],
+                    dry_run=dry_run,
+                )
+                if not dry_run:
+                    self.session_state["last_action"] = pending_conf["tool_name"]
+                    self._record_turn(prompt, res.get("voice_response", ""))
+                return res
+            if re.search(cancel_re, q_lower):
+                registry.cancel_pending_confirmation(pending_conf["confirmation_id"])
+                res = {
+                    "action": pending_conf["tool_name"],
+                    "status": "cancelled",
+                    "connector": pending_conf["connector"],
+                    "voice_response": f"Cancelled sending that {pending_conf['connector'].capitalize()} message.",
+                }
+                if not dry_run:
+                    self._record_turn(prompt, res["voice_response"])
+                return res
+
+        # B. Pending Contact Disambiguation Resolution (e.g. "the first one", "2", or exact name)
+        if self.pending_connector_disambiguation is not None and client_scope == "local_desktop":
+            disamb = self.pending_connector_disambiguation
+            matches: List[str] = disamb.get("matches", [])
+            chosen: Optional[str] = None
+            ordinals = {"first": 0, "1": 0, "one": 0, "second": 1, "2": 1, "two": 1, "third": 2, "3": 2, "three": 2, "fourth": 3, "4": 3, "fifth": 4, "5": 4}
+            for word, idx in ordinals.items():
+                if re.search(rf"\b(?:the\s+)?{word}(?:\s+one)?\b", q_lower) and idx < len(matches):
+                    chosen = matches[idx]
+                    break
+            if chosen is None:
+                for cand in matches:
+                    if cand.lower() in q_lower or q_lower in cand.lower():
+                        chosen = cand
+                        break
+            if chosen is not None:
+                self.pending_connector_disambiguation = None
+                res = registry.execute(
+                    tool_name=disamb["tool_name"],
+                    args={"contact": chosen, "text": disamb["text"]},
+                    confirmed=False,
+                    dry_run=dry_run,
+                )
+                return res
+            if re.search(r"\b(?:cancel|never\s*mind|forget\s+it|none)\b", q_lower):
+                self.pending_connector_disambiguation = None
+                return {
+                    "action": disamb["tool_name"],
+                    "status": "cancelled",
+                    "voice_response": "Okay, cancelled that message.",
+                }
+
+        # C. Health-check commands
+        hc_match = re.search(
+            r"\b(?:run\s+|check\s+)?(discord|whatsapp|spotify)\s+(?:connector\s+)?(?:health\s*check|selectors?|status)\b"
+            r"|\bhealth\s*check\s+(?:for\s+)?(discord|whatsapp|spotify)\b",
+            q_lower,
+        )
+        if hc_match:
+            target_conn = (hc_match.group(1) or hc_match.group(2)).strip().lower()
+            tool_name = f"{target_conn}_health_check"
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response(tool_name, client_scope=client_scope)
+            if dry_run:
+                return {
+                    "action": tool_name,
+                    "connector": target_conn,
+                    "status": "dry_run",
+                    "voice_response": f"Prepared {target_conn.capitalize()} connector health check.",
+                }
+            return registry.execute(tool_name, args={}, dry_run=False)
+
+        # D. First-run headed manual login commands
+        login_match = re.search(
+            r"^(?:please\s+)?(?:log\s*in(?:\s+to)?|sign\s*in(?:\s+to)?|connect|setup|set\s+up)\s+(discord|whatsapp|spotify)(?:\s+(?:web|connector|account))?[\.\?!]*$"
+            r"|^(?:please\s+)?(discord|whatsapp|spotify)\s+(?:web\s+)?log\s*in[\.\?!]*$",
+            q_lower,
+        )
+        if login_match:
+            target_conn = (login_match.group(1) or login_match.group(2)).strip().lower()
+            tool_name = f"{target_conn}_login"
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response(tool_name, client_scope=client_scope)
+            return registry.execute(tool_name, args={}, dry_run=dry_run)
+
+        # E. Discord & WhatsApp message sending (Amber tier)
+        msg_patterns = [
+            # "send a discord/whatsapp message to <contact> saying <text>"
+            r"(?:please\s+)?send\s+(?:a\s+)?(discord|whatsapp)\s+(?:message|dm)\s+to\s+(.+?)\s+(?:saying|that\s+says|with\s+message|:)\s+(.+)$",
+            # "message/dm/text <contact> on discord/whatsapp saying <text>"
+            r"(?:please\s+)?(?:message|dm|text|send\s+a\s+message\s+to)\s+(.+?)\s+on\s+(discord|whatsapp)\s+(?:saying|that\s+says|:)\s+(.+)$",
+            # "whatsapp/discord <contact> saying <text>"
+            r"^(?:please\s+)?(discord|whatsapp)\s+(.+?)\s+(?:saying|:)\s+(.+)$",
+        ]
+        for idx, pat in enumerate(msg_patterns):
+            m = re.search(pat, cleaned_query, re.IGNORECASE)
+            if m:
+                if idx == 1:
+                    contact_raw, platform_raw, body_raw = m.group(1), m.group(2), m.group(3)
+                else:
+                    platform_raw, contact_raw, body_raw = m.group(1), m.group(2), m.group(3)
+                platform = platform_raw.strip().lower()
+                contact = contact_raw.strip().strip("\"'")
+                body = body_raw.strip().strip("\"'")
+                tool_name = f"send_{platform}_message"
+                if client_scope != "local_desktop":
+                    return self._sandbox_blocked_response(tool_name, client_scope=client_scope)
+                if dry_run:
+                    conn = registry.get_connector(platform)
+                    pending = conn.confirmation_mgr.create(
+                        connector=platform,
+                        tool_name=tool_name,
+                        recipient=contact,
+                        text=body,
+                        args={"contact": contact, "text": body},
+                    )
+                    return {
+                        "action": tool_name,
+                        "connector": platform,
+                        "status": "confirmation_required",
+                        "risk_tier": "amber",
+                        "confirmation_id": pending["confirmation_id"],
+                        "recipient": contact,
+                        "text": body,
+                        "args": {"contact": contact, "text": body},
+                        "voice_response": pending["readback"],
+                    }
+                res = registry.execute(tool_name, args={"contact": contact, "text": body}, confirmed=False, dry_run=False)
+                if res.get("status") == "disambiguation_needed":
+                    self.pending_connector_disambiguation = {
+                        "tool_name": tool_name,
+                        "connector": platform,
+                        "matches": res.get("matches", []),
+                        "text": body,
+                    }
+                return res
+
+        # F. Extended Spotify Connector commands (queue, volume, search)
+        sp_queue = (
+            re.search(r"^(?:please\s+)?(?:queue|add)\s+(.+?)\s+(?:to\s+(?:my\s+)?spotify\s+queue|on\s+spotify\s+queue|to\s+the\s+spotify\s+queue|on\s+spotify)[\.\?!]*$", cleaned_query, re.IGNORECASE)
+            or re.search(r"^(?:please\s+)?spotify\s+queue\s+(.+)[\.\?!]*$", cleaned_query, re.IGNORECASE)
+        )
+        if sp_queue and ("queue" in q_lower):
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
+            song_q = sp_queue.group(1).strip()
+            return registry.execute("spotify_control", args={"action": "queue", "query": song_q}, dry_run=dry_run)
+
+        sp_vol = re.search(
+            r"\b(?:set\s+)?spotify\s+volume(?:\s+to)?\s+(\d{1,3})\s*%?(?:\s*percent)?\b",
+            q_lower,
+        )
+        if sp_vol:
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
+            vol_val = max(0, min(100, int(sp_vol.group(1))))
+            return registry.execute("spotify_control", args={"action": "volume", "volume_percent": vol_val}, dry_run=dry_run)
+
+        sp_search = re.search(
+            r"^(?:please\s+)?search\s+spotify\s+(?:for\s+)?(.+)[\.\?!]*$",
+            cleaned_query,
+            re.IGNORECASE,
+        )
+        if sp_search:
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
+            q_term = sp_search.group(1).strip()
+            return registry.execute("spotify_control", args={"action": "search", "query": q_term}, dry_run=dry_run)
+
+        return None
+
     def plan(self, prompt: str, dry_run: bool = True, client_scope: str = "local_desktop") -> dict:
         """
         Plans the action for a given user prompt.
@@ -1193,6 +1393,19 @@ class LocalLLM:
                 plan_res["voice_response"] = msg
                 self._record_turn(prompt, msg)
             return plan_res
+
+        # -------------------------------------------------------------
+        # 1.05 WEB APP CONNECTORS (Discord, WhatsApp, Spotify + Amber Confirm)
+        # -------------------------------------------------------------
+        conn_res = self._handle_web_connector_intent(
+            prompt=prompt,
+            cleaned_query=cleaned_query,
+            q_lower=q_lower,
+            dry_run=dry_run,
+            client_scope=client_scope,
+        )
+        if conn_res is not None:
+            return conn_res
 
         # -------------------------------------------------------------
         # 1.1 CREATOR & IDENTITY INQUIRIES

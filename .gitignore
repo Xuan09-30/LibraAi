@@ -23,3 +23,8 @@ logs/
 test_grab.png
 assets/uploads/
 assets/vault/fact_*
+
+# Persistent isolated connector browser profiles & OAuth caches (NEVER commit)
+.libra_profiles/
+.cache*
+*.cookies

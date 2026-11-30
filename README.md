@@ -160,6 +160,25 @@ Libra automatically detects competitive games via `psutil` (zero hooks, Riot Van
 
 ---
 
+## 🔌 Web App Connectors (`tools/connectors/`)
+
+Libra uses a generic, allow-listed connector framework where **one connector = one file + one JSON schema** registered in [`ConnectorRegistry`](tools/connectors/base.py) and exposed to `local_desktop` via `SupervisorHub`:
+
+- **Isolated Persistent Profiles**: Each connector stores its Playwright session in `.libra_profiles/<connector>` (gitignored, separate from your real Chrome profile). Never moves your real mouse or keyboard, and automatically disables in Gaming Mode.
+- **Manual First-Run Login**: Say *"log in to Discord"* or *"log in to WhatsApp"* to open a headed Chromium window and sign in (password, 2FA, QR) yourself. Libra never stores or sees passwords or verification codes.
+- **Risk Tiers, Rate Limiting & Untrusted Data**:
+  - **Green tier** (auto-run): read-only actions, search, Spotify play/pause/search/queue/volume, health-checks.
+  - **Amber tier** (spoken confirmation required): sending messages (`send_discord_message`, `send_whatsapp_message`). Libra reads back the exact recipient and text before sending, rate-limits sends (`connectors.max_sends_per_minute`, default `3`), and logs `(what, to whom, when)` locally in `logs/connector_actions.jsonl` without storing others' messages.
+  - All incoming web content is wrapped in `<<<UNTRUSTED_EXTERNAL_DATA>>>` blocks so it can never trigger tools.
+- **Structure-Based Selectors & Health Checks**: Selectors live in one `SELECTORS` section per connector (ARIA roles/labels). Say *"run Discord health check"* / *"run WhatsApp health check"* / *"run Spotify health check"* to see which selectors broke after an app update.
+- **Built-in Connectors**:
+  1. **Discord Web** (`tools/connectors/discord_connector.py`): `send_discord_message(contact, text)` via `Ctrl+K` quick switcher with fuzzy matching and disambiguation.
+  2. **WhatsApp Web** (`tools/connectors/whatsapp_connector.py`): `send_whatsapp_message(contact, text)` with one-time QR login.
+  3. **Spotify** (`tools/connectors/spotify_connector.py` + `tools/spotify_agent.py`): Official Spotify Web API (`play`, `pause`, `search`, `queue`, `volume`) with OAuth credentials and tokens stored in Windows Credential Manager (`keyring`), falling back to the isolated Web Player only if the API isn't available.
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License.
+
 

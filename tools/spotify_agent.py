@@ -18,45 +18,145 @@ VK_VOLUME_UP = 0xAF
 KEYEVENTF_KEYUP = 0x0002
 
 
+try:
+    import keyring
+    KEYRING_AVAILABLE = True
+except ImportError:
+    keyring = None
+    KEYRING_AVAILABLE = False
+
+SPOTIFY_KEYRING_SERVICE = "LibraAi_Spotify"
+
+
+class KeyringSpotifyCacheHandler:
+    """
+    Spotipy-compatible OAuth token cache handler backed by Windows Credential Manager
+    (via `keyring`). Keeps OAuth access/refresh tokens out of plaintext files and git.
+    """
+
+    def __init__(self, service: str = SPOTIFY_KEYRING_SERVICE, key: str = "oauth_token"):
+        self.service = service
+        self.key = key
+
+    def get_cached_token(self) -> Optional[Dict[str, Any]]:
+        if not KEYRING_AVAILABLE or keyring is None:
+            return None
+        try:
+            raw = keyring.get_password(self.service, self.key)
+            if raw:
+                return json.loads(raw)
+        except Exception:
+            pass
+        return None
+
+    def save_token_to_cache(self, token_info: Dict[str, Any]):
+        if not KEYRING_AVAILABLE or keyring is None or not token_info:
+            return
+        try:
+            keyring.set_password(self.service, self.key, json.dumps(token_info))
+        except Exception:
+            pass
+
+
 class SpotifyAgent:
     """
-    Zero-Latency Hardware Media Controller & Spotify Agent.
-    Executes Windows Hardware Virtual Media Keys (VK_MEDIA_*) via user32.keybd_event
-    for sub-millisecond, zero-credential playback control across Spotify, YouTube,
-    Chrome, VLC, and local players, while maintaining Spotipy API compatibility.
+    Spotify Web API (OAuth + keyring) & Zero-Latency Media Controller.
+    Prefers official Spotify Web API for play/pause/search/queue/volume when
+    authenticated, keeping all credentials & OAuth tokens strictly in keyring.
     """
 
-    def __init__(self, config_path: str = "config.json"):
-        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        self.config_path = os.path.join(project_root, config_path)
-        self.sp = None
-        self._init_spotify()
+    def __init__(self, config_path: str = "config.json", sp_client: Optional[Any] = None):
+        self.project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        self.config_path = os.path.join(self.project_root, config_path)
+        self.local_config_path = os.path.join(self.project_root, "config.local.json")
+        self.sp = sp_client
+        if self.sp is None:
+            self._init_spotify()
+
+    @staticmethod
+    def store_credentials_in_keyring(
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str = "http://127.0.0.1:8888/callback",
+    ) -> bool:
+        """Stores Spotify Developer App credentials securely in Windows Credential Manager via keyring."""
+        if not KEYRING_AVAILABLE or keyring is None:
+            return False
+        keyring.set_password(SPOTIFY_KEYRING_SERVICE, "client_id", client_id.strip())
+        keyring.set_password(SPOTIFY_KEYRING_SERVICE, "client_secret", client_secret.strip())
+        keyring.set_password(SPOTIFY_KEYRING_SERVICE, "redirect_uri", redirect_uri.strip())
+        return True
+
+    def _load_spotify_credentials(self) -> tuple[str, str, str]:
+        """
+        Loads Spotify credentials in strict security priority:
+          1. OS Credential Manager via `keyring` (service='LibraAi_Spotify')
+          2. Environment variables (`SPOTIPY_CLIENT_ID`, `SPOTIPY_CLIENT_SECRET`, `SPOTIPY_REDIRECT_URI`)
+          3. Untracked `config.local.json` (never hardcoded in source)
+        """
+        client_id = ""
+        client_secret = ""
+        redirect_uri = "http://127.0.0.1:8888/callback"
+
+        if KEYRING_AVAILABLE and keyring is not None:
+            try:
+                client_id = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "client_id") or ""
+                client_secret = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "client_secret") or ""
+                kr_redir = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "redirect_uri")
+                if kr_redir:
+                    redirect_uri = kr_redir
+            except Exception:
+                pass
+
+        if not client_id:
+            client_id = os.environ.get("SPOTIPY_CLIENT_ID", "")
+        if not client_secret:
+            client_secret = os.environ.get("SPOTIPY_CLIENT_SECRET", "")
+        if os.environ.get("SPOTIPY_REDIRECT_URI"):
+            redirect_uri = os.environ["SPOTIPY_REDIRECT_URI"]
+
+        if (not client_id or not client_secret) and os.path.exists(self.local_config_path):
+            try:
+                with open(self.local_config_path, "r", encoding="utf-8") as f:
+                    lcfg = json.load(f)
+                sp_block = lcfg.get("spotify", {}) if isinstance(lcfg.get("spotify"), dict) else {}
+                client_id = client_id or sp_block.get("client_id") or lcfg.get("spotify_client_id", "")
+                client_secret = client_secret or sp_block.get("client_secret") or lcfg.get("spotify_client_secret", "")
+                redirect_uri = sp_block.get("redirect_uri") or lcfg.get("spotify_redirect_uri", redirect_uri)
+            except Exception:
+                pass
+
+        return client_id.strip(), client_secret.strip(), redirect_uri.strip()
 
     def _init_spotify(self):
-        """Initializes optional Spotipy OAuth if configured."""
-        if not os.path.exists(self.config_path):
-            return
+        """Initializes official Spotipy OAuth using keyring credentials and keyring token cache."""
         try:
             import spotipy
             from spotipy.oauth2 import SpotifyOAuth
 
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                client_id = cfg.get("spotify_client_id") or cfg.get("REDACTED_SPOTIFY_CLIENT_ID")
-                client_secret = cfg.get("spotify_client_secret") or cfg.get("REDACTED_SPOTIFY_CLIENT_SECRET")
-                redirect_uri = cfg.get("spotify_redirect_uri", "http://127.0.0.1:8888/callback")
-
+            client_id, client_secret, redirect_uri = self._load_spotify_credentials()
             if client_id and client_secret:
-                scope = "user-top-read user-read-recently-played playlist-read-private user-modify-playback-state"
-                self.sp = spotipy.Spotify(auth_manager=SpotifyOAuth(
-                    client_id=client_id,
-                    client_secret=client_secret,
-                    redirect_uri=redirect_uri,
-                    scope=scope,
-                    open_browser=False
-                ))
+                scope = (
+                    "user-top-read user-read-recently-played playlist-read-private "
+                    "user-read-playback-state user-modify-playback-state"
+                )
+                cache_handler = KeyringSpotifyCacheHandler()
+                self.sp = spotipy.Spotify(
+                    auth_manager=SpotifyOAuth(
+                        client_id=client_id,
+                        client_secret=client_secret,
+                        redirect_uri=redirect_uri,
+                        scope=scope,
+                        open_browser=False,
+                        cache_handler=cache_handler,
+                    )
+                )
         except Exception as e:
             print(f"[Spotify Init Note]: {e}")
+
+    def has_api_access(self) -> bool:
+        """Returns True if an authenticated Spotipy Web API client is configured."""
+        return self.sp is not None
 
     def _send_virtual_key(self, vk_code: int, dry_run: bool = False) -> bool:
         """Sends a hardware virtual key down and up event via user32.keybd_event."""
@@ -437,3 +537,204 @@ class SpotifyAgent:
         except Exception as e:
             print(f"[Spotify Read Error]: {e}")
             return []
+
+    # ------------------------------------------------------------------
+    # Extended Official Spotify Web API Controls (OAuth + keyring)
+    # ------------------------------------------------------------------
+    def api_search(
+        self,
+        query: str,
+        limit: int = 5,
+        item_type: str = "track",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Searches tracks/artists/albums via official Spotify Web API."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return {"status": "error", "mode": "api", "error": "Search query is empty."}
+        if dry_run:
+            return {
+                "status": "success",
+                "mode": "dry_run",
+                "action": "search",
+                "query": clean_q,
+                "results": [],
+                "voice_response": f"Prepared Spotify API search for {clean_q}.",
+            }
+        if not self.sp:
+            return {"status": "api_unavailable", "mode": "api", "error": "Spotify Web API not configured."}
+
+        try:
+            raw = self.sp.search(q=clean_q, limit=max(1, min(int(limit), 10)), type=item_type)
+            bucket = raw.get(f"{item_type}s", {}).get("items", []) or []
+            parsed = []
+            for item in bucket:
+                artists = ", ".join(a.get("name", "") for a in (item.get("artists") or []) if a.get("name"))
+                parsed.append({
+                    "name": item.get("name", ""),
+                    "artist": artists,
+                    "uri": item.get("uri", ""),
+                    "album": (item.get("album") or {}).get("name", "") if isinstance(item.get("album"), dict) else "",
+                })
+            if not parsed:
+                return {
+                    "status": "not_found",
+                    "mode": "api",
+                    "action": "search",
+                    "query": clean_q,
+                    "results": [],
+                    "voice_response": f"I couldn't find any Spotify results for {clean_q}.",
+                }
+            top = parsed[0]
+            top_label = f"{top['name']} by {top['artist']}" if top.get("artist") else top["name"]
+            return {
+                "status": "success",
+                "mode": "api",
+                "action": "search",
+                "query": clean_q,
+                "results": parsed,
+                "voice_response": f"Found {len(parsed)} Spotify results for {clean_q}. Top match is {top_label}.",
+            }
+        except Exception as e:
+            return {"status": "api_error", "mode": "api", "error": str(e)}
+
+    def api_play(
+        self,
+        query: Optional[str] = None,
+        uri: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Starts or resumes playback via official Spotify Web API."""
+        if dry_run:
+            label = query or uri or "current playback"
+            return {
+                "status": "success",
+                "mode": "dry_run",
+                "action": "play",
+                "voice_response": f"Prepared Spotify API playback for {label}.",
+            }
+        if not self.sp:
+            return {"status": "api_unavailable", "mode": "api", "error": "Spotify Web API not configured."}
+
+        try:
+            target_uri = (uri or "").strip()
+            track_label = (query or "").strip()
+            if not target_uri and track_label:
+                search_res = self.api_search(track_label, limit=1, item_type="track", dry_run=False)
+                if search_res.get("status") != "success" or not search_res.get("results"):
+                    return search_res
+                top = search_res["results"][0]
+                target_uri = top["uri"]
+                track_label = f"{top['name']} by {top['artist']}" if top.get("artist") else top["name"]
+
+            if target_uri:
+                if ":track:" in target_uri:
+                    self.sp.start_playback(uris=[target_uri])
+                else:
+                    self.sp.start_playback(context_uri=target_uri)
+                return {
+                    "status": "success",
+                    "mode": "api",
+                    "action": "play",
+                    "uri": target_uri,
+                    "track": track_label,
+                    "voice_response": f"Playing {track_label or 'your selection'} on Spotify.",
+                }
+
+            self.sp.start_playback()
+            return {
+                "status": "success",
+                "mode": "api",
+                "action": "play",
+                "voice_response": "Resumed Spotify playback.",
+            }
+        except Exception as e:
+            return {"status": "api_error", "mode": "api", "error": str(e)}
+
+    def api_pause(self, dry_run: bool = False) -> Dict[str, Any]:
+        """Pauses active playback via official Spotify Web API."""
+        if dry_run:
+            return {
+                "status": "success",
+                "mode": "dry_run",
+                "action": "pause",
+                "voice_response": "Prepared Spotify API pause.",
+            }
+        if not self.sp:
+            return {"status": "api_unavailable", "mode": "api", "error": "Spotify Web API not configured."}
+        try:
+            self.sp.pause_playback()
+            return {
+                "status": "success",
+                "mode": "api",
+                "action": "pause",
+                "voice_response": "Paused Spotify.",
+            }
+        except Exception as e:
+            return {"status": "api_error", "mode": "api", "error": str(e)}
+
+    def api_queue(
+        self,
+        query: Optional[str] = None,
+        uri: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Adds a track to the Spotify playback queue via official Spotify Web API."""
+        if dry_run:
+            return {
+                "status": "success",
+                "mode": "dry_run",
+                "action": "queue",
+                "voice_response": f"Prepared Spotify API queue for {query or uri}.",
+            }
+        if not self.sp:
+            return {"status": "api_unavailable", "mode": "api", "error": "Spotify Web API not configured."}
+        try:
+            target_uri = (uri or "").strip()
+            track_label = (query or "").strip()
+            if not target_uri:
+                if not track_label:
+                    return {"status": "error", "mode": "api", "error": "Provide a song query or URI to queue."}
+                search_res = self.api_search(track_label, limit=1, item_type="track", dry_run=False)
+                if search_res.get("status") != "success" or not search_res.get("results"):
+                    return search_res
+                top = search_res["results"][0]
+                target_uri = top["uri"]
+                track_label = f"{top['name']} by {top['artist']}" if top.get("artist") else top["name"]
+
+            self.sp.add_to_queue(uri=target_uri)
+            return {
+                "status": "success",
+                "mode": "api",
+                "action": "queue",
+                "uri": target_uri,
+                "track": track_label,
+                "voice_response": f"Added {track_label or 'the track'} to your Spotify queue.",
+            }
+        except Exception as e:
+            return {"status": "api_error", "mode": "api", "error": str(e)}
+
+    def api_set_volume(self, volume_percent: int, dry_run: bool = False) -> Dict[str, Any]:
+        """Sets Spotify device playback volume (0-100) via official Spotify Web API."""
+        clamped = max(0, min(100, int(volume_percent)))
+        if dry_run:
+            return {
+                "status": "success",
+                "mode": "dry_run",
+                "action": "volume",
+                "volume_percent": clamped,
+                "voice_response": f"Prepared Spotify volume set to {clamped}%.",
+            }
+        if not self.sp:
+            return {"status": "api_unavailable", "mode": "api", "error": "Spotify Web API not configured."}
+        try:
+            self.sp.volume(clamped)
+            return {
+                "status": "success",
+                "mode": "api",
+                "action": "volume",
+                "volume_percent": clamped,
+                "voice_response": f"Set Spotify volume to {clamped} percent.",
+            }
+        except Exception as e:
+            return {"status": "api_error", "mode": "api", "error": str(e)}

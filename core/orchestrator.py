@@ -10,6 +10,7 @@ from core.text_cleaner import normalize_for_tts
 from core.telemetry import profiler
 from core.dispatcher import is_weather_intent, dispatch_weather
 from tools.computer_use_agent import AutonomousComputerUseAgent
+from tools.connectors import get_connector_registry
 
 
 def normalize_trigger(text: str) -> str:
@@ -47,6 +48,15 @@ BLOCKED_REMOTE_ACTIONS = {
     "spotify_action",
     "spotify_play",
     "spotify_now_playing",
+    "spotify_control",
+    "spotify_health_check",
+    "spotify_login",
+    "send_discord_message",
+    "discord_health_check",
+    "discord_login",
+    "send_whatsapp_message",
+    "whatsapp_health_check",
+    "whatsapp_login",
     "media_control",
     "game_mode",
     "toggle_game_mode",
@@ -95,6 +105,8 @@ DESTRUCTIVE_MACRO_ACTIONS = {
     "delete_folder",
     "remove_file",
     "send_email",
+    "send_discord_message",
+    "send_whatsapp_message",
     "install_package",
     "install_app",
     "uninstall_app",
@@ -215,6 +227,7 @@ class SupervisorHub:
         self.utility_belt = self.llm.utility_belt
         self.window_engine = self.llm.window_engine
         self.idle_daemon = self.llm.idle_daemon
+        self.connector_registry = getattr(self.llm, "connector_registry", None) or get_connector_registry()
 
     @property
     def attached_file_path(self) -> Optional[str]:
@@ -265,18 +278,24 @@ class SupervisorHub:
 
         return [prompt]
 
+    def get_connector_schemas(self) -> Dict[str, Dict[str, Any]]:
+        """Returns the JSON schemas for all registered web app connector tools."""
+        return self.connector_registry.get_schemas() if self.connector_registry else {}
+
     def get_registered_tools(self, client_scope: str = "local_desktop") -> set:
         """
         Returns the registered tool allowlist for the given client_scope.
-        remote_web and remote_host sessions never get OS-control or terminal tools registered.
+        remote_web and remote_host sessions never get OS-control or connector tools registered.
         """
         if client_scope == "remote_web":
             return set(REMOTE_WEB_ALLOWED_TOOLS)
         if client_scope == "remote_host":
             return set(REMOTE_HOST_ALLOWED_TOOLS)
+        connector_tools = self.connector_registry.get_tool_names() if self.connector_registry else set()
         return (
             set(REMOTE_HOST_ALLOWED_TOOLS)
             | set(BLOCKED_REMOTE_ACTIONS)
+            | connector_tools
             | {
                 "show_ui",
                 "hide_ui",
@@ -293,6 +312,9 @@ class SupervisorHub:
                 "client_scope": client_scope,
                 "blocked_action": action
             }
+        if self.connector_registry and action in self.connector_registry.get_tool_names():
+            # Never bypass Amber spoken confirmation via cached macros
+            return self.connector_registry.execute(action, args=args, confirmed=False, dry_run=dry_run)
         if action == "open_app":
             target = args.get("app_id") or args.get("target", "")
             res = self.llm.dispatcher.launch_app(target, dry_run=dry_run)
