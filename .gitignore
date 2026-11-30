@@ -4,6 +4,8 @@ __pycache__/
 *.py[cod]
 .env
 config.local.json
+.cache
+.cache-*
 assets/google_desktop_token.json
 assets/*client_secret*.json
 

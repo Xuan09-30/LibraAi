@@ -28,23 +28,43 @@ class SpotifyAgent:
 
     def __init__(self, config_path: str = "config.json"):
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        self.project_root = project_root
         self.config_path = os.path.join(project_root, config_path)
+        self.local_config_path = os.path.join(project_root, "config.local.json")
         self.sp = None
         self._init_spotify()
 
     def _init_spotify(self):
-        """Initializes optional Spotipy OAuth if configured."""
-        if not os.path.exists(self.config_path):
-            return
+        """Initializes optional Spotipy OAuth from config.local.json, config.json, or environment."""
         try:
             import spotipy
             from spotipy.oauth2 import SpotifyOAuth
 
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                client_id = cfg.get("spotify_client_id") or cfg.get("REDACTED_SPOTIFY_CLIENT_ID")
-                client_secret = cfg.get("spotify_client_secret") or cfg.get("REDACTED_SPOTIFY_CLIENT_SECRET")
-                redirect_uri = cfg.get("spotify_redirect_uri", "http://127.0.0.1:8888/callback")
+            cfg: Dict[str, Any] = {}
+            for path in (self.config_path, self.local_config_path):
+                if path and os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            cfg.update(loaded)
+
+            sp_block = cfg.get("spotify") if isinstance(cfg.get("spotify"), dict) else {}
+            client_id = (
+                os.environ.get("SPOTIPY_CLIENT_ID")
+                or cfg.get("spotify_client_id")
+                or sp_block.get("client_id")
+            )
+            client_secret = (
+                os.environ.get("SPOTIPY_CLIENT_SECRET")
+                or cfg.get("spotify_client_secret")
+                or sp_block.get("client_secret")
+            )
+            redirect_uri = (
+                os.environ.get("SPOTIPY_REDIRECT_URI")
+                or cfg.get("spotify_redirect_uri")
+                or sp_block.get("redirect_uri")
+                or "http://127.0.0.1:8888/callback"
+            )
 
             if client_id and client_secret:
                 scope = "user-top-read user-read-recently-played playlist-read-private user-modify-playback-state"
