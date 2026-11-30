@@ -835,6 +835,13 @@ class SemanticMemory:
             return [0.0] * self.dim
 
         try:
+            from core.vram_governor import get_vram_governor
+            if get_vram_governor().is_gaming_lite_mode():
+                return [0.0] * self.dim
+        except Exception:
+            pass
+
+        try:
 
             resp = requests.post(
 

@@ -139,6 +139,7 @@ from openwakeword.model import Model
 from core.vad import SileroVADDetector
 from core.wakeword_booster import WakeWordBooster
 from core.kokoro_tts import KokoroTTS
+from core.tts import AdaptiveTTS
 from core.stt import SpeechToText
 from core.llm import LocalLLM
 from core.orchestrator import SupervisorHub
@@ -277,8 +278,9 @@ class VoiceAssistantWorker(QThread):
         oww_model = Model(wakeword_models=active_models)
         self.telemetry_update.emit("WAKEWORD", "HEY LIBRA + STOP [BARGE-IN ONLINE]")
 
-        tts = KokoroTTS(voice="af_heart", device="cuda")
-        self.telemetry_update.emit("TTS_ENGINE", "KOKORO-82M [CUDA]")
+        kokoro_engine = KokoroTTS(voice="af_heart", device="cuda")
+        tts = AdaptiveTTS(kokoro_tts=kokoro_engine)
+        self.telemetry_update.emit("TTS_ENGINE", f"KOKORO-82M [{tts.device.upper()}]")
 
         stt = SpeechToText()
         self.telemetry_update.emit("STT_ENGINE", f"WHISPER [{stt.device.upper()}]")
@@ -321,6 +323,57 @@ class VoiceAssistantWorker(QThread):
         llm.tts = tts
         llm.stt = stt
         self.stt = stt
+
+        # Wire VRAMAutoGovernor transitions to automatically offload/restore STT & TTS
+        def _on_vram_mode_transition(event: str, payload: dict):
+            gov = getattr(llm, "vram_governor", None)
+            if event == "enter_gaming":
+                self.is_game_active = True
+                self.game_state_changed.emit(True)
+                def _enter_light():
+                    try:
+                        stt.set_light_mode(
+                            True,
+                            light_model=getattr(gov, "whisper_light_model", "small"),
+                            cpu_threads=getattr(gov, "max_cpu_threads", 2),
+                        )
+                        self.telemetry_update.emit("STT_ENGINE", f"WHISPER [{stt.model_size}/CPU int8]")
+                    except Exception as stt_err:
+                        print(f"[STT Light Mode Transition Warning]: {stt_err}")
+                    try:
+                        t_res = tts.set_light_mode(True)
+                        self.telemetry_update.emit("TTS_ENGINE", f"{t_res.get('backend', 'cpu').upper()} [0 VRAM]")
+                    except Exception as tts_err:
+                        print(f"[TTS Light Mode Transition Warning]: {tts_err}")
+                    self.telemetry_update.emit("LLM_CORE", f"GAMING LIGHT [{getattr(gov, 'cpu_model', 'qwen3:1.7b')} CPU]")
+                    if gov:
+                        snap = gov.get_status_snapshot(query_gpu=True)
+                        self.log_received.emit("SYSTEM", snap.get("status_line", "Gaming Light Mode active."))
+                threading.Thread(target=_enter_light, daemon=True, name="GamingLightEnter").start()
+            elif event == "exit_gaming":
+                self.is_game_active = False
+                self.game_state_changed.emit(False)
+                def _exit_light():
+                    try:
+                        stt.set_light_mode(False)
+                        self.telemetry_update.emit("STT_ENGINE", f"WHISPER [{stt.device.upper()}]")
+                    except Exception as stt_err:
+                        print(f"[STT Restore Warning]: {stt_err}")
+                    try:
+                        tts.set_light_mode(False)
+                        self.telemetry_update.emit("TTS_ENGINE", f"KOKORO-82M [{tts.device.upper()}]")
+                    except Exception as tts_err:
+                        print(f"[TTS Restore Warning]: {tts_err}")
+                    self.telemetry_update.emit("LLM_CORE", "QWEN3-INSTRUCT [SUPERVISOR]")
+                    if gov:
+                        snap = gov.get_status_snapshot(query_gpu=True)
+                        self.log_received.emit("SYSTEM", snap.get("status_line", "Normal Mode restored."))
+                threading.Thread(target=_exit_light, daemon=True, name="GamingLightExit").start()
+
+        if hasattr(llm, "vram_governor") and llm.vram_governor:
+            llm.vram_governor.register_listener(_on_vram_mode_transition)
+            if llm.vram_governor.is_gaming_lite_mode():
+                _on_vram_mode_transition("enter_gaming", {"reason": "startup"})
         try:
             from core.dictation import get_dictation_controller
             get_dictation_controller(stt_engine=stt)
@@ -463,7 +516,15 @@ class VoiceAssistantWorker(QThread):
                     out_stream_holder[0] = out_stream
 
                     while not self.interrupted.is_set():
-                        if sys.platform == "win32":
+                        _in_gaming_now = bool(
+                            getattr(self, "is_game_active", False)
+                            or (
+                                hasattr(llm, "vram_governor")
+                                and llm.vram_governor
+                                and llm.vram_governor.is_gaming_lite_mode()
+                            )
+                        )
+                        if sys.platform == "win32" and not _in_gaming_now:
                             try:
                                 u32 = ctypes.windll.user32
                                 if (u32.GetAsyncKeyState(0x11) & 0x8000) and (u32.GetAsyncKeyState(0x20) & 0x8000):

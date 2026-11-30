@@ -4609,41 +4609,60 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                 logger.debug(f"Audio session enumeration warning: {e}")
 
+        vram_snap = vram_gov.get_status_snapshot(query_gpu=True) if vram_gov and hasattr(vram_gov, "get_status_snapshot") else {}
+
         return {
-
             "status": "online",
-
+            "mode": vram_snap.get("mode", "GAMING_LIGHT" if lite_mode else "NORMAL"),
             "gaming_shield_active": shield_active,
-
             "gaming_lite_mode": lite_mode,
+            "pre_game_active": bool(vram_snap.get("pre_game_active", False)),
             "override_mode": getattr(vram_gov, "override_mode", "auto") if vram_gov else "auto",
-
+            "priority": vram_snap.get("priority", "NORMAL"),
+            "max_cpu_threads": vram_snap.get("max_cpu_threads", 2),
+            "cpu_model": vram_snap.get("cpu_model", "qwen3:1.7b"),
+            "libra_cpu_percent": vram_snap.get("libra_cpu_percent", 0.0),
+            "libra_ram_mb": vram_snap.get("libra_ram_mb", 0.0),
+            "libra_vram_mb": vram_snap.get("libra_vram_mb", 0.0),
+            "ollama_vram_mb": vram_snap.get("ollama_vram_mb", 0.0),
+            "status_line": vram_snap.get("status_line", ""),
             "anti_cheat_safe_mode": True,
-
             "zero_hooks_verified": True,
-
             "anti_cheat_compat": [
-
                 "EasyAntiCheat (Apex Legends)",
-
                 "Riot Vanguard (Valorant)",
-
                 "BattlEye",
-
                 "RICOCHET"
-
             ],
-
-            "active_game": running_game,
-
+            "active_game": running_game or (", ".join(vram_snap.get("active_games") or []) or None),
+            "active_games": vram_snap.get("active_games", []),
+            "active_pre_games": vram_snap.get("active_pre_games", []),
             "wake_threshold": 0.78 if shield_active else 0.58,
-
             "agc_status": "Bypassed (Game Shield Active)" if shield_active else "Active (Dynamic Gain)",
-
-            "audio_ducking_policy": "Disabled (100% Game Audio Protected)" if shield_active else "Desktop Media Ducking",
-
+            "audio_ducking_policy": "Disabled (Game Audio Never Touched)" if shield_active else "Desktop Media Ducking",
             "audio_sessions": audio_sessions
+        }
 
+    @app.post("/api/gaming/mode")
+    async def set_gaming_mode_override(payload: Dict[str, Any], auth: Dict[str, Any] = Depends(authenticate_request)):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Gaming mode control is restricted to Host.")
+        requested = str(payload.get("mode", "auto")).lower().strip()
+        if requested not in ("auto", "on", "off"):
+            raise HTTPException(status_code=400, detail="Invalid mode. Expected 'auto', 'on', or 'off'.")
+        dry_run = bool(payload.get("dry_run", False))
+        vram_gov = getattr(supervisor.llm, "vram_governor", None)
+        if vram_gov and hasattr(vram_gov, "set_override_mode"):
+            vram_gov.set_override_mode(requested, dry_run=dry_run)
+        if hasattr(supervisor.llm, "model_mgr") and supervisor.llm.model_mgr:
+            supervisor.llm.model_mgr.set_game_mode(requested == "on", dry_run=dry_run)
+        snap = vram_gov.get_status_snapshot(query_gpu=not dry_run) if vram_gov and hasattr(vram_gov, "get_status_snapshot") else {}
+        return {
+            "status": "success",
+            "override_mode": requested,
+            "mode": snap.get("mode", "GAMING_LIGHT" if requested == "on" else "NORMAL"),
+            "gaming_lite_mode": bool(vram_gov.is_gaming_lite_mode()) if vram_gov else (requested == "on"),
+            "status_line": snap.get("status_line", ""),
         }
 
     @app.post("/api/gaming/heal-audio")

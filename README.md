@@ -146,5 +146,20 @@ Open `http://localhost:8765` in your browser or install as a PWA on mobile via S
 
 ---
 
+## 🎮 Zero-Stutter Gaming Mode (Phase 1)
+
+Libra automatically detects competitive games via `psutil` (zero hooks, Riot Vanguard safe) and protects your GPU and CPU budget:
+
+- **Pre-game (`RiotClientServices.exe`)**: Unloads GPU Ollama models early (`keep_alive=0`) without staying in light mode while no game is running.
+- **In-game (`VALORANT-Win64-Shipping.exe`, `VALORANT.exe`, and configurable `gaming_mode.watched_processes` in `config.json`)**:
+  - Unloads all Ollama GPU models (`keep_alive=0`), switches STT to CPU `faster-whisper` (`small`/`int8`), switches TTS to CPU Piper (`en_US-amy-medium.onnx`, fallback CPU Kokoro), keeps `openWakeWord` on CPU, and runs quick replies on-demand via `qwen3:1.7b` (`num_gpu=0`, `keep_alive=0s`) or defers heavy requests with *"I'll handle that after your game."*
+  - Lowers priority of Libra **and** `ollama.exe` + runner processes to `BELOW_NORMAL` and caps CPU threads (default `2`).
+  - Disables `GetAsyncKeyState` polling, `pyautogui`, `uiautomation`, and all screen capture; `AudioDucker` never touches game audio sessions.
+  - Automatically restores normal mode, GPU models, priority, and threads when the game closes.
+- **Manual Voice / API Controls**: Say *"gaming mode on"*, *"gaming mode off"*, or *"gaming mode auto"*, or `POST /api/gaming/mode` (`{"mode": "on"|"off"|"auto"}`).
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License.
+

@@ -286,11 +286,19 @@ class AudioDucker:
     def duck_background_audio(self, target_level: float = 0.20) -> int:
         """
         Ducks non-Libra, non-game audio sessions down to target_level (default 20%).
-        If a protected game is running, skips ducking and ensures game volume is 100%.
+        In gaming mode or when any protected game has an active audio session, skips
+        ducking completely and NEVER touches the game's audio session.
         Returns the number of ducked application sessions.
         """
         if not PYCAW_AVAILABLE:
             return 0
+
+        try:
+            from core.vram_governor import get_vram_governor
+            if get_vram_governor().is_gaming_lite_mode():
+                return 0
+        except Exception:
+            pass
 
         current_pid = os.getpid()
         ducked_count = 0
@@ -298,30 +306,32 @@ class AudioDucker:
         with self._lock:
             try:
                 sessions = AudioUtilities.GetAllSessions()
-                # First pass: check if any protected game has an active audio session
+                # First pass: check if any protected game has an active audio session.
+                # NEVER query or mutate the game's ISimpleAudioVolume interface.
                 game_running = False
                 for session in sessions:
-                    proc = session.Process
-                    if not proc:
+                    try:
+                        proc = session.Process
+                        if not proc:
+                            continue
+                        pname = (proc.name() or "").lower()
+                    except Exception:
                         continue
-                    pname = (proc.name() or "").lower()
                     if self._is_game_process(pname):
                         game_running = True
-                        try:
-                            vol_ctl = session._ctl.QueryInterface(ISimpleAudioVolume)
-                            if float(vol_ctl.GetMasterVolume()) <= 0.25:
-                                vol_ctl.SetMasterVolume(1.0, None)
-                        except Exception:
-                            pass
+                        break
 
                 if game_running:
                     return 0
 
                 for session in sessions:
-                    proc = session.Process
-                    if not proc or proc.pid == current_pid:
+                    try:
+                        proc = session.Process
+                        if not proc or proc.pid == current_pid:
+                            continue
+                        pname = (proc.name() or "").lower()
+                    except Exception:
                         continue
-                    pname = (proc.name() or "").lower()
                     if pname in ["system", "idle", "audiodg.exe"] or self._is_game_process(pname):
                         continue
 
@@ -343,7 +353,7 @@ class AudioDucker:
                 return 0
 
     def restore_background_audio(self) -> int:
-        """Restores previously ducked application volumes to their original levels and heals stuck sessions."""
+        """Restores previously ducked non-game application volumes. Never touches game audio sessions."""
         if not PYCAW_AVAILABLE:
             return 0
 
@@ -352,11 +362,20 @@ class AudioDucker:
             try:
                 sessions = AudioUtilities.GetAllSessions()
                 for session in sessions:
-                    proc = session.Process
-                    if not proc:
+                    try:
+                        proc = session.Process
+                        if not proc:
+                            continue
+                        pid = session.ProcessId
+                        pname = (proc.name() or "").lower()
+                    except Exception:
                         continue
-                    pid = session.ProcessId
-                    pname = (proc.name() or "").lower()
+
+                    # Strictly never touch any protected game's audio session
+                    if self._is_game_process(pname):
+                        self._saved_volumes.pop(pid, None)
+                        continue
+
                     try:
                         volume = session._ctl.QueryInterface(ISimpleAudioVolume)
                         curr_vol = float(volume.GetMasterVolume())
@@ -366,11 +385,8 @@ class AudioDucker:
                                 orig_vol = 1.0
                             volume.SetMasterVolume(orig_vol, None)
                             restored_count += 1
-                        elif self._is_game_process(pname) and curr_vol <= 0.25:
-                            volume.SetMasterVolume(1.0, None)
-                            restored_count += 1
                         elif 0.14 <= curr_vol <= 0.21:
-                            # Heal session stuck at ducked volume from prior reload
+                            # Heal non-game session stuck at ducked volume from prior reload
                             volume.SetMasterVolume(1.0, None)
                             restored_count += 1
                     except Exception:

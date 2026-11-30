@@ -160,6 +160,10 @@ class LocalLLM:
         self.pending_clarification: Optional[Dict[str, Any]] = None
         self.chrome_mgr = ChromeProfileManager()
         self.vram_governor = get_vram_governor()
+        self._gaming_abort_event = threading.Event()
+        self._http_lock = threading.Lock()
+        self._active_http_sessions: set = set()
+        self.vram_governor.register_listener(self._on_gaming_mode_event)
         self.vram_governor.start()
         self.gui_control = GUIControlAgent()
         self.pending_chrome_profile: Optional[List[Dict[str, str]]] = None
@@ -180,18 +184,46 @@ class LocalLLM:
             "last_entity": None,
             "candidates": self.session_mgr.candidates
         }
-        # Non-blocking model residency warm-up with 60m keep-alive
+        # Non-blocking model residency warm-up with 15m keep-alive (skipped in gaming/pre-game)
         threading.Thread(target=self._warmup_model, daemon=True).start()
+
+    def _on_gaming_mode_event(self, event: str, payload: Dict[str, Any]):
+        """Handles VRAMAutoGovernor transitions; cleanly aborts in-flight GPU inference when a game starts."""
+        if event == "enter_gaming":
+            self._gaming_abort_event.set()
+            with self._http_lock:
+                sessions = list(self._active_http_sessions)
+            for sess in sessions:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+        elif event == "exit_gaming":
+            self._gaming_abort_event.clear()
+
+    @staticmethod
+    def _gaming_deferred_response(action: str = "chat") -> Dict[str, Any]:
+        return {
+            "action": action,
+            "status": "deferred_for_gaming",
+            "deferred_for_gaming": True,
+            "voice_response": "I'll handle that after your game.",
+        }
 
     def _warmup_model(self):
         try:
+            if self.vram_governor and (
+                self.vram_governor.is_gaming_lite_mode()
+                or self.vram_governor.is_pre_game_mode()
+            ):
+                return
             requests.post(
                 f"{self.host}/api/chat",
                 json={
                     "model": self.models.get("chat", "qwen3:8b"),
                     "messages": [{"role": "user", "content": "hi"}],
                     "stream": False,
-                    "keep_alive": "60m",
+                    "keep_alive": "15m",
                     "options": {"num_predict": 1}
                 },
                 timeout=10
@@ -304,6 +336,55 @@ class LocalLLM:
 
         return plan_res
 
+    def _prepare_ollama_target(
+        self,
+        model: str,
+        keep_alive: Optional[str],
+        options: Dict[str, Any],
+        as_json: bool = False,
+    ) -> tuple[Optional[str], Any, Dict[str, Any], bool]:
+        """
+        Resolves Ollama target model, keep_alive, and options respecting Gaming Mode:
+        - In Gaming Mode: forces CPU-only execution (num_gpu=0, num_thread=max_cpu_threads)
+          and on-demand keep_alive='0s' (never resident) on the configured cpu_model.
+          If cpu_model is unavailable or request is structured/heavy under defer policy,
+          signals deferral (model=None).
+        - In Pre-Game Mode: forces keep_alive='0s' so models don't linger in VRAM.
+        Returns (target_model_or_None, keep_alive, options, in_gaming_mode).
+        """
+        opts = dict(options or {})
+        gov = getattr(self, "vram_governor", None)
+        in_gaming = bool(gov and gov.is_gaming_lite_mode())
+        in_pre_game = bool(gov and gov.is_pre_game_mode())
+
+        if in_gaming:
+            cpu_model = getattr(gov, "cpu_model", "qwen3:1.7b")
+            max_threads = int(getattr(gov, "max_cpu_threads", 2))
+            cpu_ka = getattr(gov, "cpu_model_keep_alive", "0s")
+            policy = getattr(gov, "heavy_request_policy", "defer")
+
+            # Structured router / heavy calls defer immediately rather than taxing CPU
+            if as_json and policy == "defer":
+                return None, "0s", opts, True
+
+            has_cpu_model = bool(
+                getattr(self, "model_mgr", None)
+                and self.model_mgr.is_model_available(cpu_model)
+            )
+            if not has_cpu_model:
+                return None, "0s", opts, True
+
+            opts["num_gpu"] = 0
+            opts["num_thread"] = max_threads
+            opts["num_ctx"] = min(int(opts.get("num_ctx", 2048)), 2048)
+            opts["num_predict"] = min(int(opts.get("num_predict", 128)), 128)
+            return cpu_model, cpu_ka, opts, True
+
+        if in_pre_game:
+            return model, "0s", opts, False
+
+        return model, keep_alive, opts, False
+
     def call_ollama(
         self,
         model: str,
@@ -349,23 +430,41 @@ class LocalLLM:
             else:
                 keep_alive = "0s"
 
+        base_options = {
+            "temperature": temp,
+            "num_ctx": 8192,           # 8192 context window for expanded reasoning
+            "num_predict": num_predict # Voice turnaround
+        }
+        target_model, resolved_ka, resolved_opts, started_in_gaming = self._prepare_ollama_target(
+            model=model,
+            keep_alive=keep_alive,
+            options=base_options,
+            as_json=as_json,
+        )
+        if target_model is None:
+            return "" if as_json else "I'll handle that after your game."
+
         payload = {
-            "model": model,
+            "model": target_model,
             "messages": messages,
             "stream": False,
             "think": False,
-            "keep_alive": keep_alive,
-            "options": {
-                "temperature": temp,
-                "num_ctx": 8192,           # 8192 context window for expanded reasoning
-                "num_predict": num_predict # Voice turnaround
-            }
+            "keep_alive": resolved_ka,
+            "options": resolved_opts,
         }
         if as_json:
             payload["format"] = "json"
 
+        if not started_in_gaming:
+            self._gaming_abort_event.clear()
+
+        sess = requests.Session()
+        with self._http_lock:
+            self._active_http_sessions.add(sess)
         try:
-            response = requests.post(url, json=payload, timeout=max(timeout, 90))
+            response = sess.post(url, json=payload, timeout=max(timeout, 90))
+            if not started_in_gaming and self._gaming_abort_event.is_set():
+                return "" if as_json else "I'll handle that after your game."
             if response.status_code == 200:
                 resp_data = response.json()
                 content = resp_data.get("message", {}).get("content", "").strip()
@@ -385,7 +484,7 @@ class LocalLLM:
                     "eval_duration_ms": round(e_dur / 1e6, 2) if e_dur > 0 else 0.0,
                     "cached_tokens": cached_eval,
                     "saved_tokens": cached_eval,
-                    "model": model,
+                    "model": target_model,
                     "fast_path": False
                 }
                 return content
@@ -394,9 +493,19 @@ class LocalLLM:
                 from core.telemetry import profiler
                 profiler.record_metric("OLLAMA_HTTP_ERROR", float(response.status_code))
         except Exception as e:
+            if not started_in_gaming and self._gaming_abort_event.is_set():
+                print("[Gaming Shield] Aborted in-flight GPU inference cleanly as game started.")
+                return "" if as_json else "I'll handle that after your game."
             print(f"[Ollama Call Exception]: {e}")
             from core.telemetry import profiler
             profiler.record_metric("OLLAMA_TIMEOUT_OR_EXC", 1.0)
+        finally:
+            with self._http_lock:
+                self._active_http_sessions.discard(sess)
+            try:
+                sess.close()
+            except Exception:
+                pass
         return ""
 
     def stream_response_sentences(
@@ -412,7 +521,17 @@ class LocalLLM:
         at sentence boundaries ([.?!]) for real-time sentence-level TTS synthesis.
         """
         url = f"{self.host}/api/chat"
-        target_model = model or self.models.get("chat", "qwen3:8b")
+        req_model = model or self.models.get("chat", "qwen3:8b")
+        target_model, resolved_ka, resolved_opts, started_in_gaming = self._prepare_ollama_target(
+            model=req_model,
+            keep_alive="15m",
+            options={"temperature": 0.7, "num_ctx": 8192, "num_predict": 256},
+            as_json=False,
+        )
+        if target_model is None:
+            yield "I'll handle that after your game."
+            return
+
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -433,17 +552,22 @@ class LocalLLM:
             "model": target_model,
             "messages": messages,
             "stream": True,
-            "keep_alive": "60m",
-            "options": {
-                "temperature": 0.7,
-                "num_ctx": 8192,
-                "num_predict": 256
-            }
+            "keep_alive": resolved_ka,
+            "options": resolved_opts,
         }
 
+        if not started_in_gaming:
+            self._gaming_abort_event.clear()
+
+        sess = requests.Session()
+        with self._http_lock:
+            self._active_http_sessions.add(sess)
         try:
-            response = requests.post(url, json=payload, stream=True, timeout=timeout)
+            response = sess.post(url, json=payload, stream=True, timeout=timeout)
             if response.status_code != 200:
+                if not started_in_gaming and self._gaming_abort_event.is_set():
+                    yield "I'll handle that after your game."
+                    return
                 fallback = self.call_ollama(target_model, prompt, system_prompt=system_prompt)
                 if fallback:
                     yield fallback
@@ -453,6 +577,9 @@ class LocalLLM:
             sentence_regex = re.compile(r"^(.*?[.?!])(?:\s+|$)(.*)$", re.DOTALL)
 
             for line in response.iter_lines(decode_unicode=True):
+                if not started_in_gaming and self._gaming_abort_event.is_set():
+                    yield "I'll handle that after your game."
+                    return
                 if not line:
                     continue
                 try:
@@ -481,10 +608,21 @@ class LocalLLM:
                 yield leftover
 
         except Exception as e:
+            if not started_in_gaming and self._gaming_abort_event.is_set():
+                print("[Gaming Shield] Aborted in-flight streaming inference cleanly as game started.")
+                yield "I'll handle that after your game."
+                return
             print(f"[Streaming Error]: {e}")
             fallback = self.call_ollama(target_model, prompt, system_prompt=system_prompt)
             if fallback:
                 yield fallback
+        finally:
+            with self._http_lock:
+                self._active_http_sessions.discard(sess)
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def stream_chat_sentences(
         self,
@@ -499,8 +637,17 @@ class LocalLLM:
         allowing KokoroTTS to synthesize within <400ms time-to-first-audio.
         """
         url = f"{self.host}/api/chat"
-        target_model = model or (model_spec.get("active_model") or model_spec.get("requested_model") if model_spec else None) or self.models.get("chat", "qwen3:8b")
-        keep_alive = model_spec.get("keep_alive", "30m") if model_spec else "30m"
+        req_model = model or (model_spec.get("active_model") or model_spec.get("requested_model") if model_spec else None) or self.models.get("chat", "qwen3:8b")
+        req_ka = model_spec.get("keep_alive", "15m") if model_spec else "15m"
+        target_model, resolved_ka, resolved_opts, started_in_gaming = self._prepare_ollama_target(
+            model=req_model,
+            keep_alive=req_ka,
+            options={"temperature": 0.7, "num_ctx": 8192, "num_predict": 256},
+            as_json=False,
+        )
+        if target_model is None:
+            yield "I'll handle that after your game."
+            return
 
         # Sliding-window distillation for conversational history exceeding 8 turns
         active_messages = list(messages)
@@ -519,24 +666,31 @@ class LocalLLM:
             "model": target_model,
             "messages": active_messages,
             "stream": True,
-            "keep_alive": keep_alive,
+            "keep_alive": resolved_ka,
             "think": False,
-            "options": {
-                "temperature": 0.7,
-                "num_ctx": 8192,
-                "num_predict": 256
-            }
+            "options": resolved_opts,
         }
 
+        if not started_in_gaming:
+            self._gaming_abort_event.clear()
+
+        sess = requests.Session()
+        with self._http_lock:
+            self._active_http_sessions.add(sess)
         try:
-            response = requests.post(url, json=payload, stream=True, timeout=timeout)
+            response = sess.post(url, json=payload, stream=True, timeout=timeout)
             if response.status_code != 200:
+                if not started_in_gaming and self._gaming_abort_event.is_set():
+                    yield "I'll handle that after your game."
                 return
 
             buffer = ""
             clause_split = re.compile(r"(.*?[\.\?\!](?:\s+|$)|.*?(?::\n|\n\n|\n))", re.DOTALL)
 
             for line in response.iter_lines(decode_unicode=True):
+                if not started_in_gaming and self._gaming_abort_event.is_set():
+                    yield "I'll handle that after your game."
+                    return
                 if not line:
                     continue
                 try:
@@ -567,7 +721,18 @@ class LocalLLM:
                 if clean_leftover:
                     yield clean_leftover
         except Exception as e:
+            if not started_in_gaming and self._gaming_abort_event.is_set():
+                print("[Gaming Shield] Aborted in-flight chat stream cleanly as game started.")
+                yield "I'll handle that after your game."
+                return
             print(f"[Sentence Streaming Exception]: {e}")
+        finally:
+            with self._http_lock:
+                self._active_http_sessions.discard(sess)
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def _extract_and_cache_entity(self, prompt: str):
         """Extracts and tracks entity in session state for relational follow-ups."""
@@ -2232,20 +2397,49 @@ class LocalLLM:
             return plan_res
 
         # -------------------------------------------------------------
-        # 8.7 GAME MODE TOGGLE (VRAM Optimization)
+        # 8.7 GAME / GAMING MODE TOGGLE (VRAMAutoGovernor + ModelManager)
         # -------------------------------------------------------------
-        game_mode_match = re.search(r"^(?:please\s+)?(enable|turn\s+on|activate|disable|turn\s+off|exit)\s+game\s+mode[\.\?!]*$", q_lower)
-        if game_mode_match:
+        gm_prefix_match = re.search(
+            r"^(?:please\s+)?(enable|turn\s+on|activate|enter|disable|turn\s+off|deactivate|exit)\s+gam(?:e|ing)\s+mode[\.\?!]*$",
+            q_lower,
+        )
+        gm_suffix_match = re.search(
+            r"^(?:please\s+)?(?:set\s+|switch\s+)?gam(?:e|ing)\s+mode(?:\s+to)?\s+(on|off|auto|automatic)[\.\?!]*$",
+            q_lower,
+        )
+        if gm_prefix_match or gm_suffix_match:
             if client_scope != "local_desktop":
                 return self._sandbox_blocked_response("toggle_game_mode", client_scope=client_scope)
-            action_word = game_mode_match.group(1).strip()
-            enabled = action_word in ["enable", "turn on", "activate"]
+            if gm_suffix_match:
+                mode_word = gm_suffix_match.group(1).strip()
+                if mode_word in ("auto", "automatic"):
+                    override_mode = "auto"
+                    enabled = False
+                elif mode_word == "on":
+                    override_mode = "on"
+                    enabled = True
+                else:
+                    override_mode = "off"
+                    enabled = False
+            else:
+                action_word = gm_prefix_match.group(1).strip()
+                enabled = action_word in ["enable", "turn on", "activate", "enter"]
+                override_mode = "on" if enabled else "off"
+
+            if getattr(self, "vram_governor", None):
+                self.vram_governor.set_override_mode(override_mode, dry_run=dry_run)
             res = self.model_mgr.set_game_mode(enabled, dry_run=dry_run)
+            if override_mode == "auto":
+                status_val = "game_mode_auto"
+                voice_val = "Gaming mode set to automatic detection."
+            else:
+                status_val = res.get("status")
+                voice_val = res.get("voice_response")
             plan_res = {
                 "action": "toggle_game_mode",
-                "args": {"enabled": enabled},
-                "status": res.get("status"),
-                "voice_response": res.get("voice_response")
+                "args": {"enabled": enabled, "mode": override_mode},
+                "status": status_val,
+                "voice_response": voice_val,
             }
             if not dry_run:
                 self.session_state["last_action"] = "toggle_game_mode"
@@ -2260,6 +2454,8 @@ class LocalLLM:
             or re.search(r"\bdeep\s+research(?:\s+on)?\s+(.+)[\.\?!]*$", q_lower)
         )
         if deep_res_match:
+            if getattr(self, "vram_governor", None) and self.vram_governor.is_gaming_lite_mode():
+                return self._gaming_deferred_response("deep_research")
             topic = deep_res_match.group(1).strip().rstrip(".?!")
             model_spec = self.model_mgr.acquire_model("heavy_research", dry_run=dry_run)
             plan_res = {
@@ -2300,6 +2496,8 @@ class LocalLLM:
         if screen_match:
             if client_scope != "local_desktop":
                 return self._sandbox_blocked_response("analyze_screen", client_scope=client_scope)
+            if getattr(self, "vram_governor", None) and self.vram_governor.is_gaming_lite_mode():
+                return self._gaming_deferred_response("analyze_screen")
             w_info = self.window_engine.get_active_window_info(dry_run=dry_run)
             res = self.model_mgr.analyze_screen(prompt, window_info=w_info, dry_run=dry_run)
             plan_res = {

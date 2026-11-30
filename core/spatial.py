@@ -196,9 +196,11 @@ class SpatialGroundingEngine:
         """
         Pass 1: Fast interactable UI element detector (<30ms on CPU).
         Combines Windows UI Automation control hierarchy with an OpenCV contour fallback.
-        Returns a list of candidate bounding boxes:
-        [{"bbox": (x, y, w, h), "center_x": cx, "center_y": cy, "name": name, "type": type}]
+        Returns empty list immediately when Gaming Mode is active (zero UIA/screen capture).
         """
+        if get_vram_governor().is_gaming_lite_mode():
+            return []
+
         candidates: List[Dict[str, Any]] = []
 
         # 1. Windows UI Automation (Pass 1A)
@@ -444,7 +446,9 @@ class SpatialGroundingEngine:
         return img
 
     def grab_fast_frame(self) -> Optional[Any]:
-        """Ultra-fast (<3ms) screen grab using mss without game FPS stutters (Phase 8)."""
+        """Ultra-fast (<3ms) screen grab using mss without game FPS stutters. Disabled in Gaming Mode."""
+        if get_vram_governor().is_gaming_lite_mode():
+            return None
         if MSS_AVAILABLE:
             try:
                 mss_cls = getattr(mss, "MSS", None) or getattr(mss, "mss", None)
@@ -470,7 +474,10 @@ class SpatialGroundingEngine:
         Tiered Vision Routing (Phase 8):
         Extracts words + bounding boxes locally in <50ms on CPU using RapidOCR ONNX,
         bypassing qwen2.5vl:7b for pure text reading and HUD inspection queries.
+        Disabled for live screen capture during Gaming Mode.
         """
+        if screenshot_img is None and get_vram_governor().is_gaming_lite_mode():
+            return []
         img = screenshot_img or self.grab_fast_frame()
         if img is None or self.rapid_ocr is None:
             return []

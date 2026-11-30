@@ -31,11 +31,12 @@ MODEL_PROFILES = {
         "description": "Local screen visual reasoning and UI inspection"
     },
     "game_mode": {
-        "model": "qwen2.5:1.5b",
-        "keep_alive": "15m",
+        "model": "qwen3:1.7b",
+        "keep_alive": "0s",
         "think": False,
-        "vram_estimate_gb": 1.1,
-        "description": "Minimal VRAM footprint for active competitive gaming"
+        "num_gpu": 0,
+        "vram_estimate_gb": 0.0,
+        "description": "On-demand CPU-only tiny model (0 VRAM) for active competitive gaming"
     }
 }
 
@@ -229,7 +230,14 @@ class ModelManager:
         Captures the screen in an isolated clean worker thread with desktop attachment.
         This completely bypasses Windows Win32 ERROR_BUSY (170) when GUI/Qt threads
         have already created window handles. Falls back to mss if needed.
+        Strictly disabled when Gaming Mode is active (zero game screen capture).
         """
+        try:
+            from core.vram_governor import get_vram_governor
+            if get_vram_governor().is_gaming_lite_mode():
+                return None
+        except Exception:
+            pass
         import threading
         capture_result = {"image": None, "error": None}
 

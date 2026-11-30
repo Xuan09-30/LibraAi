@@ -45,5 +45,22 @@
                 "expected_url": "cinejoy.pk"
             }
         }
+    },
+    "gaming_mode": {
+        "mode": "auto",
+        "watched_processes": [
+            "VALORANT-Win64-Shipping.exe",
+            "VALORANT.exe"
+        ],
+        "pre_game_processes": [
+            "RiotClientServices.exe"
+        ],
+        "cpu_model": "qwen3:1.7b",
+        "cpu_model_keep_alive": "0s",
+        "heavy_request_policy": "defer",
+        "whisper_light_model": "small",
+        "max_cpu_threads": 2,
+        "allow_large_vram_bypass": false,
+        "status_log_interval_sec": 30.0
     }
 }

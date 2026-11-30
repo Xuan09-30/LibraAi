@@ -1,4 +1,6 @@
+import gc
 import os
+import threading
 import time
 import random
 import logging
@@ -7,11 +9,16 @@ from datetime import datetime
 from typing import Optional, Dict, Any, Generator
 from zoneinfo import ZoneInfo
 
-import torch
+try:
+    import torch
+    TORCH_AVAILABLE = True
+except ImportError:
+    torch = None
+    TORCH_AVAILABLE = False
 import numpy as np
 
 # Bypass cuDNN sub-library version mismatch while keeping GPU CUDA acceleration
-if torch.cuda.is_available():
+if TORCH_AVAILABLE and torch is not None and torch.cuda.is_available():
     torch.backends.cudnn.enabled = False
     torch.backends.cuda.matmul.allow_tf32 = True
 
@@ -67,9 +74,13 @@ class KokoroTTS:
         """Initializes Kokoro-82M TTS pipeline with CUDA priority, Acoustic Backchanneling & Circadian Prosody."""
         self.voice = voice
         self.lang_code = lang_code
-        self.device = "cuda" if (torch.cuda.is_available() and device == "cuda") else "cpu"
+        cuda_ok = bool(TORCH_AVAILABLE and torch is not None and torch.cuda.is_available())
+        self.device = "cuda" if (cuda_ok and device == "cuda") else "cpu"
+        self._normal_device = self.device
         self.sample_rate = 24000
         self.pipeline = None
+        self.is_offloaded = False
+        self._lock = threading.RLock()
         self.timezone = ZoneInfo("Asia/Kuala_Lumpur")
 
         if lazy_load:
@@ -79,13 +90,18 @@ class KokoroTTS:
             print("[Kokoro Warning]: kokoro package not found.")
             return
 
-        print(f"[Kokoro TTS] Loading 82M model onto {self.device} (Voice: {self.voice})...")
+        self._load_pipeline(self.device)
+
+    def _load_pipeline(self, target_device: str):
+        print(f"[Kokoro TTS] Loading 82M model onto {target_device} (Voice: {self.voice})...")
         try:
+            self.device = target_device
             self.pipeline = KPipeline(
                 repo_id="hexgrad/Kokoro-82M",
                 lang_code=self.lang_code,
-                device=self.device
+                device=self.device,
             )
+            self.is_offloaded = False
             print(f"[Kokoro TTS] Engine online on {self.device.upper()}.")
         except Exception as e:
             print(f"[Kokoro CUDA Warning]: {e}. Retrying on CPU...")
@@ -93,8 +109,42 @@ class KokoroTTS:
             self.pipeline = KPipeline(
                 repo_id="hexgrad/Kokoro-82M",
                 lang_code=self.lang_code,
-                device="cpu"
+                device="cpu",
             )
+            self.is_offloaded = False
+
+    def offload_from_gpu(self, dry_run: bool = False) -> bool:
+        """Releases Kokoro CUDA pipeline from VRAM during Gaming Light Mode."""
+        with self._lock:
+            self.pipeline = None
+            self.device = "cpu"
+            self.is_offloaded = True
+            if not dry_run:
+                gc.collect()
+                if TORCH_AVAILABLE and torch is not None and torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+            print("[Kokoro TTS] Offloaded from GPU VRAM for Gaming Mode.")
+            return True
+
+    def switch_to_cpu_fallback(self, dry_run: bool = False) -> bool:
+        """Offloads GPU and reloads Kokoro on CPU (used when Piper TTS is unavailable)."""
+        with self._lock:
+            self.offload_from_gpu(dry_run=dry_run)
+            if not dry_run and KOKORO_AVAILABLE:
+                self._load_pipeline("cpu")
+            return True
+
+    def restore_to_gpu(self, dry_run: bool = False) -> bool:
+        """Restores Kokoro back to its normal device (CUDA) after Gaming Mode ends."""
+        with self._lock:
+            self.device = self._normal_device
+            self.is_offloaded = False
+            if not dry_run and KOKORO_AVAILABLE:
+                self._load_pipeline(self._normal_device)
+            return True
 
     def get_prosody_config(
         self,

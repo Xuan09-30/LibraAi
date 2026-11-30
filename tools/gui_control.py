@@ -57,6 +57,8 @@ class GUIControlAgent:
         return PYAUTOGUI_AVAILABLE
 
     def get_screen_size(self) -> Tuple[int, int]:
+        if self._is_anticheat_active():
+            return 1920, 1080
         _attach_thread_desktop()
         if PYAUTOGUI_AVAILABLE:
             sz = pyautogui.size()
@@ -64,6 +66,8 @@ class GUIControlAgent:
         return 1920, 1080
 
     def get_mouse_position(self) -> Tuple[int, int]:
+        if self._is_anticheat_active():
+            return 0, 0
         _attach_thread_desktop()
         if PYAUTOGUI_AVAILABLE:
             pos = pyautogui.position()
@@ -74,10 +78,17 @@ class GUIControlAgent:
         """
         UFO-Style Background UI Automation Dispatch (Phase 9).
         Attempts to click or invoke a control programmatically via Windows UIAutomation
-        without moving the physical mouse cursor.
+        without moving the physical mouse cursor. Disabled in Gaming Mode.
         """
         if dry_run:
             return {"status": "success", "action": "silent_ui_click", "target": control_name_or_id, "dry_run": True, "voice_response": f"Prepared silent click on {control_name_or_id}."}
+        if self._is_anticheat_active():
+            return {
+                "status": "paused_for_anticheat",
+                "action": "silent_ui_click",
+                "target": control_name_or_id,
+                "voice_response": "I'll handle that after your game.",
+            }
 
         try:
             import uiautomation as auto
@@ -214,6 +225,8 @@ class GUIControlAgent:
 
     def focus_window_by_title(self, title_substring: str) -> bool:
         """Finds a window by title substring and restores/activates it."""
+        if self._is_anticheat_active():
+            return False
         _attach_thread_desktop()
         if not PYGETWINDOW_AVAILABLE:
             return False
@@ -238,6 +251,13 @@ class GUIControlAgent:
         """
         if dry_run:
             return {"status": "success", "action": "select_chrome_profile", "index": profile_index, "dry_run": True, "voice_response": f"Selecting account {profile_index + 1} in Chrome."}
+        if self._is_anticheat_active():
+            return {
+                "status": "paused_for_anticheat",
+                "action": "select_chrome_profile",
+                "index": profile_index,
+                "voice_response": "I'll handle that after your game.",
+            }
 
         _attach_thread_desktop()
         self.focus_window_by_title("Google Chrome")

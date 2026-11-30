@@ -221,6 +221,16 @@ class WhisperDictationController:
                 time.sleep(0.5)
                 continue
 
+            try:
+                from core.vram_governor import get_vram_governor
+                if get_vram_governor().is_gaming_lite_mode():
+                    self._paused_for_anticheat = True
+                    was_pressed = False
+                    time.sleep(0.5)
+                    continue
+            except Exception:
+                pass
+
             # Check if VK_RCONTROL (0xA3) is pressed down (high bit set)
             state = user32.GetAsyncKeyState(VK_RCONTROL)
             is_pressed = bool(state & 0x8000)
