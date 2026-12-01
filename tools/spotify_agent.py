@@ -116,6 +116,19 @@ class KeyringSpotifyCacheHandler(_SpotipyCacheHandlerBase):
             pass
 
 
+def _is_placeholder_credential(value: Optional[str]) -> bool:
+    """Returns True if a credential value is empty or an unreplaced template placeholder."""
+    clean = (value or "").strip()
+    if not clean:
+        return True
+    upper = clean.upper()
+    if upper.startswith(("YOUR_", "REPLACE_", "CHANGE_ME", "<YOUR", "PASTE_")):
+        return True
+    if upper in ("NONE", "NULL", "PLACEHOLDER", "REDACTED"):
+        return True
+    return False
+
+
 class SpotifyAgent:
     """
     Official Spotify Web API controller (OAuth + Windows Credential Manager via keyring).
@@ -123,6 +136,8 @@ class SpotifyAgent:
     Guarantees:
       - Uses official Spotify Web API with required playback/state/currently-playing scopes.
       - Tokens live strictly in `keyring` and are NEVER logged or printed.
+      - Credentials load from Windows Credential Manager (`keyring`), env vars, or untracked
+        `config.local.json` (ignoring template placeholders like `YOUR_CLIENT_ID`).
       - Before playing/queueing, checks GET /me/player/devices; launches Spotify Desktop
         app and polls up to 15s if no device is active; transfers playback to PC if inactive.
       - Verifies every play/queue/pause action via GET /me/player (or currently-playing)
@@ -134,20 +149,25 @@ class SpotifyAgent:
 
     def __init__(
         self,
-        config_path: str = "config.json",
+        config_path: str = "config.local.json",
         sp_client: Optional[Any] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         desktop_launcher: Optional[Callable[[], bool]] = None,
         local_hostname: Optional[str] = None,
     ):
         self.project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        self.config_path = os.path.join(self.project_root, config_path)
-        self.local_config_path = os.path.join(self.project_root, "config.local.json")
+        self.local_config_path = (
+            config_path
+            if os.path.isabs(config_path)
+            else os.path.join(self.project_root, config_path)
+        )
+        self.config_path = self.local_config_path
         self.cache_handler = KeyringSpotifyCacheHandler()
         self._sleep = sleep_fn
         self._desktop_launcher = desktop_launcher
         self._local_hostname = (local_hostname or socket.gethostname() or "").lower().strip()
         self.redirect_uri_warning: str = ""
+        self._credential_source: str = "none"
         self._client_injected: bool = sp_client is not None
         self.sp = sp_client
         if self.sp is None:
@@ -162,17 +182,76 @@ class SpotifyAgent:
         """Stores Spotify Developer App credentials securely in Windows Credential Manager via keyring."""
         if not KEYRING_AVAILABLE or keyring is None:
             return False
+        if _is_placeholder_credential(client_id) or _is_placeholder_credential(client_secret):
+            raise ValueError(
+                "Refusing to save placeholder Spotify credentials (e.g. 'YOUR_CLIENT_ID'). "
+                "Pass your real Client ID and Client Secret from Spotify Developer Dashboard."
+            )
         clean_redir = (redirect_uri or DEFAULT_SPOTIFY_REDIRECT_URI).strip()
         # Automatically normalize localhost -> 127.0.0.1 if user accidentally passed localhost
-        clean_redir = re.sub(r"^http://localhost(?::(\d+))?", lambda m: f"http://127.0.0.1:{m.group(1) or '8888'}", clean_redir, flags=re.IGNORECASE)
+        clean_redir = re.sub(
+            r"^http://localhost(?::(\d+))?",
+            lambda m: f"http://127.0.0.1:{m.group(1) or '8888'}",
+            clean_redir,
+            flags=re.IGNORECASE,
+        )
         keyring.set_password(SPOTIFY_KEYRING_SERVICE, "client_id", client_id.strip())
         keyring.set_password(SPOTIFY_KEYRING_SERVICE, "client_secret", client_secret.strip())
         keyring.set_password(SPOTIFY_KEYRING_SERVICE, "redirect_uri", clean_redir)
         return True
 
+    @staticmethod
+    def clear_keyring_credentials() -> bool:
+        """Removes stored Spotify credentials & OAuth token from Windows Credential Manager."""
+        if not KEYRING_AVAILABLE or keyring is None:
+            return False
+        for key in ("client_id", "client_secret", "redirect_uri", "oauth_token"):
+            try:
+                keyring.delete_password(SPOTIFY_KEYRING_SERVICE, key)
+            except Exception:
+                pass
+        return True
+
+    def _read_config_file_credentials(self, path: str) -> Tuple[str, str, str]:
+        if not path or not os.path.exists(path):
+            return "", "", ""
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lcfg = json.load(f)
+            if not isinstance(lcfg, dict):
+                return "", "", ""
+            sp_block = lcfg.get("spotify", {}) if isinstance(lcfg.get("spotify"), dict) else {}
+            cid = (
+                sp_block.get("client_id")
+                or sp_block.get("SPOTIPY_CLIENT_ID")
+                or lcfg.get("spotify_client_id")
+                or lcfg.get("SPOTIPY_CLIENT_ID")
+                or ""
+            )
+            csec = (
+                sp_block.get("client_secret")
+                or sp_block.get("SPOTIPY_CLIENT_SECRET")
+                or lcfg.get("spotify_client_secret")
+                or lcfg.get("SPOTIPY_CLIENT_SECRET")
+                or ""
+            )
+            redir = (
+                sp_block.get("redirect_uri")
+                or sp_block.get("SPOTIPY_REDIRECT_URI")
+                or lcfg.get("spotify_redirect_uri")
+                or lcfg.get("SPOTIPY_REDIRECT_URI")
+                or ""
+            )
+            cid = "" if _is_placeholder_credential(str(cid)) else str(cid).strip()
+            csec = "" if _is_placeholder_credential(str(csec)) else str(csec).strip()
+            redir = str(redir).strip()
+            return cid, csec, redir
+        except Exception:
+            return "", "", ""
+
     def _load_spotify_credentials(self) -> Tuple[str, str, str]:
         """
-        Loads Spotify credentials in strict security priority:
+        Loads Spotify credentials in strict security priority (ignoring template placeholders):
           1. OS Credential Manager via `keyring` (service='LibraAi_Spotify')
           2. Environment variables (`SPOTIPY_CLIENT_ID`, `SPOTIPY_CLIENT_SECRET`, `SPOTIPY_REDIRECT_URI`)
           3. Untracked `config.local.json` (never hardcoded in source)
@@ -180,39 +259,52 @@ class SpotifyAgent:
         client_id = ""
         client_secret = ""
         redirect_uri = DEFAULT_SPOTIFY_REDIRECT_URI
+        source = "none"
 
         if KEYRING_AVAILABLE and keyring is not None:
             try:
-                client_id = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "client_id") or ""
-                client_secret = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "client_secret") or ""
-                kr_redir = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "redirect_uri")
-                if kr_redir:
-                    redirect_uri = kr_redir
+                kr_id = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "client_id") or ""
+                kr_sec = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "client_secret") or ""
+                kr_redir = keyring.get_password(SPOTIFY_KEYRING_SERVICE, "redirect_uri") or ""
+                if not _is_placeholder_credential(kr_id) and not _is_placeholder_credential(kr_sec):
+                    client_id = kr_id.strip()
+                    client_secret = kr_sec.strip()
+                    source = "keyring"
+                if kr_redir.strip():
+                    redirect_uri = kr_redir.strip()
             except Exception:
                 pass
 
-        if not client_id:
-            client_id = os.environ.get("SPOTIPY_CLIENT_ID", "")
-        if not client_secret:
-            client_secret = os.environ.get("SPOTIPY_CLIENT_SECRET", "")
+        if not client_id or not client_secret:
+            env_id = os.environ.get("SPOTIPY_CLIENT_ID", "")
+            env_sec = os.environ.get("SPOTIPY_CLIENT_SECRET", "")
+            if not _is_placeholder_credential(env_id) and not _is_placeholder_credential(env_sec):
+                client_id = env_id.strip()
+                client_secret = env_sec.strip()
+                source = "env"
         if os.environ.get("SPOTIPY_REDIRECT_URI"):
-            redirect_uri = os.environ["SPOTIPY_REDIRECT_URI"]
+            redirect_uri = os.environ["SPOTIPY_REDIRECT_URI"].strip()
 
-        if (not client_id or not client_secret) and os.path.exists(self.local_config_path):
-            try:
-                with open(self.local_config_path, "r", encoding="utf-8") as f:
-                    lcfg = json.load(f)
-                sp_block = lcfg.get("spotify", {}) if isinstance(lcfg.get("spotify"), dict) else {}
-                client_id = client_id or sp_block.get("client_id") or lcfg.get("spotify_client_id", "")
-                client_secret = client_secret or sp_block.get("client_secret") or lcfg.get("spotify_client_secret", "")
-                redirect_uri = sp_block.get("redirect_uri") or lcfg.get("spotify_redirect_uri", redirect_uri)
-            except Exception:
-                pass
+        if not client_id or not client_secret:
+            candidate_paths = [self.local_config_path]
+            default_local = os.path.join(self.project_root, "config.local.json")
+            if default_local not in candidate_paths:
+                candidate_paths.append(default_local)
+            for cfg_file in candidate_paths:
+                f_id, f_sec, f_redir = self._read_config_file_credentials(cfg_file)
+                if f_id and f_sec:
+                    client_id = f_id
+                    client_secret = f_sec
+                    if f_redir:
+                        redirect_uri = f_redir
+                    source = os.path.basename(cfg_file)
+                    break
 
+        self._credential_source = source
         return client_id.strip(), client_secret.strip(), redirect_uri.strip()
 
     def _init_spotify(self):
-        """Initializes official Spotipy OAuth client using keyring credentials & keyring token cache."""
+        """Initializes official Spotipy OAuth client using keyring/config.local.json credentials & keyring token cache."""
         try:
             import spotipy
             from spotipy.oauth2 import SpotifyOAuth
@@ -221,7 +313,7 @@ class SpotifyAgent:
             ok_uri, uri_msg = validate_spotify_redirect_uri(redirect_uri)
             self.redirect_uri_warning = "" if ok_uri else uri_msg
 
-            if client_id and client_secret and client_id != "YOUR_CLIENT_ID":
+            if not _is_placeholder_credential(client_id) and not _is_placeholder_credential(client_secret):
                 auth_mgr = SpotifyOAuth(
                     client_id=client_id,
                     client_secret=client_secret,
@@ -243,12 +335,12 @@ class SpotifyAgent:
         if _is_gaming_mode_active():
             return self._gaming_blocked_response("spotify_login")
         client_id, client_secret, redirect_uri = self._load_spotify_credentials()
-        if not client_id or not client_secret or client_id == "YOUR_CLIENT_ID":
+        if _is_placeholder_credential(client_id) or _is_placeholder_credential(client_secret):
             return {
                 "status": "api_unavailable",
                 "voice_response": (
-                    "Spotify client credentials aren't saved in Windows Credential Manager yet. "
-                    "Save your Client ID and Client Secret via SpotifyAgent.store_credentials_in_keyring first."
+                    "Valid Spotify client credentials aren't configured yet. "
+                    "Save your real Client ID and Client Secret in config.local.json or Windows Credential Manager first."
                 ),
             }
         ok_uri, uri_msg = validate_spotify_redirect_uri(redirect_uri)
@@ -276,6 +368,7 @@ class SpotifyAgent:
             self.sp = spotipy.Spotify(auth_manager=auth_mgr, retries=1, status_retries=1)
             return {
                 "status": "authenticated",
+                "credential_source": self._credential_source,
                 "voice_response": "Spotify Web API authorized and token saved securely in Windows Credential Manager.",
             }
         except Exception as e:
@@ -284,7 +377,7 @@ class SpotifyAgent:
     def get_token_health(self) -> Dict[str, Any]:
         """Checks credential/token/scope/redirect-URI readiness without ever exposing token values."""
         client_id, client_secret, redirect_uri = self._load_spotify_credentials()
-        has_creds = bool(client_id and client_secret and client_id != "YOUR_CLIENT_ID")
+        has_creds = not _is_placeholder_credential(client_id) and not _is_placeholder_credential(client_secret)
         ok_uri, uri_msg = validate_spotify_redirect_uri(redirect_uri)
         cached = self.cache_handler.get_cached_token() if has_creds else None
         has_token = bool(cached and (cached.get("access_token") or cached.get("refresh_token")))
@@ -292,6 +385,7 @@ class SpotifyAgent:
         missing_scopes = [s for s in SPOTIFY_REQUIRED_SCOPES if s not in granted_scopes] if has_token else list(SPOTIFY_REQUIRED_SCOPES)
         return {
             "has_credentials": has_creds,
+            "credential_source": self._credential_source,
             "redirect_uri": redirect_uri,
             "redirect_uri_valid": ok_uri,
             "redirect_uri_warning": uri_msg,

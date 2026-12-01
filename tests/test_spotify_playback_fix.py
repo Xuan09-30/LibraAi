@@ -471,3 +471,43 @@ def test_spotify_hard_rules_no_keybd_event_no_playwright_and_gaming_mode_block(t
     assert r_gm_agent["status"] == "blocked_gaming_mode"
     mock_sp.devices.assert_not_called()
     mock_sp.start_playback.assert_not_called()
+
+
+def test_placeholder_keyring_falls_back_to_config_local_json(tmp_path):
+    # 1. Saving placeholder strings into keyring must be rejected
+    fake_kr = MagicMock()
+    with patch("tools.spotify_agent.keyring", fake_kr), patch("tools.spotify_agent.KEYRING_AVAILABLE", True):
+        with pytest.raises(ValueError):
+            SpotifyAgent.store_credentials_in_keyring("YOUR_CLIENT_ID", "YOUR_NEW_CLIENT_SECRET")
+
+    # 2. If keyring already contains stale placeholders (YOUR_CLIENT_ID), agent skips them
+    #    and loads real credentials from config.local.json (default config_path)
+    local_cfg = tmp_path / "config.local.json"
+    local_cfg.write_text(
+        json.dumps({
+            "spotify": {
+                "client_id": "real_client_id_abc123",
+                "client_secret": "real_client_secret_xyz789",
+                "redirect_uri": "http://127.0.0.1:8888/callback",
+            }
+        }),
+        encoding="utf-8",
+    )
+    poisoned_store = {
+        ("LibraAi_Spotify", "client_id"): "YOUR_CLIENT_ID",
+        ("LibraAi_Spotify", "client_secret"): "YOUR_NEW_CLIENT_SECRET",
+        ("LibraAi_Spotify", "redirect_uri"): "http://127.0.0.1:8888/callback",
+    }
+    fake_kr2 = MagicMock()
+    fake_kr2.get_password.side_effect = lambda svc, k: poisoned_store.get((svc, k))
+    with patch("tools.spotify_agent.keyring", fake_kr2), patch("tools.spotify_agent.KEYRING_AVAILABLE", True):
+        ag = SpotifyAgent(config_path=str(local_cfg), sp_client=None, sleep_fn=lambda _: None)
+        cid, csec, redir = ag._load_spotify_credentials()
+        assert cid == "real_client_id_abc123"
+        assert csec == "real_client_secret_xyz789"
+        assert redir == "http://127.0.0.1:8888/callback"
+        health = ag.get_token_health()
+        assert health["has_credentials"] is True
+        assert health["credential_source"] == "config.local.json"
+        assert ag.config_path.endswith("config.local.json")
+

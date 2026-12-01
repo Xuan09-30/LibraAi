@@ -338,6 +338,7 @@ class SpotifyConnector(BaseWebAppConnector):
             "status": status,
             "connector": self.CONNECTOR_NAME,
             "api_available": api_available,
+            "credential_source": health.get("credential_source", "none"),
             "redirect_uri": health["redirect_uri"],
             "redirect_uri_valid": health["redirect_uri_valid"],
             "required_scopes": list(SPOTIFY_REQUIRED_SCOPES),
