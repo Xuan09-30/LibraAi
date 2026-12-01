@@ -617,7 +617,22 @@ def test_spotify_keyring_security_and_official_web_api(tmp_path):
         src = f.read()
     assert re.search(r'["\'][a-f0-9]{32}["\']', src) is None
 
-    # Test KeyringSpotifyCacheHandler round-trip using mocked keyring
+    # Test KeyringSpotifyCacheHandler round-trip & Spotipy CacheHandler subclass check
+    try:
+        from spotipy.cache_handler import CacheHandler
+        from spotipy.oauth2 import SpotifyOAuth
+        assert issubclass(KeyringSpotifyCacheHandler, CacheHandler)
+        oauth = SpotifyOAuth(
+            client_id="test_cid",
+            client_secret="test_csec",
+            redirect_uri="http://127.0.0.1:8888/callback",
+            open_browser=False,
+            cache_handler=KeyringSpotifyCacheHandler(),
+        )
+        assert isinstance(oauth.cache_handler, KeyringSpotifyCacheHandler)
+    except ImportError:
+        pass
+
     fake_store: Dict[tuple, str] = {}
     fake_kr = MagicMock()
     fake_kr.set_password.side_effect = lambda svc, k, v: fake_store.__setitem__((svc, k), v)

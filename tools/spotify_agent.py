@@ -25,10 +25,15 @@ except ImportError:
     keyring = None
     KEYRING_AVAILABLE = False
 
+try:
+    from spotipy.cache_handler import CacheHandler as _SpotipyCacheHandlerBase
+except ImportError:
+    _SpotipyCacheHandlerBase = object
+
 SPOTIFY_KEYRING_SERVICE = "LibraAi_Spotify"
 
 
-class KeyringSpotifyCacheHandler:
+class KeyringSpotifyCacheHandler(_SpotipyCacheHandlerBase):
     """
     Spotipy-compatible OAuth token cache handler backed by Windows Credential Manager
     (via `keyring`). Keeps OAuth access/refresh tokens out of plaintext files and git.
