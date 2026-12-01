@@ -119,6 +119,7 @@ import torch
 import queue
 import wave
 import subprocess
+from typing import Optional
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -230,10 +231,28 @@ class VoiceAssistantWorker(QThread):
         self.proactive_speech_queue = queue.Queue()
         self.mute_tts = False
         self.llm = None
+        self.supervisor = None
+        self.is_game_active = False
         self.attached_file_path = None
         self.raw_chime_pcm = raw_chime_pcm
         self.chime_pcm = raw_chime_pcm
         self.audio_ducker = AudioDucker()
+        self._text_fallback_lock = threading.Lock()
+
+    @staticmethod
+    def _read_mic_nonblocking(stream, frames: int = 512) -> Optional[bytes]:
+        """
+        Non-blocking PyAudio frame reader.
+        Checks `get_read_available()` before calling `read()` so a stalled, muted,
+        or Bluetooth-suspended Windows audio endpoint can NEVER deadlock typed text input.
+        """
+        if stream is None:
+            return None
+        if hasattr(stream, "get_read_available"):
+            avail = stream.get_read_available()
+            if avail < frames:
+                return None
+        return stream.read(frames, exception_on_overflow=False)
 
     def stop(self):
         self.running = False
@@ -262,7 +281,47 @@ class VoiceAssistantWorker(QThread):
         self.text_input_queue.put(text)
         self.interrupted.set()
 
+    def dispatch_text_fallback(self, text: str):
+        """
+        Safety-net direct execution on a daemon thread if the audio worker thread
+        is not running (e.g. crashed during audio/wakeword init), ensuring typed
+        GUI chat never silently vanishes.
+        """
+        def _run_direct():
+            with self._text_fallback_lock:
+                self.log_received.emit("USER", text)
+                self.status_changed.emit("Thinking...")
+                self.orb_state_signal.emit("reasoning")
+                try:
+                    sup = self.supervisor
+                    if sup is None:
+                        llm_inst = self.llm if self.llm is not None else LocalLLM()
+                        self.llm = llm_inst
+                        sup = SupervisorHub(llm=llm_inst)
+                        self.supervisor = sup
+                    response_data = sup.execute(text)
+                    self.core_response_signal.emit(response_data)
+                    voice_msg = response_data.get("voice_response", "Understood.")
+                    self.log_received.emit("LIBRA", voice_msg)
+                except Exception as exc:
+                    self.log_received.emit("ERROR", f"Direct text dispatch failed: {exc}")
+                finally:
+                    self.orb_state_signal.emit("idle")
+                    self.status_changed.emit("Ready")
+
+        threading.Thread(target=_run_direct, daemon=True, name="LibraTextFallback").start()
+
     def run(self):
+        try:
+            self._run_worker_main()
+        except Exception as fatal_err:
+            import traceback
+            tb = traceback.format_exc()
+            print(f"[VoiceAssistantWorker Fatal Guard]: {fatal_err}\n{tb}")
+            self.log_received.emit("ERROR", f"Voice worker stopped unexpectedly ({type(fatal_err).__name__}: {fatal_err}). Typed chat fallback remains active.")
+            self.status_changed.emit("Ready (Text Fallback)")
+
+    def _run_worker_main(self):
         print("\n--- [WORKER THREAD INITIALIZING] ---")
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         wakewords_dir = os.path.join(project_root, "assets", "wakewords")
@@ -317,6 +376,7 @@ class VoiceAssistantWorker(QThread):
             llm.attached_file_path = self.attached_file_path
         self.llm = llm
         supervisor = SupervisorHub(llm=llm)
+        self.supervisor = supervisor
         self.telemetry_update.emit("LLM_CORE", "QWEN3-INSTRUCT [SUPERVISOR]")
 
         # Attach hardware engines to llm so remote web agent can access GPU Whisper and Kokoro
@@ -683,6 +743,7 @@ class VoiceAssistantWorker(QThread):
         ww_booster = WakeWordBooster(default_threshold=0.58, vad_assisted_threshold=0.46, gaming_threshold=0.78)
         in_followup_mode = False
         followup_turn_count = 0
+        is_game_active = bool(getattr(self, "is_game_active", False))
 
         while self.running:
             # Drain any proactive background announcements (e.g. timers, alarms)
@@ -696,9 +757,12 @@ class VoiceAssistantWorker(QThread):
                     break
 
             user_text = None
+            input_source = "voice"
             if not self.text_input_queue.empty():
                 try:
                     user_text = self.text_input_queue.get_nowait()
+                    if user_text:
+                        input_source = "text"
                 except queue.Empty:
                     user_text = None
 
@@ -756,6 +820,7 @@ class VoiceAssistantWorker(QThread):
                             except queue.Empty:
                                 user_text = None
                             if user_text:
+                                input_source = "text"
                                 break
 
                         # Dynamic 1.0s game detection poll during standby listening
@@ -815,7 +880,7 @@ class VoiceAssistantWorker(QThread):
                             continue
 
                         try:
-                            audio_data = self.input_stream.read(512, exception_on_overflow=False)
+                            audio_data = self._read_mic_nonblocking(self.input_stream, 512)
                         except Exception as read_err:
                             print(f"[Mic Read Error]: {read_err}")
                             if self.input_stream:
@@ -829,6 +894,10 @@ class VoiceAssistantWorker(QThread):
                             self.telemetry_update.emit("AUDIO_STATUS", "NO MIC DETECTED [TEXT MODE ACTIVE]")
                             self.notification_signal.emit("Microphone Disconnected", "Microphone unplugged or lost. Switched to Text Mode.")
                             self.log_received.emit("SYSTEM", "Microphone disconnected. Waiting for microphone reconnection...")
+                            continue
+
+                        if audio_data is None:
+                            time.sleep(0.01)
                             continue
 
                         # Calculate live microphone RMS amplitude and emit for Three.js WebGL orb
@@ -910,6 +979,7 @@ class VoiceAssistantWorker(QThread):
                             except queue.Empty:
                                 user_text = None
                             if user_text:
+                                input_source = "text"
                                 break
 
                         now = time.time()
@@ -926,7 +996,18 @@ class VoiceAssistantWorker(QThread):
                                 full_audio = np.concatenate(vad_detector.audio_buffer, axis=0)
                             break
 
-                        chunk = self.input_stream.read(512, exception_on_overflow=False)
+                        if self.input_stream is None:
+                            time.sleep(0.02)
+                            continue
+                        try:
+                            chunk = self._read_mic_nonblocking(self.input_stream, 512)
+                        except Exception as listen_read_err:
+                            print(f"[Listening Mic Read Error]: {listen_read_err}")
+                            self.input_stream = None
+                            break
+                        if chunk is None:
+                            time.sleep(0.01)
+                            continue
                         chunk_np = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
 
                         # Live microphone RMS amplitude for Three.js WebGL orb
@@ -965,10 +1046,10 @@ class VoiceAssistantWorker(QThread):
                 self.status_changed.emit("Ready")
                 continue
 
-            # Gaming Shield Post-STT Verification:
-            # When gaming, verify that the transcription actually addressed "Libra"
-            # to filter out ambient teammate/Discord callouts or conversational chatter.
-            if is_game_active and not in_followup_mode:
+            # Gaming Shield Post-STT Verification (VOICE ONLY):
+            # When gaming, verify that microphone transcriptions actually addressed "Libra"
+            # to filter out ambient teammate/Discord callouts. Never suppress typed GUI chat!
+            if input_source == "voice" and is_game_active and not in_followup_mode:
                 text_lower = user_text.lower()
                 has_wake_address = bool(re.search(r"\b(?:hey\s+)?libra\b", text_lower)) or "libra" in text_lower
                 if not has_wake_address:
@@ -979,12 +1060,12 @@ class VoiceAssistantWorker(QThread):
                     self.status_changed.emit("Ready")
                     continue
 
-            print(f"[Captured Input]: {user_text}")
+            print(f"[Captured Input ({input_source})]: {user_text}")
             self.log_received.emit("USER", user_text)
 
             # Check if user spoke solely the wake word ("Hey Libra", "Libra")
             clean_phrase = re.sub(r"[^a-zA-Z]", " ", user_text).strip().lower()
-            if clean_phrase in ["hey libra", "libra", "hey", "hello libra"]:
+            if input_source == "voice" and clean_phrase in ["hey libra", "libra", "hey", "hello libra"]:
                 print(f"[Worker] Standalone wake transcription: '{user_text}'. Playing cybernetic chime.")
                 if self.raw_chime_pcm:
                     scaled = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=0.35)
@@ -1136,8 +1217,8 @@ class VoiceAssistantWorker(QThread):
                     pass
             ww_booster.set_game_mode(is_game_active)
 
-            if is_game_active:
-                # Strictly suppress follow-up listening in games to protect gamer voice chat / Discord
+            if is_game_active or input_source == "text":
+                # Strictly suppress voice follow-up listening in games or after typed text commands
                 in_followup_mode = False
                 ww_booster.reset()
                 followup_turn_count = 0
@@ -1645,8 +1726,17 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             return
         self.input_box.clear()
         self.subtitle_label.setText(f"USER: {text}")
-        if hasattr(self, "worker") and self.worker is not None:
-            self.worker.submit_text(text)
+        worker = getattr(self, "worker", None)
+        if worker is not None:
+            if worker.isRunning():
+                worker.submit_text(text)
+                if getattr(worker, "supervisor", None) is None:
+                    self.update_status("Queued (Initializing...)")
+                else:
+                    self.update_status("Thinking...")
+            else:
+                self.append_log("SYSTEM", "Voice worker was inactive; routing typed message via direct fallback.")
+                worker.dispatch_text_fallback(text)
         else:
             self.append_log("USER", text)
 
