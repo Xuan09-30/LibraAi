@@ -19,10 +19,14 @@ assets/*.db-wal
 logs/
 *.log
 
-# Test artifacts
+# Test artifacts & temporary captures
 test_grab.png
+repomix-output.xml
 assets/uploads/
 assets/vault/fact_*
+assets/screen_crop.png
+assets/screen_som.png
+.libra_trash/
 
 # Persistent isolated connector browser profiles & OAuth caches (NEVER commit)
 .libra_profiles/

@@ -612,11 +612,10 @@ def test_whatsapp_qr_login_disambiguation_confirmation_and_health_check(tmp_path
 # 4. Spotify Connector Tests: Official Web API (keyring) + Web Player Fallback
 # ==============================================================================
 def test_spotify_keyring_security_and_official_web_api(tmp_path):
-    # Verify NO hardcoded credentials remain in tools/spotify_agent.py
+    # Verify NO hardcoded 32-hex credentials remain in tools/spotify_agent.py
     with open(os.path.join(PROJECT_ROOT, "tools", "spotify_agent.py"), "r", encoding="utf-8") as f:
         src = f.read()
-    assert "REDACTED_SPOTIFY_CLIENT_ID" not in src
-    assert "REDACTED_SPOTIFY_CLIENT_SECRET" not in src
+    assert re.search(r'["\'][a-f0-9]{32}["\']', src) is None
 
     # Test KeyringSpotifyCacheHandler round-trip using mocked keyring
     fake_store: Dict[tuple, str] = {}

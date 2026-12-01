@@ -3,9 +3,9 @@ import requests
 import unicodedata
 from datetime import datetime
 
-DEFAULT_LAT = 3.2008
-DEFAULT_LON = 101.6331
-DEFAULT_LOC_NAME = "City Center, Kuala Lumpur"
+DEFAULT_LAT = 3.1390
+DEFAULT_LON = 101.6869
+DEFAULT_LOC_NAME = "Kuala Lumpur"
 
 WMO_CODES = {
     0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
@@ -18,8 +18,6 @@ WMO_CODES = {
 }
 
 BUILT_IN_LOCATIONS = {
-    "city center": ("City Center, Kuala Lumpur", 3.2008, 101.6331, "Malaysia"),
-    "city center, kuala lumpur": ("City Center, Kuala Lumpur", 3.2008, 101.6331, "Malaysia"),
     "kuala lumpur": ("Kuala Lumpur", 3.1390, 101.6869, "Malaysia"),
     "kl": ("Kuala Lumpur", 3.1390, 101.6869, "Malaysia"),
     "kepong": ("Kepong", 3.2140, 101.6356, "Malaysia"),
@@ -167,7 +165,7 @@ def geocode_location(city_name: str) -> dict:
 def get_weather(location_query: str = None, target_date_str: str = None, dry_run: bool = False) -> dict:
     """
     Fetches live or dry-run weather telemetry for any global location.
-    Defaults to City Center, Kuala Lumpur when location_query is None/empty.
+    Defaults to Kuala Lumpur when location_query is None/empty.
     """
     if not location_query or not str(location_query).strip():
         geo = {

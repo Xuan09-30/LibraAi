@@ -3222,7 +3222,7 @@ class LocalLLM:
                 target_city = raw_target_city
             geo = geocode_location(target_city)
             dist_km = self.spatial.distance_from_home(geo["latitude"], geo["longitude"])
-            home_name = self.spatial.home_anchor.get("neighborhood", "City Center")
+            home_name = self.spatial.home_anchor.get("neighborhood", "Kuala Lumpur")
             spoken_dist = f"{geo['name']} is approximately {dist_km} kilometers away from your home in {home_name}."
             plan_res = {
                 "action": "spatial_distance",

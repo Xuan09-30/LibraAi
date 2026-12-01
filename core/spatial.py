@@ -41,14 +41,14 @@ from core.vram_governor import get_vram_governor
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 DEFAULT_PROFILE = {
-    "user_name": "Chen Xuan",
+    "user_name": "Local Owner",
     "home_anchor": {
         "neighborhood": "City Center",
-        "area": "Kepong",
+        "area": "Kuala Lumpur",
         "city": "Kuala Lumpur",
         "country": "Malaysia",
-        "latitude": 3.2014,
-        "longitude": 101.6328
+        "latitude": 3.1390,
+        "longitude": 101.6869
     }
 }
 
@@ -120,8 +120,8 @@ class SpatialGroundingEngine:
         """
         Returns the distance in kilometers from the user's home anchor, rounded to 1 decimal place.
         """
-        home_lat = float(self.home_anchor.get("latitude", 3.2014))
-        home_lon = float(self.home_anchor.get("longitude", 101.6328))
+        home_lat = float(self.home_anchor.get("latitude", 3.1390))
+        home_lon = float(self.home_anchor.get("longitude", 101.6869))
         dist = self.haversine_distance((home_lat, home_lon), (lat, lon))
         return round(dist, 1)
 
@@ -151,10 +151,10 @@ class SpatialGroundingEngine:
                     "anchor_type": "home",
                     "matched_pattern": pat,
                     "neighborhood": self.home_anchor.get("neighborhood", "City Center"),
-                    "area": self.home_anchor.get("area", "Kepong"),
+                    "area": self.home_anchor.get("area", "Kuala Lumpur"),
                     "city": self.home_anchor.get("city", "Kuala Lumpur"),
-                    "latitude": float(self.home_anchor.get("latitude", 3.2014)),
-                    "longitude": float(self.home_anchor.get("longitude", 101.6328)),
+                    "latitude": float(self.home_anchor.get("latitude", 3.1390)),
+                    "longitude": float(self.home_anchor.get("longitude", 101.6869)),
                 }
 
         return {
@@ -162,10 +162,10 @@ class SpatialGroundingEngine:
             "anchor_type": None,
             "matched_pattern": None,
             "neighborhood": self.home_anchor.get("neighborhood", "City Center"),
-            "area": self.home_anchor.get("area", "Kepong"),
+            "area": self.home_anchor.get("area", "Kuala Lumpur"),
             "city": self.home_anchor.get("city", "Kuala Lumpur"),
-            "latitude": float(self.home_anchor.get("latitude", 3.2014)),
-            "longitude": float(self.home_anchor.get("longitude", 101.6328)),
+            "latitude": float(self.home_anchor.get("latitude", 3.1390)),
+            "longitude": float(self.home_anchor.get("longitude", 101.6869)),
         }
 
     # -------------------------------------------------------------

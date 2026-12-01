@@ -385,7 +385,7 @@ class VoiceAssistantWorker(QThread):
             from web.server import start_web_server_thread
             self.web_thread = start_web_server_thread(hub=supervisor)
             ts_info = getattr(self.web_thread, "tailscale_info", {})
-            pwa_label = ts_info.get("magicdns_domain") or "127.0.0.1:8765"
+            pwa_label = ts_info.get("magicdns_domain") or ts_info.get("tailscale_ip") or "127.0.0.1:8765"
             self.telemetry_update.emit("WEB_AGENT", f"ONLINE [{pwa_label}]")
         except Exception as web_err:
             print(f"[Web Agent Startup Warning]: {web_err}")

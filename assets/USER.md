@@ -1,9 +1,8 @@
 # USER MODEL & PREFERENCES
 
 ## Profile
-- **Name**: Chen Xuan
-- **Primary Location**: Kepong, Kuala Lumpur, Malaysia
-- **Coordinates**: 3.2014° N, 101.6328° E
+- **Name**: Local Owner
+- **Primary Location**: Kuala Lumpur, Malaysia (configure exact home anchor in untracked `assets/user_profile.json`)
 - **Workstation**: Windows 11 Pro, RTX 5060 Ti (16GB VRAM), 32GB RAM
 
 ## Favorites & Frequent Targets

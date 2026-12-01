@@ -1,11 +1,11 @@
 {
-  "user_name": "Chen Xuan",
+  "user_name": "Your Name",
   "home_anchor": {
     "neighborhood": "City Center",
-    "area": "Kepong",
+    "area": "Kuala Lumpur",
     "city": "Kuala Lumpur",
     "country": "Malaysia",
-    "latitude": 3.2014,
-    "longitude": 101.6328
+    "latitude": 3.1390,
+    "longitude": 101.6869
   }
 }
