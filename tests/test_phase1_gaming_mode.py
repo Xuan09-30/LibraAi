@@ -295,6 +295,7 @@ def test_game_starts_mid_inference_clean_unload_and_deferral(reset_governor_sing
     """
     gov = reset_governor_singleton
     llm = LocalLLM()
+    gov.stop()  # Drive step_cycle() deterministically without 2s poller racing with mocks
 
     # --- Part A: Blocking call_ollama interrupted mid-flight ---
     started_evt = threading.Event()
