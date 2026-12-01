@@ -2,6 +2,15 @@
 
 All notable changes to Project Libra are documented in this file.
 
+## [Unreleased] - Phase 2: End-of-Speech Silero VAD & Speech Barge-In
+
+### Added
+- **`config.json` `vad` configuration block**: Tunable `silence_cutoff_sec` (default `1.0`, range `0.3–3.0`), `speech_threshold` (`0.50`), `min_speech_frames` (`3`), `barge_in_enabled` (`true`), `barge_in_speech_threshold` (`0.65`), `barge_in_consecutive_frames` (`5`), `barge_in_min_rms` (`0.03`), `barge_in_grace_sec` (`0.45`), `barge_in_false_trigger_limit` (`3`), and `barge_in_false_trigger_window_sec` (`30.0`).
+- **Upgraded CPU-only `SileroVADDetector` (`core/vad.py`)**: Offline-first loading via pip `silero_vad` (fallback `torch.hub`), proper LSTM `reset_states()` between turns, live `last_prob` tracking, click/pop hysteresis (`min_speech_frames`), runtime threshold tuning, and `seed_audio()` for seamless pre-roll / barge-in carry-over.
+- **`BargeInController` (`core/vad.py`, wired into `ui/gui.py`)**: Natural-speech TTS interruption backed by in-memory NLMS echo cancellation (`WASAPIAudioCapture`), carrying captured interrupting speech directly into the listening buffer without needing *"Hey Libra"* again.
+- **False-trigger auto-disable safeguard**: Automatically disables free-speech barge-in for the rest of the session (and tells the user why) if 3 triggers occur within 30 seconds without real transcribed speech; skips AEC and free-speech barge-in entirely while Gaming Mode is active.
+- **Automated Phase 2 test suite**: `tests/test_phase2_vad_barge_in.py`.
+
 ## [Unreleased] - Web App Connector Framework (Discord, WhatsApp, Spotify)
 
 ### Added

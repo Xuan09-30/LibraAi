@@ -178,7 +178,18 @@ Libra uses a generic, allow-listed connector framework where **one connector = o
 
 ---
 
+## 🎙️ End-of-Speech VAD & Voice Barge-In (Phase 2)
+
+Configured under `vad` in `config.json` (100% CPU-only Silero VAD):
+
+- **Tunable Silence Threshold**: Default `silence_cutoff_sec: 1.0` (tunable `0.3–3.0s`) so natural mid-sentence pauses don't cut you off.
+- **Click/Pop Rejection**: Requires `min_speech_frames` (default `3` ≈ 96 ms) before latching speech start, ignoring brief keyboard clicks during silence, and cleanly resets Silero LSTM state between turns.
+- **Natural Speech Barge-In & Echo Safeguard**: Speak over Libra during TTS playback to cut her off and immediately continue your sentence (backed by NLMS echo cancellation). If 3 false triggers occur within 30 seconds without real transcribed speech, free-speech barge-in auto-disables for the session and tells you why (explicit *"Hey Libra"* / *"Stop"* still work). Both free-speech barge-in and AEC are skipped entirely in Gaming Mode.
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License.
+
 
 
