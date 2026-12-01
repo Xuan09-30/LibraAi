@@ -32,3 +32,11 @@ assets/screen_som.png
 .libra_profiles/
 .cache*
 *.cookies
+
+# OAuth client secrets & live access/refresh tokens (NEVER commit)
+assets/google_desktop_client_secret.json
+assets/google_desktop_token.json
+assets/*client_secret*.json
+assets/*_token*.json
+client_secret*.json
+token.json
