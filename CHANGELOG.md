@@ -2,6 +2,15 @@
 
 All notable changes to Project Libra are documented in this file.
 
+## [Unreleased] - Spotify Web API Playback & Verification Fix
+
+### Fixed
+- **Voice routing (`core/llm.py`)**: Fixed greedy `"search Spotify for ..."` regex that previously swallowed `"search Spotify for Daft Punk and play it"` as a read-only search for `"Daft Punk and play it"`. Compound search-and-play commands now route directly to `spotify_control(action="play")` with clean query extraction and ambiguous-match follow-up disambiguation.
+- **Official Spotify Web API device activation (`tools/spotify_agent.py`)**: Added `GET /me/player/devices` discovery before play/queue/volume, automatic launch of the installed Spotify desktop app (`Spotify.exe` / `spotify:` URI) with 1 s polling up to 15 s when no device is online, PC-preferred device selection, and `transfer_playback()` for inactive devices.
+- **Post-action playback & queue verification (`tools/spotify_agent.py`)**: Added `GET /me/player` (`current_playback` / `currently_playing`) and `GET /me/player/queue` verification after every play, pause, and queue command. Libra only says `"Playing X"` once confirmed, and otherwise returns plain-English failure details (`no_active_device`, `auth_expired`, `auth_scope_error`, `redirect_uri_mismatch`, `verification_failed`).
+- **Removed Playwright Chromium Spotify playback fallback & `keybd_event` media simulation (`tools/connectors/spotify_connector.py`, `tools/spotify_agent.py`)**: Playwright's bundled Chromium lacks Widevine DRM and cannot play Spotify Web Player audio; `spotify_login` now runs official Spotify OAuth via `http://127.0.0.1:8888/callback` (rejecting `localhost`) with required scopes (`user-read-playback-state`, `user-modify-playback-state`, `user-read-currently-playing`) stored strictly in `keyring`.
+- **Automated test suite (`tests/test_spotify_playback_fix.py`, `tests/test_web_connectors.py`)**: Added mocked Spotify API tests for search-and-play routing, no-device launch/polling/timeout, inactive PC transfer, 401 token expiry, 403/missing scopes, `localhost` redirect URI rejection, ambiguous match disambiguation, verification pass/fail, Gaming Mode block, and strict prohibition of Playwright Chromium and `keybd_event`.
+
 ## [Unreleased] - Web App Connector Framework (Discord, WhatsApp, Spotify)
 
 ### Added

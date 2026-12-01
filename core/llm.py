@@ -168,6 +168,9 @@ class LocalLLM:
         self.gui_control = GUIControlAgent()
         from tools.connectors import get_connector_registry
         self.connector_registry = get_connector_registry()
+        sp_conn = self.connector_registry.get_connector("spotify")
+        if sp_conn is not None and hasattr(sp_conn, "agent"):
+            self.spotify_agent = sp_conn.agent
         self.pending_connector_disambiguation: Optional[Dict[str, Any]] = None
         self.pending_chrome_profile: Optional[List[Dict[str, str]]] = None
         self.conversation_history = []
@@ -1121,23 +1124,58 @@ class LocalLLM:
                     self._record_turn(prompt, res["voice_response"])
                 return res
 
-        # B. Pending Contact Disambiguation Resolution (e.g. "the first one", "2", or exact name)
+        # B. Pending Disambiguation Resolution (Discord/WhatsApp contacts OR Spotify ambiguous matches)
         if self.pending_connector_disambiguation is not None and client_scope == "local_desktop":
             disamb = self.pending_connector_disambiguation
-            matches: List[str] = disamb.get("matches", [])
-            chosen: Optional[str] = None
-            ordinals = {"first": 0, "1": 0, "one": 0, "second": 1, "2": 1, "two": 1, "third": 2, "3": 2, "three": 2, "fourth": 3, "4": 3, "fifth": 4, "5": 4}
-            for word, idx in ordinals.items():
-                if re.search(rf"\b(?:the\s+)?{word}(?:\s+one)?\b", q_lower) and idx < len(matches):
+            matches = disamb.get("matches", [])
+            is_spotify_disamb = disamb.get("tool_name") == "spotify_control"
+            chosen = None
+            ordinal_patterns = [
+                (r"\b(?:first|1st)\b", 0),
+                (r"\b(?:second|2nd)\b", 1),
+                (r"\b(?:third|3rd)\b", 2),
+                (r"\b(?:fourth|4th)\b", 3),
+                (r"\b(?:fifth|5th)\b", 4),
+                (r"\b(?:number\s+)?1\b", 0),
+                (r"\b(?:number\s+)?2\b", 1),
+                (r"\b(?:number\s+)?3\b", 2),
+                (r"\b(?:number\s+)?4\b", 3),
+                (r"\b(?:number\s+)?5\b", 4),
+                (r"^(?:option\s+|number\s+)?one[\.\?!]*$", 0),
+                (r"^(?:option\s+|number\s+)?two[\.\?!]*$", 1),
+                (r"^(?:option\s+|number\s+)?three[\.\?!]*$", 2),
+                (r"^(?:option\s+|number\s+)?four[\.\?!]*$", 3),
+                (r"^(?:option\s+|number\s+)?five[\.\?!]*$", 4),
+            ]
+            for pat, idx in ordinal_patterns:
+                if re.search(pat, q_lower) and idx < len(matches):
                     chosen = matches[idx]
                     break
             if chosen is None:
                 for cand in matches:
-                    if cand.lower() in q_lower or q_lower in cand.lower():
+                    cand_label = (
+                        str(cand.get("display") or cand.get("name") or "")
+                        if isinstance(cand, dict)
+                        else str(cand)
+                    ).lower()
+                    if cand_label and (cand_label in q_lower or q_lower in cand_label):
                         chosen = cand
                         break
+                    if isinstance(cand, dict):
+                        artist_low = str(cand.get("artist") or "").lower()
+                        if artist_low and artist_low in q_lower:
+                            chosen = cand
+                            break
             if chosen is not None:
                 self.pending_connector_disambiguation = None
+                if is_spotify_disamb and isinstance(chosen, dict):
+                    res = registry.execute(
+                        tool_name="spotify_control",
+                        args={"action": disamb.get("spotify_action", "play"), "uri": chosen.get("uri", "")},
+                        confirmed=False,
+                        dry_run=dry_run,
+                    )
+                    return res
                 res = registry.execute(
                     tool_name=disamb["tool_name"],
                     args={"contact": chosen, "text": disamb["text"]},
@@ -1147,10 +1185,11 @@ class LocalLLM:
                 return res
             if re.search(r"\b(?:cancel|never\s*mind|forget\s+it|none)\b", q_lower):
                 self.pending_connector_disambiguation = None
+                cancel_msg = "Okay, cancelled that Spotify request." if is_spotify_disamb else "Okay, cancelled that message."
                 return {
                     "action": disamb["tool_name"],
                     "status": "cancelled",
-                    "voice_response": "Okay, cancelled that message.",
+                    "voice_response": cancel_msg,
                 }
 
         # C. Health-check commands
@@ -1238,7 +1277,38 @@ class LocalLLM:
                     }
                 return res
 
-        # F. Extended Spotify Connector commands (queue, volume, search)
+        # F. Extended Spotify Connector commands (search+play, pause, queue, volume, pure search)
+        sp_search_and_play = (
+            re.search(
+                r"^(?:please\s+)?(?:search|find|look\s+up)\s+spotify\s+(?:for\s+)?(.+?)\s+and\s+(?:play|start|put)(?:\s+(?:it|that|them|the\s+first\s+one|the\s+top\s+result))?[\.\?!]*$",
+                cleaned_query,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"^(?:please\s+)?(?:search|find|look\s+up)\s+(?:for\s+)?(.+?)\s+on\s+spotify\s+and\s+(?:play|start|put)(?:\s+(?:it|that|them|the\s+first\s+one|the\s+top\s+result))?[\.\?!]*$",
+                cleaned_query,
+                re.IGNORECASE,
+            )
+        )
+        if sp_search_and_play:
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
+            q_term = sp_search_and_play.group(1).strip()
+            res = registry.execute("spotify_control", args={"action": "play", "query": q_term}, dry_run=dry_run)
+            if res.get("status") == "ambiguous":
+                self.pending_connector_disambiguation = {
+                    "tool_name": "spotify_control",
+                    "connector": "spotify",
+                    "spotify_action": "play",
+                    "matches": res.get("matches", []),
+                }
+            return res
+
+        if re.search(r"^(?:please\s+)?(?:pause|stop)\s+spotify[\.\?!]*$", q_lower):
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
+            return registry.execute("spotify_control", args={"action": "pause"}, dry_run=dry_run)
+
         sp_queue = (
             re.search(r"^(?:please\s+)?(?:queue|add)\s+(.+?)\s+(?:to\s+(?:my\s+)?spotify\s+queue|on\s+spotify\s+queue|to\s+the\s+spotify\s+queue|on\s+spotify)[\.\?!]*$", cleaned_query, re.IGNORECASE)
             or re.search(r"^(?:please\s+)?spotify\s+queue\s+(.+)[\.\?!]*$", cleaned_query, re.IGNORECASE)
@@ -2414,11 +2484,21 @@ class LocalLLM:
             if "spotify" in clean_low or clean_low in ["music", "some music", "a song"]:
                 query_target = re.sub(r"\b(?:open|launch|start|play|place|my|the|spotify|some|a|music|song|and|to|on|in|from)\b", "", clean_low).strip()
                 sp_res = self.spotify_agent.play_query(query_target, dry_run=dry_run)
+                if sp_res.get("status") == "ambiguous":
+                    self.pending_connector_disambiguation = {
+                        "tool_name": "spotify_control",
+                        "connector": "spotify",
+                        "spotify_action": "play",
+                        "matches": sp_res.get("matches", []),
+                    }
                 plan_res = {
                     "action": "spotify_play",
                     "args": {"query": query_target},
                     "query": query_target,
                     "status": sp_res.get("status"),
+                    "verified": sp_res.get("verified", False),
+                    "uri": sp_res.get("uri"),
+                    "device": sp_res.get("device"),
                     "voice_response": sp_res.get("voice_response")
                 }
                 if not dry_run:
@@ -3146,11 +3226,21 @@ class LocalLLM:
                 raw_match_query = spotify_play_match.group(1).strip()
             spotify_query = raw_match_query.rstrip(".?!")
             sp_res = self.spotify_agent.play_query(spotify_query, dry_run=dry_run)
+            if sp_res.get("status") == "ambiguous":
+                self.pending_connector_disambiguation = {
+                    "tool_name": "spotify_control",
+                    "connector": "spotify",
+                    "spotify_action": "play",
+                    "matches": sp_res.get("matches", []),
+                }
             plan_res = {
                 "action": "spotify_play",
                 "args": {"query": spotify_query},
                 "query": spotify_query,
                 "status": sp_res.get("status"),
+                "verified": sp_res.get("verified", False),
+                "uri": sp_res.get("uri"),
+                "device": sp_res.get("device"),
                 "voice_response": sp_res.get("voice_response")
             }
             if not dry_run:

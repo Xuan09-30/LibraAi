@@ -644,8 +644,13 @@ def test_spotify_keyring_security_and_official_web_api(tmp_path):
         assert loaded["access_token"] == "tok_123"
         assert loaded["refresh_token"] == "ref_456"
 
-    # Official Spotify Web API: play, pause, search, queue, volume
+    # Official Spotify Web API: play, pause, search, queue, volume (with device & playback verification)
     mock_sp = MagicMock()
+    mock_sp.devices.return_value = {
+        "devices": [
+            {"id": "pc-dev-1", "name": "MY-PC", "type": "Computer", "is_active": True, "is_restricted": False}
+        ]
+    }
     mock_sp.search.return_value = {
         "tracks": {
             "items": [
@@ -654,11 +659,24 @@ def test_spotify_keyring_security_and_official_web_api(tmp_path):
                     "uri": "spotify:track:0VjIjW4GlUZAMYd2vXMi3b",
                     "artists": [{"name": "The Weeknd"}],
                     "album": {"name": "After Hours"},
+                    "popularity": 95,
                 }
             ]
-        }
+        },
+        "artists": {"items": []},
     }
-    agent = SpotifyAgent(sp_client=mock_sp)
+    mock_sp.current_playback.return_value = {
+        "is_playing": True,
+        "item": {
+            "name": "Blinding Lights",
+            "uri": "spotify:track:0VjIjW4GlUZAMYd2vXMi3b",
+            "artists": [{"name": "The Weeknd"}],
+        },
+    }
+    mock_sp.queue.return_value = {
+        "queue": [{"uri": "spotify:track:0VjIjW4GlUZAMYd2vXMi3b", "name": "Blinding Lights"}]
+    }
+    agent = SpotifyAgent(sp_client=mock_sp, sleep_fn=lambda _: None, local_hostname="MY-PC")
     sp_conn = SpotifyConnector(
         spotify_agent=agent,
         profile_root=str(tmp_path / "profiles"),
@@ -666,11 +684,12 @@ def test_spotify_keyring_security_and_official_web_api(tmp_path):
     )
 
     r_play = sp_conn.execute_tool("spotify_control", {"action": "play", "query": "Blinding Lights"})
-    assert r_play["status"] == "success" and r_play["mode"] == "api"
-    mock_sp.start_playback.assert_called_with(uris=["spotify:track:0VjIjW4GlUZAMYd2vXMi3b"])
+    assert r_play["status"] == "success" and r_play["mode"] == "api" and r_play["verified"] is True
+    mock_sp.start_playback.assert_called_with(device_id="pc-dev-1", uris=["spotify:track:0VjIjW4GlUZAMYd2vXMi3b"])
 
+    mock_sp.current_playback.return_value = {"is_playing": False, "item": {"name": "Blinding Lights"}}
     r_pause = sp_conn.execute_tool("spotify_control", {"action": "pause"})
-    assert r_pause["status"] == "success" and r_pause["mode"] == "api"
+    assert r_pause["status"] == "success" and r_pause["mode"] == "api" and r_pause["verified"] is True
     mock_sp.pause_playback.assert_called_once()
 
     r_search = sp_conn.execute_tool("spotify_control", {"action": "search", "query": "Blinding Lights"})
@@ -678,20 +697,21 @@ def test_spotify_keyring_security_and_official_web_api(tmp_path):
     assert "<<<UNTRUSTED_EXTERNAL_DATA" in r_search["untrusted_content"]
 
     r_queue = sp_conn.execute_tool("spotify_control", {"action": "queue", "query": "Blinding Lights"})
-    assert r_queue["status"] == "success" and r_queue["mode"] == "api"
-    mock_sp.add_to_queue.assert_called_with(uri="spotify:track:0VjIjW4GlUZAMYd2vXMi3b")
+    assert r_queue["status"] == "success" and r_queue["mode"] == "api" and r_queue["verified"] is True
+    mock_sp.add_to_queue.assert_called_with(uri="spotify:track:0VjIjW4GlUZAMYd2vXMi3b", device_id="pc-dev-1")
 
     r_vol = sp_conn.execute_tool("spotify_control", {"action": "volume", "volume_percent": 40})
     assert r_vol["status"] == "success" and r_vol["mode"] == "api"
-    mock_sp.volume.assert_called_with(40)
+    mock_sp.volume.assert_called_with(40, device_id="pc-dev-1")
 
     hc_api = sp_conn.health_check()
     assert hc_api["status"] == "healthy" and hc_api["api_available"] is True
 
 
-def test_spotify_web_player_fallback_only_when_api_unavailable(tmp_path):
-    # API explicitly unconfigured (sp=None) -> falls back to isolated Playwright Web Player
-    agent_no_api = SpotifyAgent(sp_client=None)
+def test_spotify_never_uses_playwright_chromium_when_api_unavailable(tmp_path):
+    # API explicitly unconfigured (sp=None) -> MUST NOT fall back to Playwright Chromium
+    # (bundled Chromium lacks Widevine DRM and cannot play Spotify audio).
+    agent_no_api = SpotifyAgent(sp_client=None, sleep_fn=lambda _: None)
     agent_no_api.sp = None
     sp_conn = SpotifyConnector(
         spotify_agent=agent_no_api,
@@ -700,23 +720,23 @@ def test_spotify_web_player_fallback_only_when_api_unavailable(tmp_path):
     )
 
     page = MockPlaywrightPage(SPOTIFY_WEB_PLAYER_HTML, url="https://open.spotify.com")
-    r_play = sp_conn.execute_tool("spotify_control", {"action": "play", "query": "Blinding Lights"}, page=page)
-    assert r_play["status"] == "success" and r_play["mode"] == "web_fallback"
-    assert ("click", "Play") in page.events
+    with patch.object(sp_conn, "open_page", side_effect=AssertionError("Playwright must never open for Spotify")):
+        r_play = sp_conn.execute_tool("spotify_control", {"action": "play", "query": "Blinding Lights"}, page=page)
+        assert r_play["status"] == "api_unavailable"
+        assert r_play.get("verified") is False
+        assert "playing" not in r_play["voice_response"].lower()
+        assert page.events == []
 
-    r_pause = sp_conn.execute_tool("spotify_control", {"action": "pause"}, page=page)
-    assert r_pause["status"] == "success" and r_pause["mode"] == "web_fallback"
-    assert ("click", "Pause") in page.events
+        r_pause = sp_conn.execute_tool("spotify_control", {"action": "pause"}, page=page)
+        assert r_pause["status"] == "api_unavailable"
+        assert page.events == []
 
-    r_search = sp_conn.execute_tool("spotify_control", {"action": "search", "query": "Weeknd"}, page=page)
-    assert r_search["status"] == "success" and r_search["mode"] == "web_fallback"
-    assert "<<<UNTRUSTED_EXTERNAL_DATA" in r_search["untrusted_content"]
+        r_search = sp_conn.execute_tool("spotify_control", {"action": "search", "query": "Weeknd"}, page=page)
+        assert r_search["status"] == "api_unavailable"
 
-    r_vol = sp_conn.execute_tool("spotify_control", {"action": "volume", "volume_percent": 65}, page=page)
-    assert r_vol["status"] == "success" and r_vol["mode"] == "web_fallback"
-
-    hc_web = sp_conn.health_check(page=page)
-    assert hc_web["status"] == "healthy"
+        hc = sp_conn.health_check(page=page)
+        assert hc["status"] == "degraded"
+        assert hc["api_available"] is False
 
 
 # ==============================================================================
@@ -762,6 +782,10 @@ def test_llm_natural_language_connector_routing_and_spoken_confirm():
 
     r_s = llm.plan("Search Spotify for Daft Punk", dry_run=True)
     assert r_s["action"] == "search" and r_s["status"] == "success"
+
+    r_sp = llm.plan("Search Spotify for Daft Punk and play it", dry_run=True)
+    assert r_sp["action"] == "play" and r_sp["status"] == "success"
+    assert r_sp["query"] == "Daft Punk"
 
     # 5. Remote web scope strictly blocked
     r_remote = llm.plan("Send a Discord message to Alex saying hi", dry_run=True, client_scope="remote_web")
