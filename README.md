@@ -178,6 +178,11 @@ Libra uses a generic, allow-listed connector framework where **one connector = o
 
 ---
 
+## 🗺️ Roadmap & Upcoming Projects
+See [`docs/PLANNING.md`](docs/PLANNING.md) for the active roadmap and upcoming hardware plans (including the dedicated secondary Libra PC hybrid native/Chromium node).
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License.
 

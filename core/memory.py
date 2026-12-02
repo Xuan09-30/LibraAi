@@ -12,11 +12,16 @@ import sqlite_vec
 import requests
 
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from typing import Optional, List, Dict, Any, Tuple
 
 DEFAULT_PRIMARY_HOST_EMAIL = "host@libra.local"
+
+
+def _utc_now_naive() -> datetime:
+    """Returns current UTC time as a naive datetime (matching SQLite CURRENT_TIMESTAMP) without deprecation warnings."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _is_valid_config_email(val: Optional[str]) -> bool:
@@ -4594,7 +4599,7 @@ class SemanticMemory:
         raw_token = f"libra_guest_{secrets.token_hex(12)}"
         hashed_token = self._hash_token(raw_token)
         eff_days = 7 if expires_in_days is None else int(expires_in_days)
-        exp_time = (datetime.datetime.utcnow() + datetime.timedelta(days=eff_days)).strftime("%Y-%m-%d %H:%M:%S")
+        exp_time = (_utc_now_naive() + datetime.timedelta(days=eff_days)).strftime("%Y-%m-%d %H:%M:%S")
 
         conn = self._get_connection()
         cursor = conn.cursor()
@@ -4726,7 +4731,7 @@ class SemanticMemory:
 
                     exp_dt = datetime.datetime.fromisoformat(str(expires_at).replace("Z", ""))
 
-                    if datetime.datetime.utcnow() > exp_dt:
+                    if _utc_now_naive() > exp_dt:
 
                         return None
 
@@ -4936,7 +4941,7 @@ class SemanticMemory:
 
                 totp_secret = generate_totp_secret()
 
-            exp_time = (datetime.datetime.utcnow() + datetime.timedelta(minutes=expires_in_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+            exp_time = (_utc_now_naive() + datetime.timedelta(minutes=expires_in_minutes)).strftime("%Y-%m-%d %H:%M:%S")
 
             cursor.execute("""
 
@@ -5058,7 +5063,7 @@ class SemanticMemory:
 
                     exp_dt = datetime.datetime.fromisoformat(str(exp_str).replace("Z", ""))
 
-                    if datetime.datetime.utcnow() > exp_dt:
+                    if _utc_now_naive() > exp_dt:
 
                         return False, None, "Verification code has expired. Please request a new code."
 
@@ -5330,7 +5335,7 @@ class SemanticMemory:
 
                         exp_dt = datetime.datetime.fromisoformat(str(expires_at).replace("Z", ""))
 
-                        if datetime.datetime.utcnow() > exp_dt:
+                        if _utc_now_naive() > exp_dt:
 
                             return None
 

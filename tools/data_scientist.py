@@ -63,7 +63,7 @@ class DataScienceAgent:
         repl: Optional[PersistentDataREPL] = None
     ):
         self.file_mgr = file_mgr if file_mgr is not None else FileManager()
-        self.plots_dir = plots_dir if plots_dir is not None else PLOTS_DIR
+        self.plots_dir = plots_dir if plots_dir is not None else (os.environ.get("LIBRA_PLOTS_DIR") or PLOTS_DIR)
         self.repl = repl if repl is not None else PersistentDataREPL()
         self.last_meta: Dict[str, Any] = {}
         os.makedirs(self.plots_dir, exist_ok=True)

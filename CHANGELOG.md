@@ -2,14 +2,22 @@
 
 All notable changes to Project Libra are documented in this file.
 
-## [Unreleased] - Spotify Web API Playback & Verification Fix
+## [Unreleased] - Spotify Web API Playback, Natural-Language Routing & Full Codebase Audit
 
 ### Fixed
-- **Voice routing (`core/llm.py`)**: Fixed greedy `"search Spotify for ..."` regex that previously swallowed `"search Spotify for Daft Punk and play it"` as a read-only search for `"Daft Punk and play it"`. Compound search-and-play commands now route directly to `spotify_control(action="play")` with clean query extraction and ambiguous-match follow-up disambiguation.
-- **Official Spotify Web API device activation (`tools/spotify_agent.py`)**: Added `GET /me/player/devices` discovery before play/queue/volume, automatic launch of the installed Spotify desktop app (`Spotify.exe` / `spotify:` URI) with 1 s polling up to 15 s when no device is online, PC-preferred device selection, and `transfer_playback()` for inactive devices.
-- **Post-action playback & queue verification (`tools/spotify_agent.py`)**: Added `GET /me/player` (`current_playback` / `currently_playing`) and `GET /me/player/queue` verification after every play, pause, and queue command. Libra only says `"Playing X"` once confirmed, and otherwise returns plain-English failure details (`no_active_device`, `auth_expired`, `auth_scope_error`, `redirect_uri_mismatch`, `verification_failed`).
-- **Removed Playwright Chromium Spotify playback fallback & `keybd_event` media simulation (`tools/connectors/spotify_connector.py`, `tools/spotify_agent.py`)**: Playwright's bundled Chromium lacks Widevine DRM and cannot play Spotify Web Player audio; `spotify_login` now runs official Spotify OAuth via `http://127.0.0.1:8888/callback` (rejecting `localhost`) with required scopes (`user-read-playback-state`, `user-modify-playback-state`, `user-read-currently-playing`) stored strictly in `keyring`.
-- **Automated test suite (`tests/test_spotify_playback_fix.py`, `tests/test_web_connectors.py`)**: Added mocked Spotify API tests for search-and-play routing, no-device launch/polling/timeout, inactive PC transfer, 401 token expiry, 403/missing scopes, `localhost` redirect URI rejection, ambiguous match disambiguation, verification pass/fail, Gaming Mode block, and strict prohibition of Playwright Chromium and `keybd_event`.
+- **Voice & Natural-Language Routing (`core/llm.py`, `core/orchestrator.py`)**:
+  - Fixed greedy `"search Spotify for ..."` regex that previously swallowed `"search Spotify for Daft Punk and play it"` as a read-only search.
+  - Added contextual Spotify follow-up handling (e.g., `"yes it work, try again but this time with don toliver"`, `"switch to X"`, `"how about X"`), expanded natural-language music paraphrases (guarded against games/videos), upgraded Section 9 Ollama JSON router to dispatch `spotify_play`/`spotify_queue`/`spotify_pause`/`spotify_search`/`spotify_volume` with conversation context, and added `_intercept_hallucinated_tool_claim()` so chat mode can never pretend it queued/played music without calling the verified Spotify API.
+  - Removed `"pause spotify"` from the `keybd_event` fast-path so it uses the official Spotify Web API, and excluded Spotify/connector/stateful actions from stale PreAct macro caching.
+- **Official Spotify Web API Device Activation & Verification (`tools/spotify_agent.py`, `tools/connectors/spotify_connector.py`)**:
+  - Added `GET /me/player/devices` discovery, automatic Spotify desktop launch + 15 s polling, PC-preferred `transfer_playback`, extended cold-start playback verification (`GET /me/player`, up to 6 checks × 0.5 s), `config.local.json` default with placeholder-keyring fallback, and removed Playwright Chromium Spotify fallback and `keybd_event` media simulation.
+- **Desktop GUI Typed-Chat Deadlock Fix (`ui/gui.py`, `tests/test_gui_text_input.py`)**:
+  - Replaced blocking `input_stream.read(512)` calls with non-blocking `get_read_available()` checks so stalled Windows audio streams can never freeze typed chat, fixed `UnboundLocalError` on `is_game_active`, restricted the Gaming Shield post-STT wake filter to voice only, and added dead-worker direct text fallback.
+- **Full Codebase Security, Anti-Cheat & Auth Audit (`core/memory.py`, `web/server.py`, `tools/media_controller.py`, `ui/spotlight_bar.py`, `tools/free_utilities.py`)**:
+  - Replaced broken `"REDACTED"` host-email literals with dynamic `get_configured_host_emails()` / `is_host_email()` loading from `config.local.json` / `config.json` / `LIBRA_ADMIN_EMAIL`.
+  - Added Hard Rule 1 Gaming Mode blocks to `MediaController._send_virtual_key()` and `SpotlightBar` synthetic `SendInput`/`keybd_event`.
+  - Eliminated Python 3.12 deprecation warnings (`ast.Num`, `datetime.datetime.utcnow()`).
+- **Planning (`docs/PLANNING.md`)**: Documented the upcoming dedicated secondary Libra PC (hybrid native + isolated Chromium task routing) roadmap.
 
 ## [Unreleased] - Web App Connector Framework (Discord, WhatsApp, Spotify)
 

@@ -92,9 +92,17 @@ class INPUT(ctypes.Structure):
     ]
 
 
+def _is_spotlight_gaming_mode_active() -> bool:
+    try:
+        from core.vram_governor import get_vram_governor
+        return bool(get_vram_governor().is_gaming_lite_mode())
+    except Exception:
+        return False
+
+
 def _synthesize_key_combo(vk_modifier: int, vk_key: int):
-    """Synthesizes modifier + key press (e.g. Ctrl + C or Ctrl + V)."""
-    if sys.platform != "win32":
+    """Synthesizes modifier + key press (e.g. Ctrl + C or Ctrl + V). Disabled in Gaming Mode."""
+    if sys.platform != "win32" or _is_spotlight_gaming_mode_active():
         return
     user32 = ctypes.windll.user32
 
@@ -391,7 +399,10 @@ class SpotlightBar(QWidget):
         2. Synthesizes Ctrl + C via SendInput (waits 35ms).
         3. Reads newly copied selection.
         4. Restores previous clipboard text so user clipboard is 100% unpolluted.
+        Disabled automatically in Gaming Mode (Hard Rule 1).
         """
+        if _is_spotlight_gaming_mode_active():
+            return ""
         clipboard = QApplication.clipboard()
         prev_clipboard = clipboard.text()
 
