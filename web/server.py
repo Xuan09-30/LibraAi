@@ -74,6 +74,8 @@ from tools.computer_use_agent import AutonomousComputerUseAgent
 
 from core.trust_guard import get_trust_guard
 
+from core.memory import get_primary_host_email, is_host_email, _is_valid_config_email
+
 from core.briefing import BriefingAndWorkspaces
 
 from tools.file_manager import FileManager
@@ -177,6 +179,11 @@ def load_web_config(config_path: str = "config.json") -> Dict[str, Any]:
         except ValueError:
 
             pass
+
+    if not _is_valid_config_email(cfg.get("admin_email")):
+        cfg["admin_email"] = get_primary_host_email()
+    if not _is_valid_config_email(cfg.get("allowed_gmail")):
+        cfg["allowed_gmail"] = cfg["admin_email"]
 
     return cfg
 
@@ -539,7 +546,8 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
     cfg = load_web_config(config_path)
 
-    admin_email = (cfg.get("allowed_gmail") or cfg.get("admin_email", "REDACTED")).lower().strip()
+    raw_admin = (cfg.get("allowed_gmail") or cfg.get("admin_email") or "").lower().strip()
+    admin_email = raw_admin if _is_valid_config_email(raw_admin) else get_primary_host_email()
 
     access_token = cfg.get("access_token", "libra_access_token_phase10_secure")
 
@@ -1307,7 +1315,7 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
             # Allow host accounts to auto-proceed or prompt
 
-            if not (clean_email in ("REDACTED", "REDACTED") or clean_email.startswith("chenxuanchuah")):
+            if not is_host_email(clean_email, extra_admin_email=admin_email):
 
                 return {
 
@@ -1403,17 +1411,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        is_host = (
+        is_host = is_host_email(clean_email, extra_admin_email=admin_email)
 
-            clean_email in ("REDACTED", "REDACTED")
-
-            or clean_email.startswith("chenxuanchuah")
-
-            or clean_email == admin_email
-
-        )
-
-        role = "host" if is_host else "guest"
+        role = "host" if is_host else "tester"
 
         user = memory.get_or_create_registered_user(clean_email, default_role=role, display_name=dname)
 
@@ -2149,19 +2149,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        is_host = (
+        is_host = is_host_email(clean_email, extra_admin_email=admin_email)
 
-            clean_email in ("REDACTED", "REDACTED", "REDACTED")
-
-            or clean_email.startswith("chenxuanchuah")
-
-            or clean_email.startswith("hugochuah")
-
-            or clean_email == admin_email
-
-        )
-
-        role = "host" if is_host else "guest"
+        role = "host" if is_host else "tester"
 
         user = memory.get_or_create_registered_user(clean_email, default_role=role, display_name=display_name)
 
@@ -2313,7 +2303,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         if not memory:
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        is_host = (gh_email == admin_email or gh_user.lower() == "REDACTED")
+        gh_owner = str(_load_github_config().get("repo", "")).split("/")[0].strip().lower()
+        gh_owner = "" if gh_owner in ("", "redacted") else gh_owner
+        is_host = is_host_email(gh_email, extra_admin_email=admin_email) or (bool(gh_owner) and gh_user.lower() == gh_owner)
         role = "host" if is_host else "tester"
         user = memory.get_or_create_registered_user(gh_email, default_role=role, display_name=gh_name)
         tok = user.get("unique_token", "")
@@ -2376,7 +2368,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
                 if not memory:
                     raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-                is_host = (gh_email == admin_email or (gh_user and gh_user.lower() == "REDACTED"))
+                gh_owner = str(_load_github_config().get("repo", "")).split("/")[0].strip().lower()
+                gh_owner = "" if gh_owner in ("", "redacted") else gh_owner
+                is_host = is_host_email(gh_email, extra_admin_email=admin_email) or (bool(gh_owner) and bool(gh_user) and gh_user.lower() == gh_owner)
                 role = "host" if is_host else "tester"
                 user = memory.get_or_create_registered_user(gh_email, default_role=role, display_name=gh_name)
                 tok = user.get("unique_token", "")
@@ -3064,7 +3058,7 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                 # Core Deep Memory Guard: Prevent any non-creator user from claiming creator status in options
 
-                is_creator_admin = user_email in ("REDACTED", "REDACTED")
+                is_creator_admin = is_host_email(user_email, extra_admin_email=admin_email)
 
                 if not is_creator_admin:
 

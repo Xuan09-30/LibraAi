@@ -1,4 +1,4 @@
-﻿"""
+"""
 =============================================================================
 TEST SUITE: SECURE EMAIL AUTHENTICATION, OTP VERIFICATION & CHAT ISOLATION
 Target: tests/test_email_auth_and_isolation.py
@@ -27,7 +27,7 @@ if PROJECT_ROOT not in sys.path:
 
 from core.orchestrator import SupervisorHub
 from core.llm import LocalLLM
-from core.memory import MemoryCore
+from core.memory import MemoryCore, get_primary_host_email
 from core.email_auth import (
     load_smtp_config, send_verification_email, log_verification_code_fallback,
     generate_totp_secret, get_current_totp_code, verify_totp_code
@@ -41,7 +41,7 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         cls.llm = LocalLLM()
         cls.hub = SupervisorHub(cls.llm)
         cls.cfg = load_web_config("config.json")
-        cls.admin_email = cls.cfg.get("admin_email", "REDACTED")
+        cls.admin_email = get_primary_host_email()
         cls.app = create_app(hub=cls.hub, config_path="config.json")
         cls.client = TestClient(cls.app)
         cls.memory = cls.hub.llm.memory
@@ -95,16 +95,17 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         self.assertFalse(ok_reuse)
 
     def test_04_primary_host_and_tester_role_assignment(self):
-        """Test REDACTED is strictly host and others default to tester unless promoted."""
+        """Test primary host is strictly host and others default to tester unless promoted."""
         # 1. Primary host
-        code1, _, _, *extra = self.memory.generate_email_otp("REDACTED")
-        ok1, user1, _ = self.memory.verify_email_otp("REDACTED", code1)
+        code1, _, _, *extra = self.memory.generate_email_otp(self.admin_email)
+        ok1, user1, _ = self.memory.verify_email_otp(self.admin_email, code1)
         self.assertTrue(ok1)
         self.assertEqual(user1["role"], "host")
 
         # 2. Other account defaults to tester
-        code2, _, _, *extra = self.memory.generate_email_otp("REDACTED")
-        ok2, user2, _ = self.memory.verify_email_otp("REDACTED", code2)
+        alt_tester = "alt_tester_account@example.com"
+        code2, _, _, *extra = self.memory.generate_email_otp(alt_tester)
+        ok2, user2, _ = self.memory.verify_email_otp(alt_tester, code2)
         self.assertTrue(ok2)
         self.assertEqual(user2["role"], "tester", "Non-main account must default to tester role!")
 
@@ -153,29 +154,31 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
 
     def test_07_google_device_login_endpoint(self):
         """Test /api/auth/google-login logs in main host as host and others as tester."""
-        # Test Main Host chenxuanchuah
-        res_main = self.client.post("/api/auth/google-login", json={"email": "REDACTED", "name": "Chuah Chen xuan"})
+        # Test Main Host
+        res_main = self.client.post("/api/auth/google-login", json={"email": self.admin_email, "name": "Primary Host"})
         self.assertEqual(res_main.status_code, 200)
         data_main = res_main.json()
         self.assertEqual(data_main["status"], "success")
-        self.assertEqual(data_main["email"], "REDACTED")
+        self.assertEqual(data_main["email"], self.admin_email)
         self.assertEqual(data_main["role"], "host")
 
-        # Test other account chenxuanchuah2
-        res = self.client.post("/api/auth/google-login", json={"email": "REDACTED", "name": "Chuah Chen Xuan"})
+        # Test secondary tester account
+        tester_one = "tester_one_google@example.com"
+        res = self.client.post("/api/auth/google-login", json={"email": tester_one, "name": "Tester One"})
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["status"], "success")
-        self.assertEqual(data["email"], "REDACTED")
+        self.assertEqual(data["email"], tester_one)
         self.assertEqual(data["role"], "tester")
         self.assertTrue(data["token"].startswith("libra_usr_"))
 
-        # Test Hugo Chuah
-        res_hugo = self.client.post("/api/auth/google-login", json={"email": "REDACTED", "name": "Hugo Chuah Chen you"})
+        # Test second tester account
+        tester_two = "tester_two_google@example.com"
+        res_hugo = self.client.post("/api/auth/google-login", json={"email": tester_two, "name": "Tester Two"})
         self.assertEqual(res_hugo.status_code, 200)
         data_hugo = res_hugo.json()
         self.assertEqual(data_hugo["status"], "success")
-        self.assertEqual(data_hugo["email"], "REDACTED")
+        self.assertEqual(data_hugo["email"], tester_two)
         self.assertEqual(data_hugo["role"], "tester")
         self.assertTrue(data_hugo["token"].startswith("libra_usr_"))
 
@@ -223,11 +226,11 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
     def test_09_user_management_api(self):
         """Test host user management: list, change role, invite, and delete."""
         # 1. Main host logs in to get host token
-        res_host = self.client.post("/api/auth/google-login", json={"email": "REDACTED"})
+        res_host = self.client.post("/api/auth/google-login", json={"email": self.admin_email})
         host_tok = res_host.json()["token"]
 
         # Tester user logs in to get tester token
-        res_tester = self.client.post("/api/auth/google-login", json={"email": "REDACTED"})
+        res_tester = self.client.post("/api/auth/google-login", json={"email": "mgmt_tester@example.com"})
         tester_tok = res_tester.json()["token"]
 
         # 2. Tester tries to access /api/users -> 403 Forbidden
@@ -240,7 +243,7 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         users = res_users.json()["users"]
         self.assertTrue(len(users) > 0)
         emails = [u["email"] for u in users]
-        self.assertIn("REDACTED", emails)
+        self.assertIn(self.admin_email, emails)
 
         # 4. Host invites a new user with role 'tester'
         invite_email = "team_tester_99@example.com"
@@ -275,7 +278,7 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         # 7. Host attempts to demote primary host -> 400 Bad Request
         res_bad_demo = self.client.post(
             "/api/users/role",
-            json={"email": "REDACTED", "role": "tester"},
+            json={"email": self.admin_email, "role": "tester"},
             headers={"Authorization": f"Bearer {host_tok}"}
         )
         self.assertEqual(res_bad_demo.status_code, 400)
