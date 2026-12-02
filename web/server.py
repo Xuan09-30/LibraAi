@@ -2972,25 +2972,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                         if is_desktop_open:
 
-                            m_app = re.search(r"^(?:please\s+)?(?:open|launch|start|run)\s+(.+?)(?:\s+on\s+(?:my\s+)?pc)?$", req.prompt.strip(), re.IGNORECASE)
+                            res_proc = supervisor.process_command(req.prompt, client_scope="local_desktop", dry_run=False)
 
-                            target_app = m_app.group(1).strip() if m_app else "app"
-
-                            target_app = re.sub(r"\s+on\s+(?:my\s+)?pc\b", "", target_app, flags=re.IGNORECASE).strip()
-
-                            from tools.system_actions import launch_any_application
-
-                            ok, launch_res = launch_any_application(target_app, dry_run=False)
-
-                            if ok:
-
-                                exec_msg = f"Executing on host PC: Launching {target_app.title()} now."
-
-                            else:
-
-                                res_proc = supervisor.process_command(req.prompt, client_scope="local_desktop", dry_run=False)
-
-                                exec_msg = res_proc.get("voice_response") or f"Executed on host PC: {target_app}."
+                            exec_msg = res_proc.get("voice_response") or "Executed app command on host PC."
 
                         elif is_desktop_close:
 
@@ -3002,9 +2986,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                             disp = getattr(supervisor.llm, "dispatcher", None)
 
-                            if disp and hasattr(disp, "terminate_app"):
+                            if disp and hasattr(disp, "close_app"):
 
-                                ok, term_res = disp.terminate_app(target_app, dry_run=False)
+                                ok, term_res = disp.close_app(target_app, dry_run=False, raw_trigger=req.prompt, route="web.localhost_close")
 
                                 exec_msg = f"Executing on host PC: Closed {target_app.title()}." if ok else term_res
 
@@ -3860,27 +3844,21 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
             elif is_desktop_open and role == "host" and explicit_pc_target:
 
-                m_app = re.search(r"^(?:please\s+)?(?:open|launch|start|run)\s+(.+?)(?:\s+on\s+(?:my\s+)?pc)?$", req.prompt.strip(), re.IGNORECASE)
+                res_proc = supervisor.process_command(req.prompt, client_scope="local_desktop", dry_run=False)
 
-                target_app = m_app.group(1).strip() if m_app else "app"
-
-                target_app = re.sub(r"\s+on\s+(?:my\s+)?pc\b", "", target_app, flags=re.IGNORECASE).strip()
-
-                from tools.system_actions import launch_any_application
-
-                ok, launch_res = launch_any_application(target_app, dry_run=False)
-
-                exec_msg = f"Executing on host PC: Launching {target_app.title()} now." if ok else supervisor.process_command(req.prompt, client_scope="local_desktop", dry_run=False).get("voice_response", f"Executed: {target_app}.")
+                exec_msg = res_proc.get("voice_response") or "Executed app command on host PC."
 
                 return {
 
-                    "status": "success",
+                    "status": res_proc.get("status", "success"),
 
                     "reply_text": exec_msg,
 
                     "voice_response": exec_msg,
 
-                    "action": "host_desktop_launch",
+                    "action": res_proc.get("action") or "host_desktop_launch",
+
+                    "requires_confirmation": bool(res_proc.get("requires_confirmation", False)),
 
                     "client_scope": "remote_host",
 

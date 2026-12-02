@@ -34,15 +34,28 @@ def get_installed_shortcuts():
     return apps
 
 
-def launch_any_application(target_name: str, dry_run: bool = False) -> tuple[bool, str]:
+def launch_any_application(
+    target_name: str,
+    dry_run: bool = False,
+    *,
+    raw_trigger: str = "",
+    route: str = "system_actions.launch_any_application",
+) -> tuple[bool, str]:
     """
     Dynamically finds and launches any installed Windows application or game
     via SafeOSDispatcher and GameDiscoveryEngine (never emitting bare roblox-player:
     or ms-windows-store: popups).
     """
     disp = _get_dispatcher()
-    ok, msg = disp.launch_app(target_name, dry_run=dry_run)
+    ok, msg = disp.launch_app(
+        target_name,
+        dry_run=dry_run,
+        raw_trigger=raw_trigger or target_name,
+        route=route,
+    )
     if ok:
+        return ok, msg
+    if disp.last_launch_result.get("requires_confirmation"):
         return ok, msg
 
     target = target_name.lower().strip()
@@ -59,10 +72,21 @@ def launch_any_application(target_name: str, dry_run: bool = False) -> tuple[boo
     return ok, msg
 
 
-def close_any_application(target_name: str, dry_run: bool = False) -> tuple[bool, str]:
+def close_any_application(
+    target_name: str,
+    dry_run: bool = False,
+    *,
+    raw_trigger: str = "",
+    route: str = "system_actions.close_any_application",
+) -> tuple[bool, str]:
     """Safely terminates a named user application via SafeOSDispatcher."""
     disp = _get_dispatcher()
-    return disp.close_app(target_name, dry_run=dry_run)
+    return disp.close_app(
+        target_name,
+        dry_run=dry_run,
+        raw_trigger=raw_trigger or target_name,
+        route=route,
+    )
 
 
 def find_and_open_file(target_file: str) -> tuple[bool, str]:

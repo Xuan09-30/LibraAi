@@ -166,8 +166,8 @@ ACTION_CLAUSE_PATTERNS = [
     r"\bremind\s+me\b",
     r"\bremember\s+(?:that\s+)?\b",
     r"\bforget\b",
-    r"\b(?:launch|open|start|run|play)\s+(?:[a-zA-Z0-9_\-]+)\b",
-    r"\b(?:close|shut\s*down|exit|kill)\b",
+    r"^(?:(?:hey\s+libra|libra|also|then|please|now|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?)[,\s]+)*(?:launch|open|start|fire\s+up|boot\s+up|spin\s+up)\s+(?:[a-zA-Z0-9_\-]+)\b",
+    r"\b(?:close|shut\s*down|exit|kill|terminate)\b",
     r"\b(?:system\s+status|cpu|ram|gpu|hardware|windows|diagnostics?)\b",
     r"\b(?:find|search\s+for|look\s+for)\s+(?:bookstores|cafes|restaurants|places|coffee|food)\b",
     r"\bset\s+a\s+timer\b",
@@ -302,7 +302,14 @@ class SupervisorHub:
             }
         )
 
-    def _execute_cached_tool(self, action: str, args: dict, dry_run: bool = False, client_scope: str = "local_desktop") -> Dict[str, Any]:
+    def _execute_cached_tool(
+        self,
+        action: str,
+        args: dict,
+        dry_run: bool = False,
+        client_scope: str = "local_desktop",
+        raw_trigger: str = "",
+    ) -> Dict[str, Any]:
         """Dispatches an already-compiled tool action directly to the runtime module."""
         if client_scope != "local_desktop" and (action in BLOCKED_REMOTE_ACTIONS or action not in self.get_registered_tools(client_scope)):
             return {
@@ -317,14 +324,42 @@ class SupervisorHub:
             return self.connector_registry.execute(action, args=args, confirmed=False, dry_run=dry_run)
         if action == "open_app":
             target = args.get("app_id") or args.get("target", "")
-            res = self.llm.dispatcher.launch_app(target, dry_run=dry_run)
+            trig = raw_trigger or f"macro:open:{target}"
+            if LocalLLM._is_close_or_negated_launch(trig.lower(), trig.lower()):
+                return {
+                    "action": "chat",
+                    "status": "blocked",
+                    "voice_response": "Blocked cached app launch for close or negated command.",
+                }
+            res = self.llm.dispatcher.launch_app(
+                target,
+                dry_run=dry_run,
+                raw_trigger=trig,
+                route="orchestrator.cached_macro",
+            )
             if isinstance(res, tuple):
                 success, msg = res
+                last_meta = getattr(self.llm.dispatcher, "last_launch_result", {}) or {}
+                if last_meta.get("requires_confirmation"):
+                    return {
+                        "action": "confirm_app_launch",
+                        "target": target,
+                        "status": "confirmation_required",
+                        "requires_confirmation": True,
+                        "suggested_app": last_meta.get("suggested_app"),
+                        "voice_response": msg,
+                    }
                 return {"action": "open_app", "target": target, "status": "success" if success else "error", "voice_response": msg}
             return res if isinstance(res, dict) else {"action": "open_app", "status": "success", "voice_response": str(res)}
         elif action == "close_app":
             target = args.get("app_id") or args.get("target", "")
-            res = self.llm.dispatcher.terminate_app(target, dry_run=dry_run)
+            trig = raw_trigger or f"macro:close:{target}"
+            res = self.llm.dispatcher.close_app(
+                target,
+                dry_run=dry_run,
+                raw_trigger=trig,
+                route="orchestrator.cached_macro",
+            )
             if isinstance(res, tuple):
                 success, msg = res
                 return {"action": "close_app", "target": target, "status": "success" if success else "error", "voice_response": msg}
@@ -400,15 +435,20 @@ class SupervisorHub:
         dry_run: bool = False,
         avg_latency_ms: float = 120.0,
         t_start: Optional[float] = None,
-        confirmed: bool = False
+        confirmed: bool = False,
+        raw_prompt: str = "",
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Executes a cached macro tool_chain after verifying:
         1. Remote scope refusal for OS tools BEFORE any tool execution.
         2. Explicit user confirmation for destructive actions (delete, send, install, shutdown) even when cached.
+        3. Voice STT hallucination & close/negation guards for cached open_app macros.
         """
         t0 = t_start if t_start is not None else time.perf_counter()
         macro_act = tool_chain[0].get("action") if len(tool_chain) == 1 else "macro_chain"
+        effective_prompt = raw_prompt or norm_trigger
 
         # 1. Refuse OS tools or unregistered tools for remote scopes BEFORE invoking _execute_cached_tool
         if client_scope != "local_desktop":
@@ -422,6 +462,30 @@ class SupervisorHub:
                     "status": "blocked",
                     "voice_response": "Remote Web Mode active: Desktop OS control is restricted to local PC sessions.",
                     "client_scope": client_scope
+                }
+
+        # 1.5 Voice hallucination / close-negation guard for cached open_app macros
+        has_open_app = any(s.get("action") == "open_app" for s in (tool_chain or []))
+        if has_open_app:
+            if LocalLLM._is_close_or_negated_launch(effective_prompt.lower(), norm_trigger.lower()):
+                return {
+                    "action": "chat",
+                    "status": "blocked",
+                    "voice_response": "Blocked cached app launch for close or negated command.",
+                }
+            stt_block = LocalLLM._check_stt_hallucination_guard(
+                effective_prompt,
+                input_source=input_source,
+                stt_meta=stt_meta,
+                is_fuzzy=False,
+            )
+            if stt_block:
+                return {
+                    "action": "chat",
+                    "status": "stt_guard_ignored",
+                    "blocked_by_stt_guard": True,
+                    "stt_guard_reason": stt_block,
+                    "voice_response": "I didn't catch a clear app launch command—please repeat the app name if you want me to open it.",
                 }
 
         # 2. Require confirmation for destructive actions even when macro is cached
@@ -446,7 +510,13 @@ class SupervisorHub:
         for step_item in tool_chain:
             act = step_item.get("action", "")
             args = step_item.get("args", {})
-            res = self._execute_cached_tool(act, args, dry_run=dry_run, client_scope=client_scope)
+            res = self._execute_cached_tool(
+                act,
+                args,
+                dry_run=dry_run,
+                client_scope=client_scope,
+                raw_trigger=effective_prompt,
+            )
             step_results.append(res)
             v = res.get("voice_response")
             if v and v != "Dry-run response.":
@@ -521,7 +591,15 @@ class SupervisorHub:
 
         return best_match
 
-    def plan_or_execute(self, prompt: str, dry_run: bool = False, client_scope: str = "local_desktop", session_id: Optional[str] = None) -> Dict[str, Any]:
+    def plan_or_execute(
+        self,
+        prompt: str,
+        dry_run: bool = False,
+        client_scope: str = "local_desktop",
+        session_id: Optional[str] = None,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Executes the prompt through PreAct deterministic macro caching (<5ms fast-path),
         fast-path single dispatch, or multi-step coordination backed by AgentScratchpad.
@@ -595,9 +673,21 @@ class SupervisorHub:
         t_start = time.perf_counter()
         sub_steps = self.split_compound_intent(prompt)
 
+        has_pending_followup = bool(
+            getattr(self.llm, "pending_app_launch_confirmation", None) is not None
+            or getattr(self.llm, "pending_chrome_profile", None) is not None
+            or getattr(self.llm, "pending_clarification", None) is not None
+            or getattr(self.llm, "pending_confirmation", None) is not None
+        )
+
         # PREACT DETERMINISTIC ACTION MACRO FAST-PATH (<5ms)
-        _DYNAMIC_NO_MACRO_ACTIONS = {"chat", "clarify", "error", "active_window", "weather", "world_time", "time", "run_learned_skill", "lookup_entity", "web_search", "deep_research", "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory", "recall_memory", "document_rag"}
-        if len(sub_steps) == 1 and hasattr(self.llm, "memory") and hasattr(self.llm.memory, "get_action_macro"):
+        _DYNAMIC_NO_MACRO_ACTIONS = {
+            "chat", "clarify", "error", "active_window", "weather", "world_time", "time",
+            "run_learned_skill", "lookup_entity", "web_search", "deep_research",
+            "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory",
+            "recall_memory", "document_rag", "close_app", "confirm_app_launch",
+        }
+        if not has_pending_followup and len(sub_steps) == 1 and hasattr(self.llm, "memory") and hasattr(self.llm.memory, "get_action_macro"):
             cached_macro = self.llm.memory.get_action_macro(scoped_trigger) or self.llm.memory.get_action_macro(intent_signature)
             if cached_macro is None and client_scope == "local_desktop":
                 cached_macro = self.llm.memory.get_action_macro(norm_trigger)
@@ -611,11 +701,14 @@ class SupervisorHub:
                         client_scope=client_scope,
                         dry_run=dry_run,
                         avg_latency_ms=cached_macro.get("avg_latency_ms", 120.0),
-                        t_start=t_start
+                        t_start=t_start,
+                        raw_prompt=prompt,
+                        input_source=input_source,
+                        stt_meta=stt_meta,
                     )
 
         # SEMANTIC FAST-PATH ROUTING (Phase 9) (<5ms) - Only for single-clause intents
-        if len(sub_steps) == 1:
+        if not has_pending_followup and len(sub_steps) == 1:
             sem_fast = self._match_semantic_fastpath(prompt)
             if sem_fast:
                 if client_scope != "local_desktop" and (sem_fast["action"] in BLOCKED_REMOTE_ACTIONS or sem_fast["action"] not in self.get_registered_tools(client_scope)):
@@ -626,7 +719,13 @@ class SupervisorHub:
                         "client_scope": client_scope
                     }
                 profiler.record_metric("semantic_fastpath_hit", 1.0)
-                res = self._execute_cached_tool(sem_fast["action"], sem_fast["args"], dry_run=dry_run, client_scope=client_scope)
+                res = self._execute_cached_tool(
+                    sem_fast["action"],
+                    sem_fast["args"],
+                    dry_run=dry_run,
+                    client_scope=client_scope,
+                    raw_trigger=prompt,
+                )
                 res["semantic_fastpath"] = True
                 res["compound"] = False
                 fast_tm = {
@@ -645,7 +744,13 @@ class SupervisorHub:
         if len(sub_steps) == 1:
             if client_scope != "local_desktop" and not dry_run:
                 # Tool-layer sandbox: inspect planned action in dry_run BEFORE allowing any OS/terminal tool to execute
-                preview = self.llm.plan(prompt, dry_run=True, client_scope=client_scope)
+                preview = self.llm.plan(
+                    prompt,
+                    dry_run=True,
+                    client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                )
                 preview_act = preview.get("action")
                 if preview_act in BLOCKED_REMOTE_ACTIONS or (preview_act and preview_act not in self.get_registered_tools(client_scope)):
                     return {
@@ -655,7 +760,13 @@ class SupervisorHub:
                         "client_scope": client_scope,
                         "blocked_action": preview_act
                     }
-            res = self.llm.plan(prompt, dry_run=dry_run, client_scope=client_scope)
+            res = self.llm.plan(
+                prompt,
+                dry_run=dry_run,
+                client_scope=client_scope,
+                input_source=input_source,
+                stt_meta=stt_meta,
+            )
             res["compound"] = False
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
             act = res.get("action")
@@ -667,7 +778,14 @@ class SupervisorHub:
                     "client_scope": client_scope,
                     "blocked_action": act
                 }
-            if not dry_run and act and act not in _DYNAMIC_NO_MACRO_ACTIONS and res.get("status") != "error":
+            should_skip_macro = (
+                act in _DYNAMIC_NO_MACRO_ACTIONS
+                or res.get("status") in ("error", "confirmation_required", "stt_guard_ignored", "cancelled")
+                or bool(res.get("requires_confirmation"))
+                or bool(res.get("blocked_by_stt_guard"))
+                or (act == "open_app" and (res.get("is_game") or res.get("match_type") in ("fuzzy", "substring")))
+            )
+            if not dry_run and act and not should_skip_macro:
                 tool_chain = [{"action": act, "args": res.get("args", {})}]
                 if hasattr(self.llm, "memory") and hasattr(self.llm.memory, "record_action_macro"):
                     self.llm.memory.record_action_macro(
@@ -692,7 +810,13 @@ class SupervisorHub:
             if idx < len(self.scratchpad.subtasks):
                 self.scratchpad.subtasks[idx]["status"] = "running"
             if client_scope != "local_desktop" and not dry_run:
-                preview_step = self.llm.plan(step, dry_run=True, client_scope=client_scope)
+                preview_step = self.llm.plan(
+                    step,
+                    dry_run=True,
+                    client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                )
                 p_act = preview_step.get("action")
                 if p_act in BLOCKED_REMOTE_ACTIONS or (p_act and p_act not in self.get_registered_tools(client_scope)):
                     return {
@@ -702,7 +826,13 @@ class SupervisorHub:
                         "client_scope": client_scope,
                         "blocked_action": p_act
                     }
-            res = self.llm.plan(step, dry_run=dry_run, client_scope=client_scope)
+            res = self.llm.plan(
+                step,
+                dry_run=dry_run,
+                client_scope=client_scope,
+                input_source=input_source,
+                stt_meta=stt_meta,
+            )
             if idx < len(self.scratchpad.subtasks):
                 self.scratchpad.subtasks[idx]["action"] = res.get("action", step)
                 self.scratchpad.subtasks[idx]["args"] = res.get("args", {})
@@ -725,7 +855,10 @@ class SupervisorHub:
             successful_chain = [
                 {"action": r.get("action"), "args": r.get("args", {})}
                 for r in step_results
-                if r.get("action") and r.get("action") not in ["chat", "clarify", "error", "active_window", "weather", "daily_briefing"] and r.get("status") != "error"
+                if r.get("action")
+                and r.get("action") not in ["chat", "clarify", "error", "active_window", "weather", "daily_briefing", "close_app", "confirm_app_launch"]
+                and r.get("status") not in ("error", "confirmation_required", "stt_guard_ignored", "cancelled")
+                and not (r.get("action") == "open_app" and r.get("is_game"))
             ]
             if successful_chain and len(successful_chain) == len(step_results):
                 if hasattr(self.llm, "memory") and hasattr(self.llm.memory, "record_action_macro"):
@@ -761,23 +894,60 @@ class SupervisorHub:
             "voice_response": combined_voice
         }
 
-    def plan(self, prompt: str, client_scope: str = "local_desktop", session_id: Optional[str] = None) -> Dict[str, Any]:
+    def plan(
+        self,
+        prompt: str,
+        client_scope: str = "local_desktop",
+        session_id: Optional[str] = None,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Dry-run planner isolating side-effects."""
-        return self.plan_or_execute(prompt, dry_run=True, client_scope=client_scope, session_id=session_id)
+        return self.plan_or_execute(
+            prompt,
+            dry_run=True,
+            client_scope=client_scope,
+            session_id=session_id,
+            input_source=input_source,
+            stt_meta=stt_meta,
+        )
 
-    def execute(self, prompt: str, client_scope: str = "local_desktop", session_id: Optional[str] = None) -> Dict[str, Any]:
+    def execute(
+        self,
+        prompt: str,
+        client_scope: str = "local_desktop",
+        session_id: Optional[str] = None,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Live execution pipeline."""
-        return self.plan_or_execute(prompt, dry_run=False, client_scope=client_scope, session_id=session_id)
+        return self.plan_or_execute(
+            prompt,
+            dry_run=False,
+            client_scope=client_scope,
+            session_id=session_id,
+            input_source=input_source,
+            stt_meta=stt_meta,
+        )
 
     def process_command(
         self,
         user_input: str,
         client_scope: str = "local_desktop",
         dry_run: bool = False,
-        session_id: Optional[str] = None
+        session_id: Optional[str] = None,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Unified entry point for local desktop and remote web clients (Phase 10).
         Enforces client_scope sandboxing when client_scope == 'remote_web' and routes to session_id.
         """
-        return self.plan_or_execute(user_input, dry_run=dry_run, client_scope=client_scope, session_id=session_id)
+        return self.plan_or_execute(
+            user_input,
+            dry_run=dry_run,
+            client_scope=client_scope,
+            session_id=session_id,
+            input_source=input_source,
+            stt_meta=stt_meta,
+        )

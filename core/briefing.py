@@ -433,7 +433,12 @@ class BriefingAndWorkspaces:
             }
         elif "game" in clean_mode:
             self.model_mgr.set_game_mode(True, dry_run=dry_run)
-            self.dispatcher.launch_app("steam", dry_run=dry_run)
+            self.dispatcher.launch_app(
+                "steam",
+                dry_run=dry_run,
+                raw_trigger=f"briefing_workspace:{clean_mode}",
+                route="briefing.gaming",
+            )
             return {
                 "status": "activated",
                 "action": "launch_workspace",
