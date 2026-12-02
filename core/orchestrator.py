@@ -144,7 +144,7 @@ CANONICAL_FASTPATH_INTENTS = {
     },
     "pause_media": {
         "action": "media_action", "args": {"sub_action": "pause"}, "voice": "Paused playback.",
-        "phrases": ["pause music", "pause spotify", "stop playing", "hold playback", "pause song", "freeze music"]
+        "phrases": ["pause music", "stop playing", "hold playback", "pause song", "freeze music"]
     },
     "resume_media": {
         "action": "media_action", "args": {"sub_action": "resume"}, "voice": "Resumed playback.",
@@ -255,6 +255,9 @@ class SupervisorHub:
         if re.search(r"open\s+(?:my\s+)?(?:google|chrome|browser)\s+and\s+search", prompt, re.IGNORECASE):
             return [prompt]
         if re.search(r"\b(?:open|launch|start|play)\s+(?:my\s+)?spotify\s+(?:and|to)\s+(?:play|place)\b", prompt, re.IGNORECASE):
+            return [prompt]
+        if re.search(r"\b(?:search|find|look\s+up)\b.*\bspotify\b.*\band\s+(?:play|start|put|queue)\b", prompt, re.IGNORECASE) or \
+           re.search(r"\b(?:search|find|look\s+up)\b.*\band\s+(?:play|start|put|queue)\b.*\bspotify\b", prompt, re.IGNORECASE):
             return [prompt]
         if re.search(r"\b(?:find\s+(?:me\s+)?(?:valid\s+)?data\s+(?:on|about|for)|analyze\s+(?:the\s+)?dataset|make\s+(?:it\s+into\s+)?a\s+visualization)\b", prompt, re.IGNORECASE):
             return [prompt]
@@ -596,7 +599,17 @@ class SupervisorHub:
         sub_steps = self.split_compound_intent(prompt)
 
         # PREACT DETERMINISTIC ACTION MACRO FAST-PATH (<5ms)
-        _DYNAMIC_NO_MACRO_ACTIONS = {"chat", "clarify", "error", "active_window", "weather", "world_time", "time", "run_learned_skill", "lookup_entity", "web_search", "deep_research", "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory", "recall_memory", "document_rag"}
+        _DYNAMIC_NO_MACRO_ACTIONS = {
+            "chat", "clarify", "error", "error_recovery", "active_window",
+            "weather", "world_time", "time", "run_learned_skill", "lookup_entity",
+            "web_search", "deep_research", "computer_use_agent", "daily_briefing",
+            "remember_fact", "forget_memory", "recall_memory", "document_rag",
+            "play", "pause", "queue", "search", "volume", "spotify_play",
+            "spotify_control", "spotify_now_playing", "spotify_login",
+            "spotify_health_check", "send_discord_message", "send_whatsapp_message",
+            "discord_health_check", "whatsapp_health_check", "discord_login",
+            "whatsapp_login", "toggle_game_mode", "game_mode",
+        }
         if len(sub_steps) == 1 and hasattr(self.llm, "memory") and hasattr(self.llm.memory, "get_action_macro"):
             cached_macro = self.llm.memory.get_action_macro(scoped_trigger) or self.llm.memory.get_action_macro(intent_signature)
             if cached_macro is None and client_scope == "local_desktop":
@@ -667,7 +680,7 @@ class SupervisorHub:
                     "client_scope": client_scope,
                     "blocked_action": act
                 }
-            if not dry_run and act and act not in _DYNAMIC_NO_MACRO_ACTIONS and res.get("status") != "error":
+            if not dry_run and act and act not in _DYNAMIC_NO_MACRO_ACTIONS and res.get("status") in (None, "success"):
                 tool_chain = [{"action": act, "args": res.get("args", {})}]
                 if hasattr(self.llm, "memory") and hasattr(self.llm.memory, "record_action_macro"):
                     self.llm.memory.record_action_macro(

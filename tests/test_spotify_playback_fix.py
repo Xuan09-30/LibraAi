@@ -511,3 +511,172 @@ def test_placeholder_keyring_falls_back_to_config_local_json(tmp_path):
         assert health["credential_source"] == "config.local.json"
         assert ag.config_path.endswith("config.local.json")
 
+
+# ------------------------------------------------------------------------------
+# 9. Cold-start verification window: succeeds when Spotify flips is_playing=True on attempt 4
+# ------------------------------------------------------------------------------
+def test_cold_start_verification_succeeds_after_initial_paused_polls():
+    mock_sp = MagicMock()
+    mock_sp.devices.return_value = {
+        "devices": [{"id": "pc-1", "name": "GAMING-PC", "type": "Computer", "is_active": False, "is_restricted": False}]
+    }
+    mock_sp.search.return_value = _daft_punk_search_response()
+    # First 3 polls still report paused while desktop app buffers; poll 4 reports playing!
+    paused = {"is_playing": False, "item": {"name": "One More Time"}}
+    mock_sp.current_playback.side_effect = [paused, paused, paused, _daft_punk_playing_response()]
+
+    agent = SpotifyAgent(sp_client=mock_sp, sleep_fn=lambda _: None, local_hostname="GAMING-PC")
+    res = agent.api_play(query="Daft Punk")
+    assert res["status"] == "success"
+    assert res["verified"] is True
+    assert "Daft Punk" in res["voice_response"]
+
+
+# ------------------------------------------------------------------------------
+# 10. Contextual follow-up & natural-language Spotify paraphrases (exact user transcript!)
+# ------------------------------------------------------------------------------
+def test_contextual_followup_try_again_with_don_toliver_and_paraphrases():
+    from core.orchestrator import SupervisorHub
+
+    don_search = {
+        "artists": {"items": [{"name": "Don Toliver", "uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs", "popularity": 88}]},
+        "tracks": {"items": []},
+    }
+    don_playing = {
+        "is_playing": True,
+        "context": {"uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs"},
+        "item": {
+            "name": "No Pole",
+            "uri": "spotify:track:nopole123",
+            "artists": [{"name": "Don Toliver", "uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs"}],
+        },
+    }
+
+    mock_sp = MagicMock()
+    mock_sp.devices.return_value = {
+        "devices": [{"id": "pc-1", "name": "GAMING-PC", "type": "Computer", "is_active": True, "is_restricted": False}]
+    }
+
+    def _search_side_effect(q, limit=5, type="track,artist"):
+        if "don toliver" in q.lower():
+            return don_search
+        return _daft_punk_search_response()
+
+    mock_sp.search.side_effect = _search_side_effect
+
+    llm = LocalLLM()
+    hub = SupervisorHub(llm=llm)
+    sp_conn = llm.connector_registry.get_connector("spotify")
+    orig_agent = sp_conn.agent
+    test_agent = SpotifyAgent(sp_client=mock_sp, sleep_fn=lambda _: None, local_hostname="GAMING-PC")
+    sp_conn.agent = test_agent
+    llm.spotify_agent = test_agent
+    try:
+        # Turn 1: Daft Punk (even if verification had failed on Turn 1, session context MUST remember Spotify!)
+        mock_sp.current_playback.return_value = _daft_punk_playing_response()
+        r1 = hub.execute("search Spotify for Daft Punk and play it")
+        assert r1["status"] == "success" and r1["verified"] is True
+
+        # Turn 2: Exact user paraphrase follow-up (no word "Spotify"!)
+        mock_sp.current_playback.return_value = don_playing
+        r2 = hub.execute("yes it work, try again but this time with don toliver")
+        assert r2["status"] == "success"
+        assert r2["action"] == "play"
+        assert r2["verified"] is True
+        assert "Don Toliver" in r2["voice_response"]
+        mock_sp.start_playback.assert_called_with(
+            device_id="pc-1",
+            context_uri="spotify:artist:4Gso3d4CscCijv0lmajZWs",
+        )
+
+        # Turn 3: More natural follow-ups & paraphrases (dry_run check for clean extraction)
+        for phrase in [
+            "how about Don Toliver",
+            "switch to Don Toliver",
+            "try Don Toliver instead",
+            "throw on Don Toliver",
+            "put on some Don Toliver",
+            "play something by Don Toliver",
+            "find Don Toliver and play it on Spotify",
+        ]:
+            rp = hub.plan(phrase)
+            assert rp["action"] == "play", f"Failed paraphrase routing for: {phrase} -> {rp}"
+            assert rp.get("query", "").lower() == "don toliver", f"Bad extracted target for: {phrase} -> {rp}"
+
+        # Pause Spotify routes via official Spotify API, NOT MediaController keybd_event
+        mock_sp.current_playback.return_value = {"is_playing": False}
+        r_pause = hub.execute("pause spotify")
+        assert r_pause["action"] == "pause"
+        assert r_pause["mode"] == "api"
+        mock_sp.pause_playback.assert_called()
+
+        # Non-music game command MUST NOT be hijacked by Spotify paraphrases
+        r_game = hub.plan("play Valorant")
+        assert r_game["action"] != "play"
+    finally:
+        sp_conn.agent = orig_agent
+        llm.spotify_agent = orig_agent
+
+
+# ------------------------------------------------------------------------------
+# 11. Section 9 Ollama JSON Tool-Router + Anti-Hallucination Chat Interceptor
+# ------------------------------------------------------------------------------
+def test_llm_json_router_and_chat_anti_hallucination_interceptor():
+    don_search = {
+        "artists": {"items": [{"name": "Don Toliver", "uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs", "popularity": 88}]},
+        "tracks": {"items": []},
+    }
+    don_playing = {
+        "is_playing": True,
+        "context": {"uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs"},
+        "item": {
+            "name": "No Pole",
+            "uri": "spotify:track:nopole123",
+            "artists": [{"name": "Don Toliver", "uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs"}],
+        },
+    }
+    mock_sp = MagicMock()
+    mock_sp.devices.return_value = {
+        "devices": [{"id": "pc-1", "name": "GAMING-PC", "type": "Computer", "is_active": True, "is_restricted": False}]
+    }
+    mock_sp.search.return_value = don_search
+    mock_sp.current_playback.return_value = don_playing
+
+    llm = LocalLLM()
+    sp_conn = llm.connector_registry.get_connector("spotify")
+    orig_agent = sp_conn.agent
+    test_agent = SpotifyAgent(sp_client=mock_sp, sleep_fn=lambda _: None, local_hostname="GAMING-PC")
+    sp_conn.agent = test_agent
+    llm.spotify_agent = test_agent
+    try:
+        # A. Novel phrasing handled by Section 9 Ollama JSON tool-router
+        with patch.object(llm, "call_ollama", return_value='{"action": "spotify_play", "query": "Don Toliver", "volume_percent": null}'):
+            res_router = llm.plan("I'm really in the mood for some Don Toliver right now", dry_run=False)
+            assert res_router["status"] == "success"
+            assert res_router["action"] == "play"
+            assert res_router["verified"] is True
+            assert "Don Toliver" in res_router["voice_response"]
+
+        # B. Even if router falls into 'chat' and chat LLM hallucinates "let me queue up 'Don Toliver' on Spotify",
+        #    _intercept_hallucinated_tool_claim catches it and runs verified Spotify playback!
+        with patch.object(
+            llm,
+            "call_ollama",
+            side_effect=[
+                '{"action": "chat", "query": ""}',
+                'Got it—let me queue up "Don Toliver" on Spotify for you.',
+            ],
+        ):
+            llm.session_state["last_connector"] = ""
+            llm.session_state["last_action"] = ""
+            res_anti = llm.plan("vibes are calling for Don Toliver", dry_run=False)
+            assert res_anti["status"] == "success"
+            assert res_anti["action"] == "play"
+            assert res_anti["verified"] is True
+            assert "playing no pole by don toliver on spotify" in res_anti["voice_response"].lower()
+    finally:
+        sp_conn.agent = orig_agent
+        llm.spotify_agent = orig_agent
+
+
+

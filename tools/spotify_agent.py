@@ -693,7 +693,7 @@ class SpotifyAgent:
             try:
                 self.sp.transfer_playback(device_id=chosen["id"], force_play=False)
                 # Brief pause for Spotify Connect state propagation
-                self._sleep(0.3)
+                self._sleep(0.5)
             except Exception as e:
                 return None, self._classify_spotify_error(e, action=action)
 
@@ -845,8 +845,8 @@ class SpotifyAgent:
         expected_kind: str = "track",
         expected_artist: Optional[str] = None,
         expected_name: Optional[str] = None,
-        retries: int = 3,
-        delay_sec: float = 0.4,
+        retries: int = 6,
+        delay_sec: float = 0.5,
     ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """
         Verifies via GET /me/player that Spotify is actively playing the expected track/artist.
@@ -1345,9 +1345,9 @@ class SpotifyAgent:
         if any(k in norm for k in ["previous song", "previous track", "prev song", "prev track", "restart song", "last song"]):
             return self.prev_track(dry_run=dry_run)
         if any(k in norm for k in ["pause", "stop music", "stop song"]):
-            return self.pause(dry_run=dry_run)
+            return self.play_pause(dry_run=True) if dry_run else self.pause(dry_run=False)
         if any(k in norm for k in ["resume", "play"]):
-            return self.resume(dry_run=dry_run)
+            return self.play_pause(dry_run=True) if dry_run else self.resume(dry_run=False)
         return self.play_pause(dry_run=dry_run)
 
     def get_now_playing(self, dry_run: bool = False) -> Dict[str, Any]:

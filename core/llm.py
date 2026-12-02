@@ -1277,7 +1277,48 @@ class LocalLLM:
                     }
                 return res
 
-        # F. Extended Spotify Connector commands (search+play, pause, queue, volume, pure search)
+        # F. Extended Spotify Connector commands (follow-ups, search+play, paraphrases, pause, queue, volume, pure search)
+        # F0. Contextual Spotify Follow-Up (e.g. "yes it work, try again but this time with don toliver",
+        #     "switch to Don Toliver", "how about The Weeknd", "now try Drake instead")
+        last_conn = str(self.session_state.get("last_connector") or "").lower()
+        last_act = str(self.session_state.get("last_action") or "").lower()
+        is_spotify_followup_ctx = (
+            last_conn == "spotify"
+            or last_act in ("spotify_play", "spotify_queue", "spotify_search", "spotify_pause", "spotify_volume", "spotify_control")
+        )
+        non_music_followup_guards = (
+            r"\b(?:weather|forecast|temperature|rain|what(?:'s|\s+is)\s+the\s+time|current\s+time|world\s+time|"
+            r"timer|alarm|reminder|remind|discord|whatsapp|"
+            r"chrome|notepad|valorant|minecraft|roblox|steam|folder|file|directory|game\s*mode|gaming\s*mode|"
+            r"health\s*check|volume\s+up|volume\s+down|shut\s*down|restart|close\s+|open\s+(?:the\s+)?(?:file|folder|chrome|notepad))\b"
+        )
+        if is_spotify_followup_ctx and not re.search(non_music_followup_guards, q_lower):
+            followup_patterns = [
+                r"\b(?:try|do|run|play|search|test|queue)\s+(?:that\s+|it\s+)?again\b.*?\b(?:with|for|using|to)\s+(.+)$",
+                r"\b(?:this\s+time|next\s+time|one\s+more\s+time|same\s+thing)\s+(?:with|for|play|try|queue)\s+(.+)$",
+                r"^(?:(?:yes|yeah|yep|yup|nice|cool|awesome|great|ok|okay|alright|good|sweet|it\s+work(?:s|ed)?)[,\.\s!]*)*(?:now\s+|next\s+|actually\s+|instead\s+)?(?:try|play|put\s+on|throw\s+on|queue(?:\s+up)?|switch(?:\s+it)?\s+to|change(?:\s+it)?\s+to|go\s+with|how\s+about|what\s+about|do)\s+(.+)$",
+            ]
+            for fpat in followup_patterns:
+                fm = re.search(fpat, cleaned_query, re.IGNORECASE)
+                if fm:
+                    cand_target = self._clean_spotify_target(fm.group(1))
+                    if cand_target and len(cand_target.split()) <= 8 and cand_target.lower() not in (
+                        "it", "that", "this", "again", "me", "us", "something", "anything", "nothing", "one",
+                    ):
+                        sp_act = "queue" if re.search(r"\bqueue\b", q_lower) else (
+                            self.session_state.get("last_spotify_action")
+                            if self.session_state.get("last_spotify_action") in ("play", "queue")
+                            else "play"
+                        )
+                        return self._execute_spotify_connector_action(
+                            action=sp_act,
+                            args={"action": sp_act, "query": cand_target},
+                            prompt=prompt,
+                            dry_run=dry_run,
+                            client_scope=client_scope,
+                        )
+
+        # F1. Compound search/find + play on Spotify
         sp_search_and_play = (
             re.search(
                 r"^(?:please\s+)?(?:search|find|look\s+up)\s+spotify\s+(?:for\s+)?(.+?)\s+and\s+(?:play|start|put)(?:\s+(?:it|that|them|the\s+first\s+one|the\s+top\s+result))?[\.\?!]*$",
@@ -1289,58 +1330,176 @@ class LocalLLM:
                 cleaned_query,
                 re.IGNORECASE,
             )
+            or re.search(
+                r"^(?:please\s+)?(?:search|find|look\s+up)\s+(?:for\s+)?(.+?)\s+and\s+(?:play|start|put)(?:\s+(?:it|that|them))?\s+on\s+spotify[\.\?!]*$",
+                cleaned_query,
+                re.IGNORECASE,
+            )
         )
         if sp_search_and_play:
-            if client_scope != "local_desktop":
-                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
-            q_term = sp_search_and_play.group(1).strip()
-            res = registry.execute("spotify_control", args={"action": "play", "query": q_term}, dry_run=dry_run)
-            if res.get("status") == "ambiguous":
-                self.pending_connector_disambiguation = {
-                    "tool_name": "spotify_control",
-                    "connector": "spotify",
-                    "spotify_action": "play",
-                    "matches": res.get("matches", []),
-                }
-            return res
+            q_term = self._clean_spotify_target(sp_search_and_play.group(1))
+            if q_term:
+                return self._execute_spotify_connector_action(
+                    action="play",
+                    args={"action": "play", "query": q_term},
+                    prompt=prompt,
+                    dry_run=dry_run,
+                    client_scope=client_scope,
+                )
 
-        if re.search(r"^(?:please\s+)?(?:pause|stop)\s+spotify[\.\?!]*$", q_lower):
-            if client_scope != "local_desktop":
-                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
-            return registry.execute("spotify_control", args={"action": "pause"}, dry_run=dry_run)
+        # F2. Pause/Stop Spotify
+        if re.search(r"^(?:please\s+)?(?:pause|stop)\s+(?:the\s+music\s+on\s+)?spotify[\.\?!]*$", q_lower):
+            return self._execute_spotify_connector_action(
+                action="pause",
+                args={"action": "pause"},
+                prompt=prompt,
+                dry_run=dry_run,
+                client_scope=client_scope,
+            )
 
+        # F3. Queue on Spotify
         sp_queue = (
-            re.search(r"^(?:please\s+)?(?:queue|add)\s+(.+?)\s+(?:to\s+(?:my\s+)?spotify\s+queue|on\s+spotify\s+queue|to\s+the\s+spotify\s+queue|on\s+spotify)[\.\?!]*$", cleaned_query, re.IGNORECASE)
+            re.search(r"^(?:please\s+)?(?:queue(?:\s+up)?|add)\s+(.+?)\s+(?:to\s+(?:my\s+|the\s+)?spotify\s+queue|on\s+spotify\s+queue|in\s+(?:my\s+|the\s+)?spotify\s+queue|on\s+spotify)[\.\?!]*$", cleaned_query, re.IGNORECASE)
             or re.search(r"^(?:please\s+)?spotify\s+queue\s+(.+)[\.\?!]*$", cleaned_query, re.IGNORECASE)
+            or re.search(r"^(?:please\s+)?queue\s+up\s+(.+?)[\.\?!]*$", cleaned_query, re.IGNORECASE)
         )
         if sp_queue and ("queue" in q_lower):
-            if client_scope != "local_desktop":
-                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
-            song_q = sp_queue.group(1).strip()
-            return registry.execute("spotify_control", args={"action": "queue", "query": song_q}, dry_run=dry_run)
+            song_q = self._clean_spotify_target(sp_queue.group(1))
+            if song_q:
+                return self._execute_spotify_connector_action(
+                    action="queue",
+                    args={"action": "queue", "query": song_q},
+                    prompt=prompt,
+                    dry_run=dry_run,
+                    client_scope=client_scope,
+                )
 
+        # F4. Volume on Spotify
         sp_vol = re.search(
             r"\b(?:set\s+)?spotify\s+volume(?:\s+to)?\s+(\d{1,3})\s*%?(?:\s*percent)?\b",
             q_lower,
         )
         if sp_vol:
-            if client_scope != "local_desktop":
-                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
             vol_val = max(0, min(100, int(sp_vol.group(1))))
-            return registry.execute("spotify_control", args={"action": "volume", "volume_percent": vol_val}, dry_run=dry_run)
+            return self._execute_spotify_connector_action(
+                action="volume",
+                args={"action": "volume", "volume_percent": vol_val},
+                prompt=prompt,
+                dry_run=dry_run,
+                client_scope=client_scope,
+            )
 
+        # F5. Pure search on Spotify
         sp_search = re.search(
             r"^(?:please\s+)?search\s+spotify\s+(?:for\s+)?(.+)[\.\?!]*$",
             cleaned_query,
             re.IGNORECASE,
         )
         if sp_search:
-            if client_scope != "local_desktop":
-                return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
-            q_term = sp_search.group(1).strip()
-            return registry.execute("spotify_control", args={"action": "search", "query": q_term}, dry_run=dry_run)
+            q_term = self._clean_spotify_target(sp_search.group(1))
+            if q_term:
+                return self._execute_spotify_connector_action(
+                    action="search",
+                    args={"action": "search", "query": q_term},
+                    prompt=prompt,
+                    dry_run=dry_run,
+                    client_scope=client_scope,
+                )
+
+        # F6. Natural music-play paraphrases (e.g. "throw on Don Toliver", "put on some Daft Punk",
+        #     "play something by Don Toliver", "let's listen to The Weeknd")
+        #     Strictly guards against games, YouTube/video, and preserves legacy "play X on spotify" -> spotify_play
+        music_guard_block = re.search(
+            r"\b(?:youtube|video|movie|netflix|twitch|valorant|minecraft|roblox|overwatch|fortnite|league\s+of\s+legends|cs2|apex|chess|game)\b",
+            q_lower,
+        )
+        if not music_guard_block and "on spotify" not in q_lower:
+            paraphrase_play = (
+                re.search(
+                    r"^(?:please\s+)?(?:throw\s+on|put\s+on\s+some|bump\s+(?:some\s+)?|let(?:'s|\s+us)\s+listen\s+to|i\s+want\s+to\s+listen\s+to|i\s+wanna\s+listen\s+to)\s+(.+?)[\.\?!]*$",
+                    cleaned_query,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"^(?:please\s+)?play\s+(?:some(?:thing)?|songs?|tracks?|music)\s+(?:by|from)\s+(.+?)[\.\?!]*$",
+                    cleaned_query,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"^(?:please\s+)?(?:switch|change)\s+(?:the\s+)?(?:music|song|track|spotify)\s+to\s+(.+?)[\.\?!]*$",
+                    cleaned_query,
+                    re.IGNORECASE,
+                )
+            )
+            if paraphrase_play:
+                q_term = self._clean_spotify_target(paraphrase_play.group(1))
+                if q_term and q_term.lower() not in ("music", "song", "songs", "something", "anything"):
+                    return self._execute_spotify_connector_action(
+                        action="play",
+                        args={"action": "play", "query": q_term},
+                        prompt=prompt,
+                        dry_run=dry_run,
+                        client_scope=client_scope,
+                    )
 
         return None
+
+    @staticmethod
+    def _clean_spotify_target(raw: str) -> str:
+        """Cleans conversational filler around an extracted Spotify artist/track target."""
+        t = (raw or "").strip().strip("\"'`.,?! ")
+        t = re.sub(
+            r"^(?:some(?:thing)?\s+(?:by|from)|some\s+music\s+(?:by|from)|songs?\s+(?:by|from)|tracks?\s+(?:by|from)|music\s+(?:by|from)|some\s+)\s*",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        ).strip()
+        t = re.sub(
+            r"\s+(?:on\s+spotify|in\s+spotify|via\s+spotify|instead|next|now|please|for\s+me|this\s+time|right\s+now)[\.\?!]*$",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        ).strip()
+        return t.strip("\"'`.,?! ")
+
+    def _execute_spotify_connector_action(
+        self,
+        action: str,
+        args: Dict[str, Any],
+        prompt: str,
+        dry_run: bool = True,
+        client_scope: str = "local_desktop",
+    ) -> Dict[str, Any]:
+        """
+        Unified Spotify Connector dispatch helper that enforces local_desktop scope,
+        persists Spotify session context for follow-ups, stores ambiguity state,
+        and records the conversation turn.
+        """
+        if client_scope != "local_desktop":
+            return self._sandbox_blocked_response("spotify_control", client_scope=client_scope)
+        registry = getattr(self, "connector_registry", None)
+        if registry is None:
+            return {
+                "action": action,
+                "status": "error",
+                "voice_response": "Spotify connector is unavailable.",
+            }
+        res = registry.execute("spotify_control", args=args, dry_run=dry_run)
+        if res.get("status") == "ambiguous":
+            self.pending_connector_disambiguation = {
+                "tool_name": "spotify_control",
+                "connector": "spotify",
+                "spotify_action": action,
+                "matches": res.get("matches", []),
+            }
+        self.session_state["last_connector"] = "spotify"
+        self.session_state["last_spotify_action"] = action
+        if args.get("query"):
+            self.session_state["last_spotify_query"] = str(args["query"])
+        self.session_state["last_action"] = f"spotify_{action}"
+        if not dry_run:
+            self._record_turn(prompt, res.get("voice_response", ""))
+        return res
 
     def plan(self, prompt: str, dry_run: bool = True, client_scope: str = "local_desktop") -> dict:
         """
@@ -2501,6 +2660,10 @@ class LocalLLM:
                     "device": sp_res.get("device"),
                     "voice_response": sp_res.get("voice_response")
                 }
+                self.session_state["last_connector"] = "spotify"
+                self.session_state["last_spotify_action"] = "play"
+                if query_target:
+                    self.session_state["last_spotify_query"] = query_target
                 if not dry_run:
                     self.session_state["last_action"] = "spotify_play"
                     self._record_turn(prompt, plan_res["voice_response"])
@@ -3243,6 +3406,10 @@ class LocalLLM:
                 "device": sp_res.get("device"),
                 "voice_response": sp_res.get("voice_response")
             }
+            self.session_state["last_connector"] = "spotify"
+            self.session_state["last_spotify_action"] = "play"
+            if spotify_query:
+                self.session_state["last_spotify_query"] = spotify_query
             if not dry_run:
                 self.session_state["last_action"] = "spotify_play"
                 self._record_turn(prompt, plan_res["voice_response"])
@@ -3587,19 +3754,38 @@ class LocalLLM:
                 return self._process_response(plan_res, prompt, dry_run=dry_run)
 
         # -------------------------------------------------------------
-        # 9. OPEN-ENDED NATURAL QUERIES: OLLAMA JSON CLASSIFICATION
+        # 9. OPEN-ENDED NATURAL QUERIES: OLLAMA JSON TOOL & INTENT ROUTER
         # -------------------------------------------------------------
+        router_ctx_lines = []
+        if self.session_state.get("last_action"):
+            router_ctx_lines.append(f"Last action: {self.session_state.get('last_action')}")
+        if self.session_state.get("last_connector"):
+            router_ctx_lines.append(f"Last connector: {self.session_state.get('last_connector')}")
+        if self.session_state.get("last_spotify_query"):
+            router_ctx_lines.append(f"Last Spotify target: {self.session_state.get('last_spotify_query')}")
+        if self.conversation_history:
+            for turn in self.conversation_history[-4:]:
+                role_lbl = "User" if turn.get("role") == "user" else "Libra"
+                router_ctx_lines.append(f"{role_lbl}: {str(turn.get('content', ''))[:140]}")
+        router_ctx_block = "\n".join(router_ctx_lines) if router_ctx_lines else "None"
+
         system_prompt = (
-            "You are a query classifier. Classify the user query into either 'chat' or 'web_search'.\n"
-            "Rules:\n"
-            "- 'chat': General conversation, greetings, hypothetical questions, questions about your capabilities/limitations (e.g. can you predict the weather for next month), static textbook facts/science (e.g. speed of light in vacuum), philosophy, opinions, or jokes.\n"
-            "- 'web_search': Queries requiring current/recent real-world information, current politicians/prime ministers/presidents/leaders, latest news/benchmarks, or explicit search requests.\n\n"
+            "You are a precision intent & tool router for Project Libra. Classify the user query into ONE action:\n"
+            "- 'chat': General conversation, greetings, hypothetical questions, capability questions (e.g. can you predict next month's weather), static textbook facts/science, philosophy, opinions, or jokes.\n"
+            "- 'web_search': Queries requiring current/recent real-world info, current politicians/leaders, latest news/scores/benchmarks, or explicit web search requests.\n"
+            "- 'spotify_play': ANY request to play, put on, switch to, or listen to a song/artist/album on Spotify — INCLUDING conversational follow-ups referencing a prior Spotify turn (e.g. 'try again with Don Toliver', 'now do Drake', 'I'm in the mood for The Weeknd', 'switch the vibe to Travis Scott'). Put ONLY the artist/track name in 'query'.\n"
+            "- 'spotify_queue': Request to add/queue a song or artist to the Spotify queue. Put ONLY the artist/track name in 'query'.\n"
+            "- 'spotify_pause': Request to pause or stop Spotify playback.\n"
+            "- 'spotify_search': Request ONLY to search Spotify without playing. Put the search term in 'query'.\n"
+            "- 'spotify_volume': Request to change Spotify volume. Include integer 'volume_percent' (0-100).\n\n"
+            "CRITICAL RULE: If the user is asking to play/switch/queue/pause/search music on Spotify (even indirectly or as a follow-up), NEVER choose 'chat' — choose the matching 'spotify_*' action.\n"
             "Output ONLY a raw JSON object:\n"
-            '{"action": "chat" or "web_search", "query": "extracted search query preserving key entities if web_search else empty string"}'
+            '{"action": "chat|web_search|spotify_play|spotify_queue|spotify_pause|spotify_search|spotify_volume", "query": "extracted artist/track or search query, else empty string", "volume_percent": null}'
         )
 
         chosen_action = "chat"
         search_query = cleaned_query
+        router_volume: Optional[int] = None
 
         # Conversational Chitchat, Well-being, Persona, and Greetings Guard
         chitchat_patterns = [
@@ -3641,9 +3827,10 @@ class LocalLLM:
         elif is_chitchat:
             chosen_action = "chat"
         else:
+            router_user_prompt = f"Recent Context:\n{router_ctx_block}\n\nCurrent User Query: \"{cleaned_query}\""
             raw_json = self.call_ollama(
                 model=self.models.get("router", "qwen3:8b"),
-                prompt=f'Query: "{cleaned_query}"',
+                prompt=router_user_prompt,
                 system_prompt=system_prompt,
                 as_json=True,
                 timeout=20,
@@ -3653,15 +3840,45 @@ class LocalLLM:
 
             parsed = extract_valid_json(raw_json)
             if parsed and "action" in parsed:
-                chosen_action = parsed.get("action", "chat")
+                chosen_action = str(parsed.get("action", "chat") or "chat").strip().lower()
                 if parsed.get("query"):
-                    search_query = parsed["query"].strip()
+                    search_query = str(parsed["query"]).strip()
+                if parsed.get("volume_percent") is not None:
+                    try:
+                        router_volume = max(0, min(100, int(parsed["volume_percent"])))
+                    except Exception:
+                        router_volume = None
             else:
                 # Fallback heuristic if Ollama failed or returned invalid JSON
                 if not is_chitchat and any(k in q_lower for k in ["prime minister", "president", "latest news", "breaking news"]):
                     chosen_action = "web_search"
                 else:
                     chosen_action = "chat"
+
+        # Dispatch LLM-reasoned Spotify actions through the verified official API connector!
+        if chosen_action in ("spotify_play", "spotify_queue", "spotify_pause", "spotify_search", "spotify_volume"):
+            sp_sub = chosen_action.replace("spotify_", "")
+            sp_args: Dict[str, Any] = {"action": sp_sub}
+            if sp_sub in ("play", "queue", "search"):
+                cleaned_target = self._clean_spotify_target(search_query)
+                if cleaned_target:
+                    sp_args["query"] = cleaned_target
+                elif sp_sub in ("queue", "search"):
+                    chosen_action = "chat"
+            elif sp_sub == "volume":
+                if router_volume is not None:
+                    sp_args["volume_percent"] = router_volume
+                else:
+                    chosen_action = "chat"
+            if chosen_action.startswith("spotify_"):
+                sp_plan_res = self._execute_spotify_connector_action(
+                    action=sp_sub,
+                    args=sp_args,
+                    prompt=prompt,
+                    dry_run=dry_run,
+                    client_scope=client_scope,
+                )
+                return self._process_response(sp_plan_res, prompt, dry_run=dry_run)
 
         if chosen_action == "web_search":
             # Ensure key entities from the prompt remain preserved in query
@@ -3724,7 +3941,7 @@ class LocalLLM:
                     "- DO NOT mention past locations, weather, UV index, or past topics unless the user is explicitly asking about them.\n"
                     "- If the user makes casual remarks, gaming chatter, or speaks in another language, respond directly, politely, and briefly in 1 sentence. Do NOT hallucinate past conversations.\n"
                     "ABSOLUTE RULE: NEVER tell the user to 'search online yourself', 'check a weather website', or 'I don't have real-time access'. You are equipped with live weather, web search, and desktop tools.\n"
-                    "CRITICAL: NEVER claim you have created a folder, opened a folder, or launched an application if you are in 'chat' mode. Only report actions when a tool actually executed them."
+                    "CRITICAL: NEVER claim you are playing, queueing, pausing, or searching Spotify, sending Discord/WhatsApp messages, creating/opening folders, or launching apps when you are in 'chat' mode. Only report actions when a tool actually executed them."
                 )
                 reply = self.call_ollama(
                     self.models.get("chat", "qwen3:8b"),
@@ -3734,6 +3951,17 @@ class LocalLLM:
                     include_history=True
                 )
                 clean_reply = re.sub(r"\{.*?\}", "", reply, flags=re.DOTALL).strip() or reply
+
+                # Layer 3A: Intercept hallucinated Spotify/tool claims in chat mode & actually run verified tool!
+                halluc_intercept = self._intercept_hallucinated_tool_claim(
+                    prompt=prompt,
+                    llm_reply=clean_reply,
+                    dry_run=False,
+                    client_scope=client_scope,
+                )
+                if halluc_intercept is not None:
+                    return self._process_response(halluc_intercept, prompt, dry_run=False)
+
                 intercepted = self._intercept_lazy_refusal(prompt, clean_reply, dry_run=False)
                 if intercepted is not None:
                     self._record_turn(prompt, intercepted.get("voice_response", ""))
@@ -3758,6 +3986,48 @@ class LocalLLM:
             else:
                 plan_res["voice_response"] = "Dry-run response."
             return self._process_response(plan_res, prompt, dry_run=dry_run)
+
+    def _intercept_hallucinated_tool_claim(
+        self,
+        prompt: str,
+        llm_reply: str,
+        dry_run: bool = False,
+        client_scope: str = "local_desktop",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Defense-in-depth anti-hallucination guard for chat mode.
+        If the chat LLM pretends it is playing/queueing/searching Spotify (e.g.
+        'Got it—let me queue up "Don Toliver" on Spotify for you.') without a tool
+        having actually executed, extract the target and run the verified Spotify API
+        connector for real (or refuse to lie if blocked/unparseable).
+        """
+        if not llm_reply:
+            return None
+        r_low = llm_reply.lower()
+        if "spotify" not in r_low:
+            return None
+
+        claim_patterns = [
+            r"(?:let\s+me|i(?:'ll|\s+will|\s+am|'m)\s+(?:going\s+to\s+)?|now\s+)?(queue(?:\s+up)?|queuing|play(?:ing)?|put(?:ting)?\s+on|start(?:ing)?|launch(?:ing)?|search(?:ing)?(?:\s+for)?)\s+[\"'“”]?([^\"'“”\.\!\?\n]{1,80}?)[\"'“”]?\s+on\s+spotify",
+            r"(?:playing|queuing|starting)\s+[\"'“”]?([^\"'“”\.\!\?\n]{1,80}?)[\"'“”]?\s+(?:via|with|through)\s+spotify",
+        ]
+        for idx, pat in enumerate(claim_patterns):
+            m = re.search(pat, llm_reply, re.IGNORECASE)
+            if m:
+                verb = (m.group(1) if idx == 0 else "play").lower()
+                raw_target = m.group(2) if idx == 0 else m.group(1)
+                target = self._clean_spotify_target(raw_target)
+                if target:
+                    # User explicitly asked to queue vs play (note: chat LLMs often say "queue up" casually when user meant play)
+                    sp_act = "queue" if ("queue" in prompt.lower()) else ("search" if "search" in verb and "play" not in prompt.lower() else "play")
+                    return self._execute_spotify_connector_action(
+                        action=sp_act,
+                        args={"action": sp_act, "query": target},
+                        prompt=prompt,
+                        dry_run=dry_run,
+                        client_scope=client_scope,
+                    )
+        return None
 
     def _semantic_intent_match(self, prompt: str) -> Optional[Dict[str, Any]]:
         """
