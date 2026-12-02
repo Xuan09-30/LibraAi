@@ -2,6 +2,23 @@
 
 All notable changes to Project Libra are documented in this file.
 
+## [Unreleased] - Spotify Web API Playback, Natural-Language Routing & Full Codebase Audit
+
+### Fixed
+- **Voice & Natural-Language Routing (`core/llm.py`, `core/orchestrator.py`)**:
+  - Fixed greedy `"search Spotify for ..."` regex that previously swallowed `"search Spotify for Daft Punk and play it"` as a read-only search.
+  - Added contextual Spotify follow-up handling (e.g., `"yes it work, try again but this time with don toliver"`, `"switch to X"`, `"how about X"`), expanded natural-language music paraphrases (guarded against games/videos), upgraded Section 9 Ollama JSON router to dispatch `spotify_play`/`spotify_queue`/`spotify_pause`/`spotify_search`/`spotify_volume` with conversation context, and added `_intercept_hallucinated_tool_claim()` so chat mode can never pretend it queued/played music without calling the verified Spotify API.
+  - Removed `"pause spotify"` from the `keybd_event` fast-path so it uses the official Spotify Web API, and excluded Spotify/connector/stateful actions from stale PreAct macro caching.
+- **Official Spotify Web API Device Activation & Verification (`tools/spotify_agent.py`, `tools/connectors/spotify_connector.py`)**:
+  - Added `GET /me/player/devices` discovery, automatic Spotify desktop launch + 15 s polling, PC-preferred `transfer_playback`, extended cold-start playback verification (`GET /me/player`, up to 6 checks × 0.5 s), `config.local.json` default with placeholder-keyring fallback, and removed Playwright Chromium Spotify fallback and `keybd_event` media simulation.
+- **Desktop GUI Typed-Chat Deadlock Fix (`ui/gui.py`, `tests/test_gui_text_input.py`)**:
+  - Replaced blocking `input_stream.read(512)` calls with non-blocking `get_read_available()` checks so stalled Windows audio streams can never freeze typed chat, fixed `UnboundLocalError` on `is_game_active`, restricted the Gaming Shield post-STT wake filter to voice only, and added dead-worker direct text fallback.
+- **Full Codebase Security, Anti-Cheat & Auth Audit (`core/memory.py`, `web/server.py`, `tools/media_controller.py`, `ui/spotlight_bar.py`, `tools/free_utilities.py`)**:
+  - Replaced broken `"REDACTED"` host-email literals with dynamic `get_configured_host_emails()` / `is_host_email()` loading from `config.local.json` / `config.json` / `LIBRA_ADMIN_EMAIL`.
+  - Added Hard Rule 1 Gaming Mode blocks to `MediaController._send_virtual_key()` and `SpotlightBar` synthetic `SendInput`/`keybd_event`.
+  - Eliminated Python 3.12 deprecation warnings (`ast.Num`, `datetime.datetime.utcnow()`).
+- **Planning (`docs/PLANNING.md`)**: Documented the upcoming dedicated secondary Libra PC (hybrid native + isolated Chromium task routing) roadmap.
+
 ## [Unreleased] - Web App Connector Framework (Discord, WhatsApp, Spotify)
 
 ### Added
