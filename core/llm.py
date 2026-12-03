@@ -284,8 +284,26 @@ class LocalLLM:
                 plan_res["artifacts"] = extracted_artifacts
                 plan_res["voice_response"] = clean_voice
 
+        non_success_statuses = {
+            "error",
+            "failed",
+            "not_found",
+            "blocked",
+            "cancelled",
+            "confirmation_required",
+            "clarification_needed",
+            "stt_guard_ignored",
+            "deferred_for_gaming",
+        }
+        res_status = str(plan_res.get("status") or "").lower().strip()
+        is_non_success = (
+            res_status in non_success_statuses
+            or bool(plan_res.get("requires_confirmation"))
+            or bool(plan_res.get("blocked_by_stt_guard"))
+        )
+
         if not dry_run:
-            if action != "chat":
+            if action != "chat" and not is_non_success:
                 self.habits.record_action(action, str(target))
                 proactive_sugg = (
                     self.habits.get_proactive_suggestion(action, str(target))
@@ -295,33 +313,38 @@ class LocalLLM:
             else:
                 proactive_sugg = None
 
-            if tone_info.get("urgency") == "high":
+            if is_non_success:
+                human_voice = self.persona.strip_robotic_filler(raw_voice) if raw_voice else raw_voice
+            elif tone_info.get("urgency") == "high":
                 human_voice = self.sentiment.modulate_response(
                     raw_voice,
                     tone_info=tone_info,
                     action=action,
-                    target=str(target)
+                    target=str(target),
+                    status=res_status,
                 )
             else:
                 human_voice = self.persona.humanize_response(
                     raw_voice,
                     action_type=action,
-                    context={"target": str(target), "query": str(target)},
+                    context={"target": str(target), "query": str(target), "status": res_status},
                     dry_run=False
                 )
                 if proactive_sugg:
                     human_voice = f"{human_voice} {proactive_sugg}".strip()
 
             plan_res["voice_response"] = human_voice
-            self.session_state["last_action"] = action
+            if not is_non_success:
+                self.session_state["last_action"] = action
             self._record_turn(prompt, human_voice)
         else:
-            if tone_info.get("urgency") == "high":
+            if tone_info.get("urgency") == "high" and not is_non_success:
                 plan_res["voice_response"] = self.sentiment.modulate_response(
                     raw_voice,
                     tone_info=tone_info,
                     action=action,
-                    target=str(target)
+                    target=str(target),
+                    status=res_status,
                 )
 
         if "token_metrics" not in plan_res:
@@ -1466,6 +1489,37 @@ class LocalLLM:
                 self._record_turn(prompt, confirm_msg)
             return plan_res
 
+        # No-match guard: NEVER dispatch or spawn anything when no allowlist/discovered app matched
+        if not in_allowlist and resolved_name is None:
+            not_found_msg = f"I couldn't find an installed application matching '{app_id}'."
+            record_app_audit_event(
+                event="launch_blocked",
+                outcome="not_found",
+                raw_trigger=prompt,
+                route=route,
+                requested_target=app_id,
+                resolved_app=None,
+                resolved_target=None,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=False,
+                dry_run=dry_run,
+                detail=not_found_msg,
+                audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+            )
+            plan_res = {
+                "action": "open_app",
+                "args": {"app_name": app_id, "app_id": app_id, "target_app": app_id},
+                "app_id": app_id,
+                "target_app": app_id,
+                "status": "not_found",
+                "fuzzy_score": round(fuzzy_score, 4),
+                "match_type": match_type,
+                "is_game": False,
+                "voice_response": not_found_msg,
+            }
+            return self._process_response(plan_res, prompt, dry_run=dry_run)
+
         # Only trigger Game Mode when launching an actual game, not generic utilities/unresolved queries
         if is_game and (in_allowlist or resolved_name):
             self.model_mgr.set_game_mode(True, dry_run=dry_run)
@@ -1494,8 +1548,6 @@ class LocalLLM:
             self.session_state["last_target"] = app_id
             self.session_state["last_action"] = "open_app"
         plan_res["voice_response"] = normalize_for_tts(msg) if not dry_run else msg
-        if not dry_run:
-            self._record_turn(prompt, plan_res["voice_response"])
         return self._process_response(plan_res, prompt, dry_run=dry_run)
 
     def plan(
@@ -2751,10 +2803,20 @@ class LocalLLM:
                     success, msg = self.dispatcher.close_app(actual_target or target, dry_run=False, raw_trigger=prompt, route="llm.close_app")
                 if success and target != "active" and target in self.session_state["active_apps"]:
                     self.session_state["active_apps"].remove(target)
+                plan_res["status"] = (
+                    "success"
+                    if success
+                    else ("blocked" if "protected" in (msg or "").lower() else "not_found")
+                )
                 plan_res["voice_response"] = normalize_for_tts(msg)
             else:
-                self.dispatcher.close_app(target, dry_run=True, raw_trigger=prompt, route="llm.close_app")
-                plan_res["voice_response"] = f"Terminated {target}." if target != "active" else "Process terminated immediately."
+                ok_dry, dry_msg = self.dispatcher.close_app(target, dry_run=True, raw_trigger=prompt, route="llm.close_app")
+                plan_res["status"] = "dry_run" if ok_dry else "blocked"
+                plan_res["voice_response"] = (
+                    dry_msg
+                    if not ok_dry
+                    else (f"Terminated {target}." if target != "active" else "Process terminated immediately.")
+                )
             return self._process_response(plan_res, prompt, dry_run=dry_run)
 
         # 8.2B OPEN APP — Requires explicit anchored launch intent ("open/launch/start <app>")
@@ -3935,11 +3997,17 @@ class LocalLLM:
                     "target_app": s_slot,
                 }
                 if not dry_run:
-                    _, msg = self.dispatcher.close_app(s_slot, dry_run=False, raw_trigger=prompt, route="llm.close_app_semantic_slang")
+                    ok_c, msg = self.dispatcher.close_app(s_slot, dry_run=False, raw_trigger=prompt, route="llm.close_app_semantic_slang")
+                    plan_res["status"] = (
+                        "success"
+                        if ok_c
+                        else ("blocked" if "protected" in (msg or "").lower() else "not_found")
+                    )
                     plan_res["voice_response"] = normalize_for_tts(msg)
                 else:
-                    self.dispatcher.close_app(s_slot, dry_run=True, raw_trigger=prompt, route="llm.close_app_semantic_slang")
-                    plan_res["voice_response"] = f"Terminated {s_slot}."
+                    ok_dry, dry_msg = self.dispatcher.close_app(s_slot, dry_run=True, raw_trigger=prompt, route="llm.close_app_semantic_slang")
+                    plan_res["status"] = "dry_run" if ok_dry else "blocked"
+                    plan_res["voice_response"] = dry_msg if not ok_dry else f"Terminated {s_slot}."
                 return self._process_response(plan_res, prompt, dry_run=dry_run)
 
         # -------------------------------------------------------------

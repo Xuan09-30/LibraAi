@@ -573,7 +573,7 @@ class SafeOSDispatcher:
 
         return _finish(
             False,
-            f"Application '{app_id}' is not in the approved safety allowlist or was not found in your Start Menu, Steam, or AppData folders.",
+            f"I couldn't find an installed application matching '{app_id}'.",
             event="launch_blocked",
             outcome="not_found",
             match_type=match_type,

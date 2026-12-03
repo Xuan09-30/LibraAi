@@ -780,10 +780,10 @@ class SupervisorHub:
                 }
             should_skip_macro = (
                 act in _DYNAMIC_NO_MACRO_ACTIONS
-                or res.get("status") in ("error", "confirmation_required", "stt_guard_ignored", "cancelled")
+                or res.get("status") in ("error", "failed", "not_found", "blocked", "confirmation_required", "stt_guard_ignored", "cancelled")
                 or bool(res.get("requires_confirmation"))
                 or bool(res.get("blocked_by_stt_guard"))
-                or (act == "open_app" and (res.get("is_game") or res.get("match_type") in ("fuzzy", "substring")))
+                or (act == "open_app" and (res.get("is_game") or res.get("match_type") in ("fuzzy", "substring", "none", "blocked_close_or_negation")))
             )
             if not dry_run and act and not should_skip_macro:
                 tool_chain = [{"action": act, "args": res.get("args", {})}]
@@ -857,8 +857,8 @@ class SupervisorHub:
                 for r in step_results
                 if r.get("action")
                 and r.get("action") not in ["chat", "clarify", "error", "active_window", "weather", "daily_briefing", "close_app", "confirm_app_launch"]
-                and r.get("status") not in ("error", "confirmation_required", "stt_guard_ignored", "cancelled")
-                and not (r.get("action") == "open_app" and r.get("is_game"))
+                and r.get("status") not in ("error", "failed", "not_found", "blocked", "confirmation_required", "stt_guard_ignored", "cancelled")
+                and not (r.get("action") == "open_app" and (r.get("is_game") or r.get("match_type") in ("fuzzy", "substring", "none", "blocked_close_or_negation")))
             ]
             if successful_chain and len(successful_chain) == len(step_results):
                 if hasattr(self.llm, "memory") and hasattr(self.llm.memory, "record_action_macro"):

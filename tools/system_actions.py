@@ -47,29 +47,12 @@ def launch_any_application(
     or ms-windows-store: popups).
     """
     disp = _get_dispatcher()
-    ok, msg = disp.launch_app(
+    return disp.launch_app(
         target_name,
         dry_run=dry_run,
         raw_trigger=raw_trigger or target_name,
         route=route,
     )
-    if ok:
-        return ok, msg
-    if disp.last_launch_result.get("requires_confirmation"):
-        return ok, msg
-
-    target = target_name.lower().strip()
-    built_in_tools = ["notepad", "calc", "calculator", "explorer", "taskmgr"]
-    if target in built_in_tools:
-        if dry_run:
-            return True, f"Launching {target.title()}."
-        try:
-            subprocess.Popen([target], close_fds=True)
-            return True, f"Launching {target.title()}."
-        except Exception as e:
-            return False, f"Failed to launch {target}: {e}"
-
-    return ok, msg
 
 
 def close_any_application(

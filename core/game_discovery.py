@@ -676,7 +676,9 @@ class GameDiscoveryEngine:
                 es_bin = c
                 break
         if not es_bin:
-            es_bin = "es.exe"
+            es_bin = shutil.which("es.exe")
+        if not es_bin:
+            return None
 
         allowed_roots = (
             "program files",
@@ -713,11 +715,10 @@ class GameDiscoveryEngine:
                         "target": path,
                         "source": "everything_fallback",
                     }
-                    # Protected games require an exact explicit game name, never a wildcard prefix hit
-                    if self.is_protected_game(stem, entry) and safe_low not in self.PROTECTED_GAME_NAMES and stem != safe_low:
+                    # Require exact stem match from live Everything fallback — never wildcard-guess apps or games
+                    if stem != safe_low:
                         continue
-                    sim = difflib.SequenceMatcher(None, safe_low, stem).ratio()
-                    if stem != safe_low and sim < self.HIGH_FUZZY_THRESHOLD:
+                    if self.is_protected_game(stem, entry) and safe_low not in self.PROTECTED_GAME_NAMES:
                         continue
                     self.apps[safe_low] = entry
                     return entry
@@ -1209,16 +1210,20 @@ class GameDiscoveryEngine:
                     "args": [],
                     "source": "system_path",
                 }
-                self.apps[stem.lower()] = entry
-                return {
-                    "app": entry,
-                    "matched_key": stem.lower(),
-                    "match_type": "system_path",
-                    "fuzzy_score": 1.0,
-                    "requires_confirmation": False,
-                    "is_game": self.is_protected_game(stem, entry),
-                    "blocked_reason": None,
-                }
+                is_game_hit = self.is_protected_game(stem, entry)
+                if is_game_hit and clean not in self.PROTECTED_GAME_NAMES and mapped_target not in self.PROTECTED_GAME_NAMES:
+                    which_hit = None
+                else:
+                    self.apps[stem.lower()] = entry
+                    return {
+                        "app": entry,
+                        "matched_key": stem.lower(),
+                        "match_type": "system_path",
+                        "fuzzy_score": 1.0,
+                        "requires_confirmation": False,
+                        "is_game": is_game_hit,
+                        "blocked_reason": None,
+                    }
 
         # 7. High-precision fuzzy matching via difflib
         if allow_fuzzy and self.apps and len(clean) >= 4 and clean not in self.GENERIC_PARTIAL_WORDS:
