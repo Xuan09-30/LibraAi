@@ -46,6 +46,7 @@ from core.idle_daemon import IdleTaskDaemon
 from core.mcp_client import LibraMCPClient
 from tools.chrome_agent import ChromeProfileManager
 from tools.gui_control import GUIControlAgent
+from tools.remote_gui_control import create_gui_control_agent
 from core.vram_governor import get_vram_governor
 
 
@@ -165,7 +166,9 @@ class LocalLLM:
         self._active_http_sessions: set = set()
         self.vram_governor.register_listener(self._on_gaming_mode_event)
         self.vram_governor.start()
-        self.gui_control = GUIControlAgent()
+        self.gui_control = create_gui_control_agent()
+        if getattr(self.gui_control, "is_remote", False) and hasattr(self.gui_control, "capture_screenshot"):
+            self.spatial.set_remote_frame_provider(self.gui_control.capture_screenshot)
         from tools.connectors import get_connector_registry
         self.connector_registry = get_connector_registry()
         self.pending_connector_disambiguation: Optional[Dict[str, Any]] = None

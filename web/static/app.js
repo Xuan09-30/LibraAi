@@ -7960,6 +7960,225 @@
     });
   }
 
+  // --------------------------------------------------------------------------
+  // PART B: LIVE UBUNTU EXECUTOR WATCH WINDOW (noVNC PiP CONTROLLER)
+  // --------------------------------------------------------------------------
+  const ubuntuWatchHeaderBtn = document.getElementById('ubuntu-watch-header-btn');
+  const ubuntuWatchDrawerBtn = document.getElementById('ubuntu-watch-drawer-btn');
+  const ubuntuWatchDot = document.getElementById('ubuntu-watch-dot');
+  const ubuntuWatchPip = document.getElementById('ubuntu-watch-pip');
+  const ubuntuWatchPipHeader = document.getElementById('ubuntu-watch-pip-header');
+  const ubuntuWatchPipDot = document.getElementById('ubuntu-watch-pip-dot');
+  const ubuntuWatchPipTitle = document.getElementById('ubuntu-watch-pip-title');
+  const ubuntuWatchPipMeta = document.getElementById('ubuntu-watch-pip-meta');
+  const ubuntuWatchIframe = document.getElementById('ubuntu-watch-iframe');
+  const ubuntuWatchStatusCard = document.getElementById('ubuntu-watch-status-card');
+  const ubuntuWatchRefreshBtn = document.getElementById('ubuntu-watch-refresh-btn');
+  const ubuntuWatchBrowserBtn = document.getElementById('ubuntu-watch-browser-btn');
+  const ubuntuWatchExpandBtn = document.getElementById('ubuntu-watch-expand-btn');
+  const ubuntuWatchMinBtn = document.getElementById('ubuntu-watch-min-btn');
+  const ubuntuWatchPopoutLink = document.getElementById('ubuntu-watch-popout-link');
+  const ubuntuWatchCloseBtn = document.getElementById('ubuntu-watch-close-btn');
+
+  let lastUbuntuStatus = null;
+
+  function setUbuntuDotState(dotEl, state) {
+    if (!dotEl) return;
+    dotEl.classList.remove('online', 'offline');
+    if (state === 'online') dotEl.classList.add('online');
+    else if (state === 'offline') dotEl.classList.add('offline');
+  }
+
+  async function refreshUbuntuWatchStatus(loadStream = false) {
+    try {
+      const res = await fetch('/api/remote-executor/status', { headers: getAuthHeaders() });
+      if (!res.ok) {
+        setUbuntuDotState(ubuntuWatchDot, 'idle');
+        setUbuntuDotState(ubuntuWatchPipDot, 'idle');
+        return null;
+      }
+      const data = await res.json();
+      lastUbuntuStatus = data;
+
+      const isHealthy = Boolean(data.enabled && data.healthy);
+      setUbuntuDotState(ubuntuWatchDot, isHealthy ? 'online' : (data.enabled ? 'offline' : 'idle'));
+      setUbuntuDotState(ubuntuWatchPipDot, isHealthy ? 'online' : (data.enabled ? 'offline' : 'idle'));
+
+      if (ubuntuWatchPipTitle) {
+        ubuntuWatchPipTitle.textContent = data.label || 'Ubuntu Live View';
+      }
+      if (ubuntuWatchPipMeta) {
+        if (isHealthy) {
+          const sz = Array.isArray(data.screen_size) && data.screen_size.length === 2
+            ? `${data.screen_size[0]}×${data.screen_size[1]}`
+            : 'ONLINE';
+          ubuntuWatchPipMeta.textContent = `${data.display || ':1'} · ${sz}`;
+        } else if (data.enabled) {
+          ubuntuWatchPipMeta.textContent = 'UNREACHABLE';
+        } else {
+          ubuntuWatchPipMeta.textContent = 'DISABLED';
+        }
+      }
+      if (ubuntuWatchPopoutLink && data.novnc_url) {
+        ubuntuWatchPopoutLink.href = data.novnc_url;
+        ubuntuWatchPopoutLink.style.display = 'inline-flex';
+      } else if (ubuntuWatchPopoutLink) {
+        ubuntuWatchPopoutLink.style.display = 'none';
+      }
+      if (ubuntuWatchBrowserBtn) {
+        ubuntuWatchBrowserBtn.style.display = data.enabled ? 'inline-flex' : 'none';
+      }
+
+      if (loadStream && ubuntuWatchIframe && ubuntuWatchStatusCard) {
+        if (data.enabled && data.novnc_url) {
+          ubuntuWatchStatusCard.style.display = 'none';
+          ubuntuWatchIframe.style.display = 'block';
+          if (ubuntuWatchIframe.src !== data.novnc_url) {
+            ubuntuWatchIframe.src = data.novnc_url;
+          }
+        } else {
+          ubuntuWatchIframe.style.display = 'none';
+          ubuntuWatchIframe.src = 'about:blank';
+          ubuntuWatchStatusCard.style.display = 'block';
+          ubuntuWatchStatusCard.innerHTML = `
+            <h4>Ubuntu Executor Not Enabled Yet</h4>
+            <p>Enable <code>remote_executor.enabled = true</code> in <code>config.local.json</code> and start <code>libra-executor</code> + <code>novnc</code> on your Ubuntu host (<code>${escapeHtml(data.host || '100.87.162.69')}</code>).</p>
+            <p style="margin-top:8px;color:#94a3b8;font-size:11.5px;">${escapeHtml(data.error || 'Once online, this floating window streams your Ubuntu desktop live via noVNC.')}</p>
+          `;
+        }
+      }
+      return data;
+    } catch (err) {
+      setUbuntuDotState(ubuntuWatchDot, 'offline');
+      setUbuntuDotState(ubuntuWatchPipDot, 'offline');
+      return null;
+    }
+  }
+
+  function openUbuntuWatchPip() {
+    if (!ubuntuWatchPip) return;
+    ubuntuWatchPip.classList.add('open');
+    ubuntuWatchPip.classList.remove('minimized');
+    refreshUbuntuWatchStatus(true);
+  }
+
+  function closeUbuntuWatchPip() {
+    if (!ubuntuWatchPip) return;
+    ubuntuWatchPip.classList.remove('open', 'expanded', 'minimized');
+    if (ubuntuWatchIframe) {
+      ubuntuWatchIframe.src = 'about:blank';
+    }
+  }
+
+  function toggleUbuntuWatchPip() {
+    if (!ubuntuWatchPip) return;
+    if (ubuntuWatchPip.classList.contains('open')) {
+      closeUbuntuWatchPip();
+    } else {
+      openUbuntuWatchPip();
+    }
+  }
+
+  if (ubuntuWatchHeaderBtn) {
+    ubuntuWatchHeaderBtn.addEventListener('click', toggleUbuntuWatchPip);
+  }
+  if (ubuntuWatchDrawerBtn) {
+    ubuntuWatchDrawerBtn.addEventListener('click', () => {
+      openUbuntuWatchPip();
+      const drawerEl = document.getElementById('drawer');
+      const backdropEl = document.getElementById('drawer-backdrop');
+      if (drawerEl) drawerEl.classList.remove('open');
+      if (backdropEl) backdropEl.classList.remove('active');
+    });
+  }
+  if (ubuntuWatchCloseBtn) {
+    ubuntuWatchCloseBtn.addEventListener('click', closeUbuntuWatchPip);
+  }
+  if (ubuntuWatchExpandBtn && ubuntuWatchPip) {
+    ubuntuWatchExpandBtn.addEventListener('click', () => {
+      ubuntuWatchPip.classList.remove('minimized');
+      ubuntuWatchPip.classList.toggle('expanded');
+      ubuntuWatchExpandBtn.textContent = ubuntuWatchPip.classList.contains('expanded') ? 'Compact' : 'Expand';
+    });
+  }
+  if (ubuntuWatchMinBtn && ubuntuWatchPip) {
+    ubuntuWatchMinBtn.addEventListener('click', () => {
+      ubuntuWatchPip.classList.toggle('minimized');
+    });
+  }
+  if (ubuntuWatchRefreshBtn) {
+    ubuntuWatchRefreshBtn.addEventListener('click', async () => {
+      const data = await refreshUbuntuWatchStatus(false);
+      if (data && data.enabled && data.novnc_url && ubuntuWatchIframe) {
+        ubuntuWatchIframe.src = 'about:blank';
+        setTimeout(() => {
+          ubuntuWatchIframe.src = data.novnc_url;
+        }, 80);
+      }
+    });
+  }
+  if (ubuntuWatchBrowserBtn) {
+    ubuntuWatchBrowserBtn.addEventListener('click', async () => {
+      const orig = ubuntuWatchBrowserBtn.textContent;
+      ubuntuWatchBrowserBtn.textContent = 'Launching...';
+      ubuntuWatchBrowserBtn.disabled = true;
+      try {
+        await fetch('/api/remote-executor/launch-browser', {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({})
+        });
+        await refreshUbuntuWatchStatus(false);
+      } catch (e) {
+        console.warn('Launch remote browser failed:', e);
+      } finally {
+        ubuntuWatchBrowserBtn.textContent = orig;
+        ubuntuWatchBrowserBtn.disabled = false;
+      }
+    });
+  }
+
+  // Smooth drag-to-move on the PiP header bar
+  if (ubuntuWatchPip && ubuntuWatchPipHeader) {
+    let draggingPip = false;
+    let dragOffsetX = 0;
+    let dragOffsetY = 0;
+
+    ubuntuWatchPipHeader.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button, a')) return;
+      draggingPip = true;
+      const rect = ubuntuWatchPip.getBoundingClientRect();
+      dragOffsetX = e.clientX - rect.left;
+      dragOffsetY = e.clientY - rect.top;
+      ubuntuWatchPip.style.right = 'auto';
+      ubuntuWatchPip.style.bottom = 'auto';
+      ubuntuWatchPip.style.left = `${rect.left}px`;
+      ubuntuWatchPip.style.top = `${rect.top}px`;
+      if (ubuntuWatchIframe) ubuntuWatchIframe.style.pointerEvents = 'none';
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!draggingPip) return;
+      const maxX = Math.max(8, window.innerWidth - ubuntuWatchPip.offsetWidth - 8);
+      const maxY = Math.max(8, window.innerHeight - ubuntuWatchPip.offsetHeight - 8);
+      const nextX = Math.min(Math.max(8, e.clientX - dragOffsetX), maxX);
+      const nextY = Math.min(Math.max(8, e.clientY - dragOffsetY), maxY);
+      ubuntuWatchPip.style.left = `${nextX}px`;
+      ubuntuWatchPip.style.top = `${nextY}px`;
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!draggingPip) return;
+      draggingPip = false;
+      if (ubuntuWatchIframe) ubuntuWatchIframe.style.pointerEvents = 'auto';
+    });
+  }
+
+  // Check status once shortly after startup so host dot shows green when Ubuntu executor is live
+  setTimeout(() => {
+    refreshUbuntuWatchStatus(false);
+  }, 1500);
+
 })();
 
 

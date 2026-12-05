@@ -10,7 +10,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="icon" type="image/png" href="/static/icon.png">
   <link rel="stylesheet" href="/static/tokens.css?v=2026110502">
-  <link rel="stylesheet" href="/static/style.css?v=2026110502">
+  <link rel="stylesheet" href="/static/style.css?v=2026120501">
   <link rel="stylesheet" href="/static/prism.css?v=2026110502">
   <script src="/static/three.min.js"></script>
   <!-- CRITICAL INLINE MODAL STYLES (IMMUNE TO BROWSER STYLESHEET CACHING) -->
@@ -647,6 +647,9 @@
           <button id="game-shield-btn" class="drawer-tool-btn" title="Live Gaming & Audio Shield Control">
             <span>🎮 Gaming Shield</span>
           </button>
+          <button id="ubuntu-watch-drawer-btn" class="drawer-tool-btn" title="Watch Remote Ubuntu Executor Desktop Live (noVNC)">
+            <span>🖥️ Ubuntu Live View</span>
+          </button>
           <button id="cmd-palette-btn" class="drawer-tool-btn" title="Command Palette (Ctrl + K)">
             <span>⌘ Command Palette</span>
           </button>
@@ -720,6 +723,12 @@
         </div>
 
         <div class="header-right">
+          <!-- LIVE UBUNTU EXECUTOR WATCH WINDOW TOGGLE (HOST ONLY) -->
+          <button id="ubuntu-watch-header-btn" class="header-action-btn host-only-btn" title="Open Live Ubuntu Executor Watch Window (noVNC)" style="display: none;">
+            <span id="ubuntu-watch-dot" class="ubuntu-watch-dot"></span>
+            <span>Ubuntu Live</span>
+          </button>
+
           <!-- BUG REPORT BUTTON (AVAILABLE TO ALL TESTERS & HOST) -->
           <button id="bug-nav-btn" class="header-action-btn" title="Report a Bug / Host Bug Reports">
             <span>Report bug</span>
@@ -1593,10 +1602,36 @@
     </div>
   </div>
 
+  <!-- FLOATING LIVE UBUNTU EXECUTOR WATCH WINDOW (HOST ONLY PiP) -->
+  <div id="ubuntu-watch-pip" aria-label="Ubuntu Remote Executor Live Watch Window">
+    <div id="ubuntu-watch-pip-header" class="ubuntu-pip-header" title="Drag to move window">
+      <div class="ubuntu-pip-title-wrap">
+        <span id="ubuntu-watch-pip-dot" class="ubuntu-watch-dot"></span>
+        <span id="ubuntu-watch-pip-title" class="ubuntu-pip-title">Ubuntu Live View</span>
+        <span id="ubuntu-watch-pip-meta" class="ubuntu-pip-meta">CHECKING</span>
+      </div>
+      <div class="ubuntu-pip-actions">
+        <button id="ubuntu-watch-browser-btn" class="ubuntu-pip-btn" title="Launch Chrome/Chromium on Ubuntu Executor">Chrome</button>
+        <button id="ubuntu-watch-refresh-btn" class="ubuntu-pip-btn" title="Reconnect Live View">Reload</button>
+        <button id="ubuntu-watch-expand-btn" class="ubuntu-pip-btn" title="Toggle Compact / Expanded Size">Expand</button>
+        <button id="ubuntu-watch-min-btn" class="ubuntu-pip-btn" title="Minimize / Restore">—</button>
+        <a id="ubuntu-watch-popout-link" class="ubuntu-pip-btn" href="#" target="_blank" rel="noopener noreferrer" title="Open Full Screen noVNC in New Tab" style="display: none;">Pop-out</a>
+        <button id="ubuntu-watch-close-btn" class="ubuntu-pip-btn close" title="Close Live View">✕</button>
+      </div>
+    </div>
+    <div class="ubuntu-pip-body">
+      <iframe id="ubuntu-watch-iframe" title="Ubuntu Executor noVNC Live Stream" allow="clipboard-read; clipboard-write"></iframe>
+      <div id="ubuntu-watch-status-card" class="ubuntu-pip-status-card">
+        <h4>Connecting to Ubuntu Executor...</h4>
+        <p>Checking live status via Tailscale.</p>
+      </div>
+    </div>
+  </div>
+
   <!-- OFFLINE SCREENSHOT ENGINE -->
   <script src="/static/html2canvas.min.js"></script>
   <!-- MAIN SCRIPT -->
   <script src="/static/prism.min.js?v=10.4.0"></script>
-  <script src="/static/app.js?v=2026110502"></script>
+  <script src="/static/app.js?v=2026120501"></script>
 </body>
 </html>

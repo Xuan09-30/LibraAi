@@ -69,5 +69,17 @@
         "confirmation_ttl_sec": 120,
         "default_timeout_ms": 15000,
         "audit_log_path": "logs/connector_actions.jsonl"
+    },
+    "remote_executor": {
+        "enabled": false,
+        "label": "Ubuntu Executor (chenserver)",
+        "host": "100.87.162.69",
+        "port": 8790,
+        "novnc_port": 6080,
+        "cdp_port": 9222,
+        "scheme": "http",
+        "token": "YOUR_REMOTE_EXECUTOR_TOKEN",
+        "timeout_sec": 10.0,
+        "bypass_local_anticheat_guard": true
     }
 }

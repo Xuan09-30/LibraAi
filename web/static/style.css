@@ -5266,3 +5266,198 @@ html, body {
     padding: 6px 10px !important;
   }
 }
+
+/* ==========================================================================
+   PART B: FLOATING LIVE UBUNTU EXECUTOR WATCH WINDOW (noVNC PiP)
+   ========================================================================== */
+.ubuntu-watch-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+  margin-right: 6px;
+  flex-shrink: 0;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.ubuntu-watch-dot.online {
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
+}
+
+.ubuntu-watch-dot.offline {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.55);
+}
+
+#ubuntu-watch-pip {
+  position: fixed;
+  right: 18px;
+  bottom: 92px;
+  width: 520px;
+  height: 348px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 110px);
+  background: rgba(9, 13, 24, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-radius: 14px;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72), 0 0 24px rgba(0, 242, 254, 0.12);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 9500;
+  resize: both;
+  min-width: 320px;
+  min-height: 220px;
+}
+
+#ubuntu-watch-pip.open {
+  display: flex;
+}
+
+#ubuntu-watch-pip.expanded {
+  width: min(960px, calc(100vw - 36px));
+  height: min(600px, calc(100vh - 96px));
+}
+
+#ubuntu-watch-pip.minimized {
+  height: 44px !important;
+  min-height: 44px !important;
+  width: 320px;
+  resize: none;
+}
+
+#ubuntu-watch-pip.minimized .ubuntu-pip-body {
+  display: none;
+}
+
+.ubuntu-pip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(15, 23, 42, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: move;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.ubuntu-pip-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ubuntu-pip-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ubuntu-pip-meta {
+  font-size: 10.5px;
+  color: #94a3b8;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 9999px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+.ubuntu-pip-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ubuntu-pip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  text-decoration: none;
+}
+
+.ubuntu-pip-btn:hover {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #ffffff;
+}
+
+.ubuntu-pip-btn.close:hover {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #fecaca;
+}
+
+.ubuntu-pip-body {
+  position: relative;
+  flex: 1;
+  background: #050811;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+#ubuntu-watch-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: #050811;
+  display: none;
+}
+
+.ubuntu-pip-status-card {
+  padding: 18px 20px;
+  max-width: 400px;
+  text-align: center;
+  color: #cbd5e1;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.ubuntu-pip-status-card h4 {
+  margin: 0 0 6px 0;
+  font-size: 14px;
+  color: #f8fafc;
+}
+
+.ubuntu-pip-status-card code {
+  background: rgba(255, 255, 255, 0.08);
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: #38bdf8;
+}
+
+@media (max-width: 640px) {
+  #ubuntu-watch-pip {
+    right: 8px;
+    left: 8px;
+    bottom: 78px;
+    width: auto;
+    height: 260px;
+    resize: none;
+  }
+}
+

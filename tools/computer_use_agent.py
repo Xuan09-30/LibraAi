@@ -67,31 +67,41 @@ class AutonomousComputerUseAgent:
 
     @classmethod
     def get_allowed_domains(cls) -> List[str]:
-        """Loads allowlisted navigation domains from config.json (falls back to DEFAULT_ALLOWED_DOMAINS)."""
-        try:
-            cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json")
-            if os.path.exists(cfg_file):
+        """Loads allowlisted navigation domains from config.json (+ config.local.json override)."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        domains_out: List[str] = []
+        for fname in ("config.json", "config.local.json"):
+            cfg_file = os.path.join(root, fname)
+            if not os.path.exists(cfg_file):
+                continue
+            try:
                 with open(cfg_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 domains = (data.get("computer_use") or {}).get("allowed_domains")
                 if isinstance(domains, list) and domains:
-                    return [str(d).strip().lower() for d in domains if str(d).strip()]
-        except Exception:
-            pass
-        return list(cls.DEFAULT_ALLOWED_DOMAINS)
+                    domains_out = [str(d).strip().lower() for d in domains if str(d).strip()]
+            except Exception:
+                pass
+        return domains_out if domains_out else list(cls.DEFAULT_ALLOWED_DOMAINS)
 
     @classmethod
     def get_workflow_post_conditions(cls) -> Dict[str, Any]:
-        """Loads verified workflow post-conditions from config.json."""
-        try:
-            cfg_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.json")
-            if os.path.exists(cfg_file):
+        """Loads verified workflow post-conditions from config.json (+ config.local.json override)."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        merged: Dict[str, Any] = {}
+        for fname in ("config.json", "config.local.json"):
+            cfg_file = os.path.join(root, fname)
+            if not os.path.exists(cfg_file):
+                continue
+            try:
                 with open(cfg_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                return (data.get("computer_use") or {}).get("workflow_post_conditions") or {}
-        except Exception:
-            pass
-        return {}
+                pc = (data.get("computer_use") or {}).get("workflow_post_conditions")
+                if isinstance(pc, dict):
+                    merged.update(pc)
+            except Exception:
+                pass
+        return merged
 
     @classmethod
     def is_domain_allowed(cls, domain_or_url: str, allowed_domains: Optional[List[str]] = None) -> bool:
@@ -217,15 +227,24 @@ class AutonomousComputerUseAgent:
         cleaned = re.sub(r"[\r\n\t]+", " ", cleaned).strip(" —-;:,.|")
         return cleaned[:120]
 
+    def _is_remote_gui(self) -> bool:
+        """Returns True when executing against a physically isolated remote execution node."""
+        return bool(self.gui and getattr(self.gui, "is_remote", False))
+
     def _get_cdp_session(self, port: int = 9222):
-        """Attempts to connect to an active Chrome instance over CDP on port 9222."""
+        """Attempts to connect to an active Chrome instance over CDP (local or remote executor)."""
         if not HAS_PLAYWRIGHT:
             return None, None
         try:
             if not self._playwright:
                 self._playwright = sync_playwright().start()
             if not self._cdp_browser:
-                self._cdp_browser = self._playwright.chromium.connect_over_cdp(f"http://localhost:{port}", timeout=1500)
+                cdp_endpoint = (
+                    getattr(self.gui, "cdp_url", None)
+                    if self._is_remote_gui() and getattr(self.gui, "cdp_url", None)
+                    else f"http://localhost:{port}"
+                )
+                self._cdp_browser = self._playwright.chromium.connect_over_cdp(cdp_endpoint, timeout=1500)
             return self._playwright, self._cdp_browser
         except Exception:
             return None, None
@@ -377,9 +396,12 @@ class AutonomousComputerUseAgent:
                     client_x = int(box["x"] + box["width"] / 2)
                     client_y = int(box["y"] + box["height"] / 2)
 
-                    # Get Chrome window screen offset via win32gui
+                    # Get Chrome window screen offset via win32gui (local Windows only)
                     win_offset_x, win_offset_y = (0, 0)
-                    if HAS_WIN32:
+                    if self._is_remote_gui():
+                        # Maximized Chrome/Chromium on Linux X11 has ~85px tab/address bar chrome
+                        win_offset_y = 85
+                    elif HAS_WIN32:
                         hwnd = win32gui.GetForegroundWindow()
                         if hwnd:
                             rect = win32gui.GetWindowRect(hwnd)
@@ -476,34 +498,53 @@ class AutonomousComputerUseAgent:
                 pass
 
         # 2. OS Foreground Window / Title Guard
-        if HAS_WIN32:
+        title = ""
+        if self._is_remote_gui():
+            try:
+                if hasattr(self.gui, "get_active_window_title"):
+                    title = (self.gui.get_active_window_title() or "").lower()
+            except Exception:
+                title = ""
+        elif HAS_WIN32:
             try:
                 hwnd = win32gui.GetForegroundWindow()
                 if hwnd:
                     title = win32gui.GetWindowText(hwnd).lower()
-                    ad_patterns = [
-                        r"\b(?:ad|ads|sponsor|bet|casino|popunder|redirect|promo)\b",
-                        r"\b(?:new\s+tab|blank\s+page)\b"
-                    ]
-                    is_ad_title = any(re.search(pat, title) for pat in ad_patterns)
-                    is_unrelated_foreign_window = exp_d and (exp_d not in title) and not any(k in title for k in ["chrome", "google", "libra"])
+            except Exception:
+                title = ""
 
-                    if is_ad_title or is_unrelated_foreign_window:
-                        if self.gui:
-                            self.gui.hotkey("ctrl", "w", dry_run=False)
-                            time.sleep(0.3)
-                        return {
-                            "popup_detected": True,
-                            "method": "ctrl_w_hotkey",
-                            "closed_title": title
-                        }
+        if title:
+            try:
+                ad_patterns = [
+                    r"\b(?:ad|ads|sponsor|bet|casino|popunder|redirect|promo)\b",
+                    r"\b(?:new\s+tab|blank\s+page)\b"
+                ]
+                is_ad_title = any(re.search(pat, title) for pat in ad_patterns)
+                is_unrelated_foreign_window = exp_d and (exp_d not in title) and not any(k in title for k in ["chrome", "chromium", "google", "libra"])
+
+                if is_ad_title or is_unrelated_foreign_window:
+                    if self.gui:
+                        self.gui.hotkey("ctrl", "w", dry_run=False)
+                        time.sleep(0.3)
+                    return {
+                        "popup_detected": True,
+                        "method": "ctrl_w_hotkey",
+                        "closed_title": title
+                    }
             except Exception:
                 pass
 
         return {"popup_detected": False}
 
     def is_game_mode_active(self) -> bool:
-        """Returns True if Gaming Shield / Anti-Cheat Safe Mode is currently active."""
+        """
+        Returns True if Gaming Shield / Anti-Cheat Safe Mode is currently active.
+        When targeting a physically isolated remote Ubuntu executor node with
+        `bypass_local_anticheat_guard=True`, synthetic inputs never touch the local
+        Windows gaming PC, so local anti-cheat blocking is safely skipped.
+        """
+        if self._is_remote_gui() and getattr(self.gui, "bypass_local_anticheat_guard", True):
+            return False
         gov = get_vram_governor()
         return bool(gov and gov.is_gaming_lite_mode())
 
@@ -702,14 +743,25 @@ class AutonomousComputerUseAgent:
             y=chrome_y
         )
         if not dry_run:
-            focused = self.gui.focus_window_by_title("Google Chrome") if self.gui else False
-            if not focused:
-                if self.chrome_mgr:
-                    self.chrome_mgr.launch_chrome(dry_run=False)
-                    time.sleep(0.8)
-                elif self.gui:
-                    if _track_action_outcome(self.gui.click(x=chrome_x, y=chrome_y, dry_run=False)):
+            if self._is_remote_gui():
+                focused = (
+                    self.gui.focus_window_by_title("Chrome")
+                    or self.gui.focus_window_by_title("Chromium")
+                )
+                if not focused and hasattr(self.gui, "launch_remote_browser"):
+                    launch_res = self.gui.launch_remote_browser()
+                    if _track_action_outcome(launch_res):
                         return _needs_help_exit()
+                    time.sleep(0.8)
+            else:
+                focused = self.gui.focus_window_by_title("Google Chrome") if self.gui else False
+                if not focused:
+                    if self.chrome_mgr:
+                        self.chrome_mgr.launch_chrome(dry_run=False)
+                        time.sleep(0.8)
+                    elif self.gui:
+                        if _track_action_outcome(self.gui.click(x=chrome_x, y=chrome_y, dry_run=False)):
+                            return _needs_help_exit()
 
         # ------------------------------------------------------------------
         # STEP 2: Open a New Tab (Ctrl+T)
@@ -985,13 +1037,19 @@ class AutonomousComputerUseAgent:
                 pass
 
         # 2. OS Foreground window title
-        if not win_title and HAS_WIN32:
-            try:
-                hwnd = win32gui.GetForegroundWindow()
-                if hwnd:
-                    win_title = (win32gui.GetWindowText(hwnd) or "").strip()
-            except Exception:
-                pass
+        if not win_title:
+            if self._is_remote_gui() and hasattr(self.gui, "get_active_window_title"):
+                try:
+                    win_title = (self.gui.get_active_window_title() or "").strip()
+                except Exception:
+                    pass
+            elif HAS_WIN32:
+                try:
+                    hwnd = win32gui.GetForegroundWindow()
+                    if hwnd:
+                        win_title = (win32gui.GetWindowText(hwnd) or "").strip()
+                except Exception:
+                    pass
 
         # 3. Spatial OCR and UIAutomation elements
         if self.spatial:

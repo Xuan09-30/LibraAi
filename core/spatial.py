@@ -2,7 +2,7 @@ import os
 import json
 import math
 from datetime import datetime
-from typing import Tuple, Dict, Any, Optional, List
+from typing import Tuple, Dict, Any, Optional, List, Callable
 
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageGrab
@@ -59,12 +59,13 @@ class SpatialGroundingEngine:
     in pure Python to prevent LLM arithmetic errors.
     """
 
-    def __init__(self, profile_path: Optional[str] = None):
+    def __init__(self, profile_path: Optional[str] = None, remote_frame_provider: Optional[Callable[[], Any]] = None):
         if profile_path is None:
             profile_path = os.path.join(PROJECT_ROOT, "assets", "user_profile.json")
         self.profile_path = profile_path
         self.profile = self._load_profile()
         self.home_anchor = self.profile.get("home_anchor", DEFAULT_PROFILE["home_anchor"])
+        self.remote_frame_provider = remote_frame_provider
         self.rapid_ocr = None
         if RAPIDOCR_AVAILABLE:
             try:
@@ -72,6 +73,10 @@ class SpatialGroundingEngine:
             except Exception:
                 self.rapid_ocr = None
         self._last_dhash = ""
+
+    def set_remote_frame_provider(self, provider: Optional[Callable[[], Any]]) -> None:
+        """Attaches or clears an external screenshot provider (e.g., RemoteGUIControlAgent.capture_screenshot)."""
+        self.remote_frame_provider = provider
 
     def _load_profile(self) -> Dict[str, Any]:
         if os.path.exists(self.profile_path):
@@ -198,13 +203,14 @@ class SpatialGroundingEngine:
         Combines Windows UI Automation control hierarchy with an OpenCV contour fallback.
         Returns empty list immediately when Gaming Mode is active (zero UIA/screen capture).
         """
-        if get_vram_governor().is_gaming_lite_mode():
+        is_remote = self.remote_frame_provider is not None
+        if not is_remote and get_vram_governor().is_gaming_lite_mode():
             return []
 
         candidates: List[Dict[str, Any]] = []
 
-        # 1. Windows UI Automation (Pass 1A)
-        if UIAUTOMATION_AVAILABLE:
+        # 1. Windows UI Automation (Pass 1A) — local Windows host only
+        if UIAUTOMATION_AVAILABLE and not is_remote:
             try:
                 root = auto.GetForegroundControl() if active_window_only else auto.GetRootControl()
                 if root:
@@ -446,7 +452,15 @@ class SpatialGroundingEngine:
         return img
 
     def grab_fast_frame(self) -> Optional[Any]:
-        """Ultra-fast (<3ms) screen grab using mss without game FPS stutters. Disabled in Gaming Mode."""
+        """Ultra-fast (<3ms) screen grab using mss (or remote Ubuntu executor when attached). Local capture disabled in Gaming Mode."""
+        if self.remote_frame_provider is not None:
+            try:
+                remote_img = self.remote_frame_provider()
+                if remote_img is not None:
+                    return remote_img
+            except Exception as e:
+                print(f"[SpatialGroundingEngine Remote Frame Warning]: {e}")
+                return None
         if get_vram_governor().is_gaming_lite_mode():
             return None
         if MSS_AVAILABLE:
@@ -474,9 +488,9 @@ class SpatialGroundingEngine:
         Tiered Vision Routing (Phase 8):
         Extracts words + bounding boxes locally in <50ms on CPU using RapidOCR ONNX,
         bypassing qwen2.5vl:7b for pure text reading and HUD inspection queries.
-        Disabled for live screen capture during Gaming Mode.
+        Disabled for local live screen capture during Gaming Mode.
         """
-        if screenshot_img is None and get_vram_governor().is_gaming_lite_mode():
+        if screenshot_img is None and self.remote_frame_provider is None and get_vram_governor().is_gaming_lite_mode():
             return []
         img = screenshot_img or self.grab_fast_frame()
         if img is None or self.rapid_ocr is None:

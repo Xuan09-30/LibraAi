@@ -3275,8 +3275,12 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                     eff_scope = scope
 
-                    # Autonomous Computer-Use ReAct & Loop Execution (local_desktop only)
-                    if AutonomousComputerUseAgent.is_computer_use_prompt(req.prompt.strip()) and eff_scope == "local_desktop":
+                    # Autonomous Computer-Use ReAct & Loop Execution (local_desktop, or localhost host with isolated remote executor)
+                    is_localhost_host = (role == "host" and auth.get("method") == "localhost_direct")
+                    remote_exec_active = bool(getattr(getattr(supervisor.llm, "gui_control", None), "is_remote", False))
+                    if AutonomousComputerUseAgent.is_computer_use_prompt(req.prompt.strip()) and (
+                        eff_scope == "local_desktop" or (is_localhost_host and remote_exec_active)
+                    ):
                         agent = AutonomousComputerUseAgent(
                             gui_control=getattr(supervisor.llm, "gui_control", None),
                             spatial=getattr(supervisor.llm, "spatial", None),
@@ -4736,6 +4740,77 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             "sessions": healed
 
         }
+
+    # -----------------------------------------------------------------------
+    # REMOTE UBUNTU EXECUTOR STATUS & LIVE WATCH WINDOW (HOST ONLY — PART B)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/remote-executor/status")
+    async def get_remote_executor_status(auth: Dict[str, Any] = Depends(authenticate_request)):
+        if auth.get("role") != "host":
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Remote Ubuntu executor status and live view are restricted to Host.",
+            )
+
+        from tools.remote_gui_control import (
+            RemoteGUIControlAgent,
+            build_novnc_url,
+            is_remote_token_configured,
+            load_remote_executor_config,
+        )
+
+        cfg = load_remote_executor_config(PROJECT_ROOT)
+        active_gui = getattr(supervisor.llm, "gui_control", None)
+        active_on_runtime = bool(getattr(active_gui, "is_remote", False))
+
+        if not cfg.get("enabled"):
+            return {
+                "enabled": False,
+                "active_on_runtime": active_on_runtime,
+                "label": cfg.get("label", "Ubuntu Executor"),
+                "host": cfg.get("host", ""),
+                "port": cfg.get("port", 8790),
+                "novnc_port": cfg.get("novnc_port", 6080),
+                "cdp_port": cfg.get("cdp_port", 9222),
+                "novnc_url": build_novnc_url(cfg),
+                "token_configured": is_remote_token_configured(cfg.get("token")),
+                "healthy": False,
+                "screen_size": [],
+                "display": "",
+                "browser_running": False,
+                "error": "Remote executor is disabled in config.local.json.",
+            }
+
+        client = active_gui if active_on_runtime else RemoteGUIControlAgent(config=cfg)
+        status = await asyncio.to_thread(client.get_public_status, True, 2.0)
+        status["active_on_runtime"] = active_on_runtime
+        return status
+
+    @app.post("/api/remote-executor/launch-browser")
+    async def launch_remote_executor_browser(
+        payload: Optional[Dict[str, Any]] = None,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        if auth.get("role") != "host":
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Remote Ubuntu executor control is restricted to Host.",
+            )
+
+        from tools.remote_gui_control import RemoteGUIControlAgent, load_remote_executor_config
+
+        cfg = load_remote_executor_config(PROJECT_ROOT)
+        if not cfg.get("enabled"):
+            raise HTTPException(status_code=400, detail="Remote executor is not enabled in config.local.json.")
+
+        active_gui = getattr(supervisor.llm, "gui_control", None)
+        client = active_gui if getattr(active_gui, "is_remote", False) else RemoteGUIControlAgent(config=cfg)
+        req_url = (payload or {}).get("url") if isinstance(payload, dict) else None
+        res = await asyncio.to_thread(client.launch_remote_browser, req_url)
+        if res.get("status") != "success":
+            raise HTTPException(status_code=502, detail=res.get("message") or "Failed to launch remote browser.")
+        return res
 
     @app.get("/api/sessions/{session_id}/export")
 
