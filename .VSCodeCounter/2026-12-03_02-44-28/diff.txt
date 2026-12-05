@@ -1,0 +1,234 @@
+Date : 2026-12-03 02:44:28
+Directory : c:\Users\chenx\Desktop\LIBRA\LibraAi
+Total : 173 files,  42663 codes, 10014 comments, 11569 blanks, all 64246 lines
+
+Languages
++------------------+------------+------------+------------+------------+------------+
+| language         | files      | code       | comment    | blank      | total      |
++------------------+------------+------------+------------+------------+------------+
+| Python           |        127 |     31,161 |      9,524 |      5,898 |     46,583 |
+| JavaScript       |          6 |      4,770 |        226 |      3,141 |      8,137 |
+| PostCSS          |          3 |      3,266 |        159 |      2,155 |      5,580 |
+| HTML             |          2 |      1,773 |        100 |        121 |      1,994 |
+| JSON             |         13 |        775 |          0 |          4 |        779 |
+| Markdown         |         12 |        774 |          1 |        229 |      1,004 |
+| Skill            |          7 |         84 |          0 |          7 |         91 |
+| pip requirements |          1 |         32 |          0 |          2 |         34 |
+| Visual Basic     |          1 |         15 |          4 |          9 |         28 |
+| Batch            |          1 |         13 |          0 |          3 |         16 |
++------------------+------------+------------+------------+------------+------------+
+
+Directories
++------------------------------------------------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| path                                                                                                                   | files      | code       | comment    | blank      | total      |
++------------------------------------------------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| .                                                                                                                      |        173 |     42,663 |     10,014 |     11,569 |     64,246 |
+| . (Files)                                                                                                              |          8 |        645 |          0 |        162 |        807 |
+| .antigravity                                                                                                           |          1 |         33 |          0 |         15 |         48 |
+| assets                                                                                                                 |         14 |        692 |          1 |         34 |        727 |
+| assets (Files)                                                                                                         |          4 |        136 |          1 |         29 |        166 |
+| assets\flashrank_cache                                                                                                 |          8 |         38 |          0 |          1 |         39 |
+| assets\flashrank_cache\__MACOSX                                                                                        |          4 |          4 |          0 |          0 |          4 |
+| assets\flashrank_cache\__MACOSX\ms-marco-MiniLM-L-12-v2                                                                |          4 |          4 |          0 |          0 |          4 |
+| assets\flashrank_cache\ms-marco-MiniLM-L-12-v2                                                                         |          4 |         34 |          0 |          1 |         35 |
+| assets\vault                                                                                                           |          1 |         25 |          0 |          4 |         29 |
+| assets\voices                                                                                                          |          1 |        493 |          0 |          0 |        493 |
+| core                                                                                                                   |         39 |     15,489 |      4,432 |      2,521 |     22,442 |
+| docs                                                                                                                   |          2 |        104 |          0 |         25 |        129 |
+| scripts                                                                                                                |         11 |      1,114 |         67 |        168 |      1,349 |
+| skills                                                                                                                 |         14 |        254 |          8 |         43 |        305 |
+| skills\active-window                                                                                                   |          2 |         15 |          0 |          4 |         19 |
+| skills\clipboard-manager                                                                                               |          2 |         52 |          5 |          9 |         66 |
+| skills\desktop-janitor                                                                                                 |          2 |         55 |          0 |          7 |         62 |
+| skills\git-ops                                                                                                         |          2 |         51 |          3 |          9 |         63 |
+| skills\hardware-vitals                                                                                                 |          2 |         42 |          0 |          6 |         48 |
+| skills\smart-reminders                                                                                                 |          2 |         25 |          0 |          4 |         29 |
+| skills\spotify-controller                                                                                              |          2 |         14 |          0 |          4 |         18 |
+| tests                                                                                                                  |         64 |      9,527 |      1,672 |      2,010 |     13,209 |
+| ui                                                                                                                     |          8 |      2,868 |        932 |        386 |      4,186 |
+| ui (Files)                                                                                                             |          6 |      2,513 |        927 |        347 |      3,787 |
+| ui\orb                                                                                                                 |          2 |        355 |          5 |         39 |        399 |
+| web                                                                                                                    |         12 |     11,937 |      2,902 |      6,205 |     21,044 |
+| web (Files)                                                                                                            |          2 |      2,464 |      2,422 |        826 |      5,712 |
+| web\static                                                                                                             |         10 |      9,473 |        480 |      5,379 |     15,332 |
++------------------------------------------------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+
+Files
++------------------------------------------------------------------------------------------------------------------------+------------------+------------+------------+------------+------------+
+| filename                                                                                                               | language         | code       | comment    | blank      | total      |
++------------------------------------------------------------------------------------------------------------------------+------------------+------------+------------+------------+------------+
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\.antigravity\rules.md                                                             | Markdown         |         33 |          0 |         15 |         48 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\AGENTS.md                                                                         | Markdown         |         33 |          0 |         15 |         48 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ARCHITECTURE_AND_CODE_REVIEW.md                                                   | Markdown         |        213 |          0 |         48 |        261 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\CHANGELOG.md                                                                      | Markdown         |         46 |          0 |         10 |         56 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\DESIGN.md                                                                         | Markdown         |        102 |          0 |         27 |        129 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\README.md                                                                         | Markdown         |        133 |          0 |         57 |        190 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\LESSONS.md                                                                 | Markdown         |         45 |          1 |         16 |         62 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\SOUL.md                                                                    | Markdown         |         26 |          0 |          7 |         33 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\USER.md                                                                    | Markdown         |         14 |          0 |          5 |         19 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\__MACOSX\ms-marco-MiniLM-L-12-v2\._config.json             | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\__MACOSX\ms-marco-MiniLM-L-12-v2\._special_tokens_map.json | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\__MACOSX\ms-marco-MiniLM-L-12-v2\._tokenizer.json          | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\__MACOSX\ms-marco-MiniLM-L-12-v2\._tokenizer_config.json   | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\ms-marco-MiniLM-L-12-v2\config.json                        | JSON             |         31 |          0 |          1 |         32 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\ms-marco-MiniLM-L-12-v2\special_tokens_map.json            | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\ms-marco-MiniLM-L-12-v2\tokenizer.json                     | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\flashrank_cache\ms-marco-MiniLM-L-12-v2\tokenizer_config.json              | JSON             |          1 |          0 |          0 |          1 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\mcp_servers.json                                                           | JSON             |         51 |          0 |          1 |         52 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\vault\learned_workflow_cinejoy_pk.md                                       | Markdown         |         25 |          0 |          4 |         29 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\assets\voices\en_US-amy-medium.onnx.json                                          | JSON             |        493 |          0 |          0 |        493 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\config.json                                                                       | JSON             |         73 |          0 |          0 |         73 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\artifact_manager.py                                                          | Python           |         97 |         17 |         19 |        133 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\audio_capture.py                                                             | Python           |        295 |         58 |         52 |        405 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\briefing.py                                                                  | Python           |        358 |         53 |         50 |        461 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\clarifier.py                                                                 | Python           |        227 |         22 |         29 |        278 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\code_reloader.py                                                             | Python           |        124 |         16 |         27 |        167 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\context_distiller.py                                                         | Python           |        112 |         21 |         23 |        156 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\dictation.py                                                                 | Python           |        252 |         30 |         55 |        337 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\dispatcher.py                                                                | Python           |        508 |         50 |         65 |        623 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\email_auth.py                                                                | Python           |        223 |         74 |         21 |        318 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\folder_watchdog.py                                                           | Python           |        246 |         17 |         45 |        308 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\game_discovery.py                                                            | Python           |        810 |         70 |         79 |        959 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\habit_learner.py                                                             | Python           |        202 |         26 |         39 |        267 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\idle_daemon.py                                                               | Python           |        172 |         30 |         27 |        229 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\kokoro_tts.py                                                                | Python           |        202 |         21 |         30 |        253 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\llm.py                                                                       | Python           |      3,696 |        306 |        272 |      4,274 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\mcp_client.py                                                                | Python           |        184 |         20 |         28 |        232 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\memory.py                                                                    | Python           |      2,083 |      2,840 |        830 |      5,753 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\model_manager.py                                                             | Python           |        394 |         52 |         49 |        495 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\orchestrator.py                                                              | Python           |        681 |         55 |         60 |        796 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\persona.py                                                                   | Python           |        230 |         33 |         23 |        286 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\research.py                                                                  | Python           |        526 |         23 |         57 |        606 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\scheduler.py                                                                 | Python           |        407 |         77 |         63 |        547 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\scratchpad.py                                                                | Python           |        202 |         30 |         35 |        267 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\self_refine.py                                                               | Python           |        143 |         35 |         29 |        207 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\sentiment_detector.py                                                        | Python           |        101 |         29 |         22 |        152 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\session.py                                                                   | Python           |         69 |         27 |         23 |        119 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\skill_forge.py                                                               | Python           |        550 |         74 |         80 |        704 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\spatial.py                                                                   | Python           |        445 |         56 |         71 |        572 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\stt.py                                                                       | Python           |        228 |         15 |         25 |        268 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\system_monitor.py                                                            | Python           |          8 |          0 |          4 |         12 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\telemetry.py                                                                 | Python           |         41 |          1 |         13 |         55 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\text_cleaner.py                                                              | Python           |        130 |         35 |         34 |        199 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\trust_guard.py                                                               | Python           |        230 |         42 |         45 |        317 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\tts.py                                                                       | Python           |        218 |         15 |         29 |        262 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\vad.py                                                                       | Python           |         37 |          9 |          9 |         55 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\version.py                                                                   | Python           |          7 |          5 |          3 |         15 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\vram_governor.py                                                             | Python           |        824 |         89 |        107 |      1,020 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\wakeword_booster.py                                                          | Python           |        112 |         40 |         29 |        181 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\core\workspaces.py                                                                | Python           |        115 |         19 |         20 |        154 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\docs\AUDIT.md                                                                     | Markdown         |         69 |          0 |         14 |         83 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\docs\PLANNING.md                                                                  | Markdown         |         35 |          0 |         11 |         46 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\requirements.txt                                                                  | pip requirements |         32 |          0 |          2 |         34 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\Launch_Libra_Background.vbs                                               | Visual Basic     |         15 |          4 |          9 |         28 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\capture_all_screenshots.py                                                | Python           |        225 |          6 |         15 |        246 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\clean_corrupt_memory.py                                                   | Python           |         25 |          0 |          6 |         31 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\cleanup_roblox.py                                                         | Python           |         22 |          2 |          3 |         27 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\generate_chime.py                                                         | Python           |         31 |          7 |         14 |         52 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\screenshot_auth_modal.py                                                  | Python           |         58 |          2 |         12 |         72 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\screenshot_sweep.py                                                       | Python           |        156 |          4 |         13 |        173 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\screenshot_vault_modal.py                                                 | Python           |         90 |          2 |         12 |        104 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\screenshot_web.py                                                         | Python           |        211 |         13 |         21 |        245 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\setup_startup.py                                                          | Python           |        176 |         12 |         36 |        224 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\scripts\smoke_test.py                                                             | Python           |        105 |         15 |         27 |        147 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\active-window\SKILL.md                                                     | Skill            |         11 |          0 |          1 |         12 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\active-window\skill.py                                                     | Python           |          4 |          0 |          3 |          7 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\clipboard-manager\SKILL.md                                                 | Skill            |         13 |          0 |          1 |         14 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\clipboard-manager\skill.py                                                 | Python           |         39 |          5 |          8 |         52 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\desktop-janitor\SKILL.md                                                   | Skill            |         13 |          0 |          1 |         14 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\desktop-janitor\skill.py                                                   | Python           |         42 |          0 |          6 |         48 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\git-ops\SKILL.md                                                           | Skill            |         13 |          0 |          1 |         14 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\git-ops\skill.py                                                           | Python           |         38 |          3 |          8 |         49 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\hardware-vitals\SKILL.md                                                   | Skill            |         13 |          0 |          1 |         14 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\hardware-vitals\skill.py                                                   | Python           |         29 |          0 |          5 |         34 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\smart-reminders\SKILL.md                                                   | Skill            |         11 |          0 |          1 |         12 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\smart-reminders\skill.py                                                   | Python           |         14 |          0 |          3 |         17 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\spotify-controller\SKILL.md                                                | Skill            |         10 |          0 |          1 |         11 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\skills\spotify-controller\skill.py                                                | Python           |          4 |          0 |          3 |          7 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\start_libra.bat                                                                   | Batch            |         13 |          0 |          3 |         16 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\conftest.py                                                                 | Python           |         88 |          8 |         19 |        115 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\eval_routes.py                                                              | Python           |         81 |         10 |         19 |        110 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\live_e2e_gauntlet.py                                                        | Python           |        316 |         53 |         55 |        424 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\router_holdout.py                                                           | Python           |        100 |          7 |         15 |        122 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\router_holdout_v2.py                                                        | Python           |        100 |          7 |         15 |        122 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_advanced_features.py                                                   | Python           |        156 |         16 |         49 |        221 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_audit_round4.py                                                        | Python           |         27 |          4 |          7 |         38 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_audit_tools_round3.py                                                  | Python           |        100 |         21 |         26 |        147 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_cf_jwt_round4.py                                                       | Python           |        107 |          4 |         16 |        127 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_computer_use_agent.py                                                  | Python           |        407 |         73 |         71 |        551 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_cybernetic_chime.py                                                    | Python           |         79 |         13 |         23 |        115 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_dispatcher_and_normalizer.py                                           | Python           |         87 |         11 |         24 |        122 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_email_auth_and_isolation.py                                            | Python           |        663 |        181 |        128 |        972 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_fanout_render_vram.py                                                  | Python           |         46 |          9 |         13 |         68 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_files_and_gamemode.py                                                  | Python           |        134 |         23 |         29 |        186 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_full_ai_system_scan.py                                                 | Python           |        116 |         46 |         32 |        194 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_game_discovery.py                                                      | Python           |        223 |         27 |         42 |        292 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_gaming_guard_and_memory_safety.py                                      | Python           |        149 |         11 |         20 |        180 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_gaming_mode_input_guards.py                                            | Python           |         76 |         21 |         20 |        117 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_gaming_shield_deep.py                                                  | Python           |        121 |         16 |         40 |        177 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_gui_text_input.py                                                      | Python           |         54 |          9 |         15 |         78 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_hermes_evolution.py                                                    | Python           |        242 |         41 |         55 |        338 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_keyboard_no_low_level_hooks.py                                         | Python           |         28 |          8 |          8 |         44 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_live_debug_screen_time_chrome_followup.py                              | Python           |        103 |         34 |         23 |        160 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_live_transcript_fixes.py                                               | Python           |         98 |         16 |         24 |        138 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_memory_personality_and_search.py                                       | Python           |         51 |         13 |         20 |         84 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_memory_semantic.py                                                     | Python           |         85 |         13 |         26 |        124 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_phase10_web_pwa.py                                                     | Python           |        193 |         39 |         32 |        264 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_phase11_suite.py                                                       | Python           |        436 |        256 |         48 |        740 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_phase1_gaming_mode.py                                                  | Python           |        403 |         34 |         86 |        523 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_phases_1_2_3.py                                                        | Python           |        227 |         44 |         51 |        322 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_phases_4_to_9.py                                                       | Python           |        132 |         16 |         36 |        184 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_places_pipeline.py                                                     | Python           |         87 |         11 |         29 |        127 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_positive_routing_web.py                                                | Python           |         80 |         15 |         16 |        111 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_research_security.py                                                   | Python           |         89 |         13 |         23 |        125 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_router_priority.py                                                     | Python           |         11 |          2 |          4 |         17 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_router_single_web.py                                                   | Python           |         36 |          5 |          8 |         49 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_scheduler.py                                                           | Python           |        110 |         16 |         30 |        156 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_server_bind_and_provenance.py                                          | Python           |         38 |          4 |          8 |         50 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_server_memory_and_search.py                                            | Python           |         55 |          6 |         13 |         74 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_single_instance_guard.py                                               | Python           |         43 |          6 |         13 |         62 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_spatial_and_candidates.py                                              | Python           |        118 |         13 |         29 |        160 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_spotify_playback_fix.py                                                | Python           |        538 |         62 |         83 |        683 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_ssrf_round5.py                                                         | Python           |         74 |         16 |         20 |        110 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_stealth_and_ui_control.py                                              | Python           |         94 |          8 |         22 |        124 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_stt_benchmark.py                                                       | Python           |        121 |          9 |         31 |        161 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_system_and_orchestrator.py                                             | Python           |        162 |         28 |         38 |        228 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_test_hygiene.py                                                        | Python           |         53 |          7 |         14 |         74 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v10_context_reminders_skills.py                                        | Python           |        126 |         16 |         29 |        171 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v10_user_interactive_fixes.py                                          | Python           |        139 |         27 |         29 |        195 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v11_restaurant_file_and_compound_fixes.py                              | Python           |        110 |         31 |         26 |        167 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v4_omni_suite.py                                                       | Python           |        219 |         28 |         46 |        293 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v6_frontier_reasoning.py                                               | Python           |        234 |         27 |         39 |        300 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v7_datascience_and_hud.py                                              | Python           |         96 |         28 |         23 |        147 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v8_5_completeness.py                                                   | Python           |         71 |          0 |         19 |         90 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v8_unified_suite.py                                                    | Python           |        161 |         35 |         30 |        226 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_v9_full_audit.py                                                       | Python           |        156 |         13 |         27 |        196 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_vad_latency.py                                                         | Python           |         58 |          1 |         17 |         76 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_version_and_reloader_display.py                                        | Python           |         47 |          3 |         15 |         65 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_wakeword_and_productivity.py                                           | Python           |         83 |         10 |         27 |        120 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_wal_sliding_sw.py                                                      | Python           |         89 |         10 |         17 |        116 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_watchdog_and_app_discovery.py                                          | Python           |        120 |         18 |         40 |        178 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_web_connectors.py                                                      | Python           |        626 |         55 |        112 |        793 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tests\test_web_sessions_and_tokens.py                                             | Python           |        255 |         65 |         46 |        366 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\floating_widget.py                                                             | Python           |        148 |          8 |         29 |        185 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\gui.py                                                                         | Python           |      1,580 |        561 |        210 |      2,351 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\memory_vault_widget.py                                                         | Python           |         84 |        308 |          8 |        400 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\orb\index.html                                                                 | HTML             |        354 |          0 |         38 |        392 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\orb\three.min.js                                                               | JavaScript       |          1 |          5 |          1 |          7 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\spotlight_bar.py                                                               | Python           |        434 |         43 |         94 |        571 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\tokens.json                                                                    | JSON             |        101 |          0 |          1 |        102 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\ui\tokens.py                                                                      | Python           |        166 |          7 |          5 |        178 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\__init__.py                                                                   | Python           |          2 |          3 |          2 |          7 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\server.py                                                                     | Python           |      2,462 |      2,419 |        824 |      5,705 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\app.js                                                                 | JavaScript       |      4,668 |        180 |      3,131 |      7,979 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\html2canvas.min.js                                                     | JavaScript       |          2 |         18 |          0 |         20 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\index.html                                                             | HTML             |      1,419 |        100 |         83 |      1,602 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\manifest.json                                                          | JSON             |         19 |          0 |          1 |         20 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\prism.css                                                              | PostCSS          |        166 |          8 |         27 |        201 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\prism.min.js                                                           | JavaScript       |         19 |         10 |          0 |         29 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\style.css                                                              | PostCSS          |      3,022 |        134 |      2,113 |      5,269 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\sw.js                                                                  | JavaScript       |         79 |          8 |          8 |         95 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\three.min.js                                                           | JavaScript       |          1 |          5 |          1 |          7 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\web\static\tokens.css                                                             | PostCSS          |         78 |         17 |         15 |        110 |
+| Total                                                                                                                  |                  |     42,663 |     10,014 |     11,569 |     64,246 |
++------------------------------------------------------------------------------------------------------------------------+------------------+------------+------------+------------+------------+
