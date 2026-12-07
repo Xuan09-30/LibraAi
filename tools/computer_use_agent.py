@@ -1208,3 +1208,35 @@ class AutonomousComputerUseAgent:
             print(f"[VAULT SAVE ERROR] {vault_err}")
 
     _save_learned_workflow_to_vault = _save_learned_workflow
+
+    def execute_ubuntu_goal(
+        self,
+        goal: str,
+        *,
+        job_id: Optional[str] = None,
+        max_steps: int = 20,
+        pause_after_step: bool = False,
+        pre_approval_grant: Optional[Dict[str, Any]] = None,
+        task_client: Any = None,
+        on_step_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        on_approval_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Delegates general-purpose Ubuntu desktop goals to `UbuntuAutonomousAgent`."""
+        from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
+
+        runner = UbuntuAutonomousAgent(
+            gui_control=self.gui,
+            spatial=self.spatial,
+            model_mgr=self.model_mgr,
+            task_client=task_client,
+        )
+        jid = job_id or f"job_{int(time.time() * 1000)}"
+        return runner.run_goal(
+            jid,
+            goal,
+            max_steps=max_steps,
+            pause_after_step=pause_after_step,
+            pre_approval_grant=pre_approval_grant,
+            on_step_callback=on_step_callback,
+            on_approval_callback=on_approval_callback,
+        )

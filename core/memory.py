@@ -5755,7 +5755,7 @@ class SemanticMemory:
 
                     "display_name": row[1] or "",
 
-                    "location": row[2] or "Kuala Lumpur",
+                    "location": row[2] or "",
 
                     "about_user": row[3] or "",
 
@@ -5773,7 +5773,7 @@ class SemanticMemory:
 
             r2 = cursor.fetchone()
 
-            dname = r2[0] if r2 and r2[0] else (clean_email.split("@")[0] if clean_email else "Commander")
+            dname = (r2[0] or "").strip() if r2 and r2[0] else ""
 
             return {
 
@@ -5781,7 +5781,7 @@ class SemanticMemory:
 
                 "display_name": dname,
 
-                "location": "Kuala Lumpur",
+                "location": "",
 
                 "about_user": "",
 
@@ -5797,7 +5797,7 @@ class SemanticMemory:
 
             print(f"[MemoryCore get_user_profile Error]: {e}")
 
-            return {"email": clean_email, "display_name": "Commander", "location": "Kuala Lumpur", "about_user": "", "custom_instructions": "", "interests": ""}
+            return {"email": clean_email, "display_name": "", "location": "", "about_user": "", "custom_instructions": "", "interests": ""}
 
         finally:
 
@@ -5823,7 +5823,7 @@ class SemanticMemory:
 
             dname = (data.get("display_name") or "").strip()
 
-            loc = (data.get("location") or "Kuala Lumpur").strip()
+            loc = (data.get("location") or "").strip()
 
             about = (data.get("about_user") or "").strip()
 

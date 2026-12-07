@@ -661,7 +661,7 @@ class SupervisorHub:
             agent = AutonomousComputerUseAgent(
                 gui_control=getattr(self.llm, "gui_control", None),
                 spatial=getattr(self.llm, "spatial", None),
-                model_mgr=getattr(self.llm, "model_manager", None),
+                model_mgr=getattr(self.llm, "model_mgr", None) or getattr(self.llm, "model_manager", None),
                 chrome_mgr=getattr(self.llm, "chrome_mgr", None),
                 memory=getattr(self.llm, "memory", None)
             )
@@ -678,6 +678,8 @@ class SupervisorHub:
             or getattr(self.llm, "pending_chrome_profile", None) is not None
             or getattr(self.llm, "pending_clarification", None) is not None
             or getattr(self.llm, "pending_confirmation", None) is not None
+            or getattr(self.llm, "pending_ubuntu_offload", None) is not None
+            or getattr(self.llm, "pending_ubuntu_approval", None) is not None
         )
 
         # PREACT DETERMINISTIC ACTION MACRO FAST-PATH (<5ms)
@@ -686,6 +688,8 @@ class SupervisorHub:
             "run_learned_skill", "lookup_entity", "web_search", "deep_research",
             "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory",
             "recall_memory", "document_rag", "close_app", "confirm_app_launch",
+            "ubuntu_offload", "ubuntu_offload_proposal", "ubuntu_task_control",
+            "ubuntu_approval", "schedule_ubuntu_task",
         }
         if not has_pending_followup and len(sub_steps) == 1 and hasattr(self.llm, "memory") and hasattr(self.llm.memory, "get_action_macro"):
             cached_macro = self.llm.memory.get_action_macro(scoped_trigger) or self.llm.memory.get_action_macro(intent_signature)

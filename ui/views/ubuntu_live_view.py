@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import Qt, QUrl
-from PyQt6.QtGui import QColor, QPixmap
+from PyQt6.QtGui import QAction, QColor, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -40,19 +41,85 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.remote_task_client import OffloadJobRecord
+from core.remote_task_client import JobStatus, OffloadJobRecord
 from ui.services.remote_node_controller import RemoteNodeController
 from ui.tokens import FONT_DISPLAY, FONT_MONO, get_palette, get_shared_qss
 
 
+def build_novnc_view_only_js(view_only: bool) -> str:
+    """
+    Returns deterministic JavaScript that toggles noVNC View-Only live WITHOUT reloading
+    vnc.html (so VNC password prompts never re-appear), backed by a DOM input shield that
+    always keeps #noVNC_credentials_dlg and #noVNC_control_bar_anchor interactive.
+    """
+    flag = "true" if view_only else "false"
+    return f"""
+(function() {{
+  try {{
+    var vo = {flag};
+    if (window.UI && window.UI.rfb) {{
+      window.UI.rfb.viewOnly = vo;
+    }}
+    var cb = document.getElementById('noVNC_setting_view_only');
+    if (cb && cb.checked !== vo) {{
+      cb.checked = vo;
+      cb.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }}
+    var shield = document.getElementById('libra-view-only-shield');
+    if (vo) {{
+      if (!shield) {{
+        shield = document.createElement('div');
+        shield.id = 'libra-view-only-shield';
+        shield.style.cssText = 'position:fixed;inset:0;z-index:50;background:transparent;cursor:default;pointer-events:auto;';
+        shield.addEventListener('mousedown', function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
+        shield.addEventListener('keydown', function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
+        var host = document.getElementById('noVNC_screen') || document.body;
+        if (host) host.appendChild(shield);
+      }}
+      shield.style.display = 'block';
+      ['noVNC_credentials_dlg', 'noVNC_connect_dlg', 'noVNC_control_bar_anchor'].forEach(function(id) {{
+        var el = document.getElementById(id);
+        if (el) {{
+          el.style.zIndex = '99999';
+          el.style.pointerEvents = 'auto';
+        }}
+      }});
+    }} else if (shield) {{
+      shield.style.display = 'none';
+    }}
+  }} catch (e) {{}}
+}})();
+""".strip()
+
+
+def apply_novnc_view_only_js(web_view: Any, view_only: bool) -> bool:
+    """Executes live View-Only JS inside a QWebEngineView without calling setUrl()."""
+    if web_view is None:
+        return False
+    js = build_novnc_view_only_js(view_only)
+    setattr(web_view, "_last_view_only_js", js)
+    setattr(web_view, "_view_only_state", bool(view_only))
+    if hasattr(web_view, "page"):
+        try:
+            pg = web_view.page()
+            if pg is not None and hasattr(pg, "runJavaScript"):
+                pg.runJavaScript(js)
+                return True
+        except Exception:
+            return False
+    return False
+
+
 class UbuntuPopOutWindow(QMainWindow):
-    """Dedicated resizable second-monitor viewer window for Ubuntu Live."""
+    """Dedicated resizable second-monitor viewer window for Ubuntu Live (zero-reload View-Only)."""
 
     def __init__(self, controller: RemoteNodeController, web_engine_cls: Any = None, theme: str = "dark", parent=None):
         super().__init__(parent)
         self.controller = controller
         self._web_engine_cls = web_engine_cls
         self.theme = theme
+        self._view_only = False
+        self._loaded_origin: Optional[str] = None
         self.setWindowTitle("Ubuntu Live — Project Libra (Second Monitor)")
         self.resize(1180, 740)
         self.setStyleSheet(get_shared_qss(theme))
@@ -69,8 +136,13 @@ class UbuntuPopOutWindow(QMainWindow):
         bar.addWidget(self.info_label)
         bar.addStretch()
 
+        self.view_only_btn = QPushButton("View-Only: Off")
+        self.view_only_btn.setCheckable(True)
+        self.view_only_btn.toggled.connect(self.set_view_only)
+        bar.addWidget(self.view_only_btn)
+
         self.refresh_btn = QPushButton("Reconnect")
-        self.refresh_btn.clicked.connect(self.reload_stream)
+        self.refresh_btn.clicked.connect(lambda: self.reload_stream(force=True))
         bar.addWidget(self.refresh_btn)
 
         self.fs_btn = QPushButton("Fullscreen")
@@ -91,6 +163,11 @@ class UbuntuPopOutWindow(QMainWindow):
                     pg = wv.page()
                     if pg is not None and hasattr(pg, "setBackgroundColor"):
                         pg.setBackgroundColor(QColor("#141210"))
+                if hasattr(wv, "loadFinished"):
+                    try:
+                        wv.loadFinished.connect(lambda _ok: apply_novnc_view_only_js(self.web_view, self._view_only))
+                    except Exception:
+                        pass
                 self.web_view = wv
                 layout.addWidget(self.web_view, stretch=1)
             except Exception:
@@ -100,13 +177,34 @@ class UbuntuPopOutWindow(QMainWindow):
             layout.addWidget(self.canvas_label, stretch=1)
             self.controller.frame_received.connect(self.update_snapshot_frame)
 
-        self.reload_stream()
+        self.reload_stream(force=False)
 
-    def reload_stream(self, view_only: bool = False):
+    def _current_origin_key(self) -> str:
+        cfg = self.controller.get_config()
+        return f"{cfg.get('scheme', 'http')}://{cfg.get('host', '')}:{cfg.get('novnc_port', 6080)}"
+
+    def set_view_only(self, view_only: bool):
+        """Toggles View-Only live via JS without calling setUrl() or prompting for VNC password again."""
+        self._view_only = bool(view_only)
+        if self.view_only_btn.isChecked() != self._view_only:
+            self.view_only_btn.blockSignals(True)
+            self.view_only_btn.setChecked(self._view_only)
+            self.view_only_btn.blockSignals(False)
+        self.view_only_btn.setText("View-Only: On" if self._view_only else "View-Only: Off")
+        apply_novnc_view_only_js(self.web_view, self._view_only)
+
+    def reload_stream(self, view_only: Optional[bool] = None, *, force: bool = False):
+        if view_only is not None:
+            self._view_only = bool(view_only)
+            self.view_only_btn.setText("View-Only: On" if self._view_only else "View-Only: Off")
         if self.web_view is not None and hasattr(self.web_view, "setUrl"):
-            url = self.controller.get_novnc_url(view_only=view_only)
-            if url:
-                self.web_view.setUrl(QUrl(url))
+            origin = self._current_origin_key()
+            if force or self._loaded_origin != origin:
+                url = self.controller.get_novnc_url(view_only=False)
+                if url:
+                    self._loaded_origin = origin
+                    self.web_view.setUrl(QUrl(url))
+            apply_novnc_view_only_js(self.web_view, self._view_only)
         else:
             self.controller.request_snapshot()
 
@@ -137,6 +235,7 @@ class UbuntuLiveView(QWidget):
     PAGE_SETUP = 0
     PAGE_OFFLINE = 1
     PAGE_LIVE = 2
+    OFFLINE_STRIKE_THRESHOLD = 3
 
     def __init__(
         self,
@@ -156,6 +255,9 @@ class UbuntuLiveView(QWidget):
         self._last_pixmap: Optional[QPixmap] = None
         self._popout_window: Optional[UbuntuPopOutWindow] = None
         self._setup_forced = False
+        self._loaded_novnc_origin: Optional[str] = None
+        self._offline_strikes: int = 0
+        self._pending_approval: Optional[Dict[str, Any]] = None
 
         self._init_ui()
         self._connect_signals()
@@ -177,7 +279,7 @@ class UbuntuLiveView(QWidget):
     def _init_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 16)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
         # 1. Header Row
         header = QHBoxLayout()
@@ -205,17 +307,130 @@ class UbuntuLiveView(QWidget):
 
         root.addLayout(header)
 
-        # 2. Control Toolbar
+        # 2. Autonomous Task Command Bar (Primary General-Purpose Offload CTA — F24)
+        cmd_frame = QFrame()
+        cmd_frame.setProperty("card", True)
+        cmd_outer = QVBoxLayout(cmd_frame)
+        cmd_outer.setContentsMargins(12, 10, 12, 10)
+        cmd_outer.setSpacing(8)
+
+        cmd_row = QHBoxLayout()
+        cmd_row.setSpacing(8)
+
+        self.task_input = QLineEdit()
+        self.task_input.setPlaceholderText(
+            "Tell Libra what to do on Ubuntu (e.g. open Discord and type hi, go to WhatsApp and reply okay to my mom)..."
+        )
+        self.task_input.returnPressed.connect(self._on_run_autonomous_task)
+        cmd_row.addWidget(self.task_input, stretch=1)
+
+        self.pause_after_step_chk = QCheckBox("Pause after step")
+        self.pause_after_step_chk.setToolTip("Automatically pause after each autonomous step so you can inspect or steer")
+        cmd_row.addWidget(self.pause_after_step_chk)
+
+        self.run_task_btn = QPushButton("Run on Ubuntu")
+        self.run_task_btn.setObjectName("primary")
+        self.run_task_btn.clicked.connect(self._on_run_autonomous_task)
+        cmd_row.addWidget(self.run_task_btn)
+        cmd_outer.addLayout(cmd_row)
+
+        # Live Task Controls Row (Pause / Pause After Step / Resume + Steering / Take Over / Stop)
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(6)
+
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setToolTip("Immediately pause active Ubuntu automation and release all inputs")
+        self.pause_btn.clicked.connect(self._on_pause_immediate)
+        ctrl_row.addWidget(self.pause_btn)
+
+        self.pause_step_btn = QPushButton("Pause After Step")
+        self.pause_step_btn.setToolTip("Finish the current action step, then pause cleanly")
+        self.pause_step_btn.clicked.connect(self._on_pause_after_step)
+        ctrl_row.addWidget(self.pause_step_btn)
+
+        self.steer_input = QLineEdit()
+        self.steer_input.setPlaceholderText("Optional steering note when resuming...")
+        self.steer_input.returnPressed.connect(self._on_resume_task)
+        ctrl_row.addWidget(self.steer_input, stretch=1)
+
+        self.resume_btn = QPushButton("Resume")
+        self.resume_btn.clicked.connect(self._on_resume_task)
+        ctrl_row.addWidget(self.resume_btn)
+
+        self.takeover_btn = QPushButton("Take Over")
+        self.takeover_btn.setCheckable(True)
+        self.takeover_btn.setToolTip("Pause Libra and take manual mouse/keyboard control inside Ubuntu Live")
+        self.takeover_btn.toggled.connect(self._on_takeover_toggled)
+        ctrl_row.addWidget(self.takeover_btn)
+
+        self.stop_task_btn = QPushButton("Stop")
+        self.stop_task_btn.setObjectName("danger")
+        self.stop_task_btn.setToolTip("Stop all active Ubuntu tasks and release all held inputs")
+        self.stop_task_btn.clicked.connect(self._on_stop_task)
+        ctrl_row.addWidget(self.stop_task_btn)
+        cmd_outer.addLayout(ctrl_row)
+
+        root.addWidget(cmd_frame)
+
+        # 2b. Inline Approval Banner (hidden until an Amber/Red step requests approval)
+        self.approval_banner = QFrame()
+        self.approval_banner.setObjectName("UbuntuApprovalBanner")
+        ap_row = QHBoxLayout(self.approval_banner)
+        ap_row.setContentsMargins(14, 10, 14, 10)
+        ap_row.setSpacing(10)
+
+        self.approval_tier_lbl = QLabel("APPROVAL REQUIRED")
+        self.approval_tier_lbl.setProperty("role", "mono")
+        ap_row.addWidget(self.approval_tier_lbl)
+
+        self.approval_preview_lbl = QLabel("")
+        self.approval_preview_lbl.setWordWrap(True)
+        ap_row.addWidget(self.approval_preview_lbl, stretch=1)
+
+        self.approve_btn = QPushButton("Approve")
+        self.approve_btn.setObjectName("primary")
+        self.approve_btn.clicked.connect(lambda: self._on_resolve_approval(True))
+        ap_row.addWidget(self.approve_btn)
+
+        self.reject_btn = QPushButton("Reject")
+        self.reject_btn.setObjectName("danger")
+        self.reject_btn.clicked.connect(lambda: self._on_resolve_approval(False))
+        ap_row.addWidget(self.reject_btn)
+
+        self.approval_banner.hide()
+        root.addWidget(self.approval_banner)
+
+        # 2c. Secondary Viewer & Quick Actions Toolbar
         toolbar_frame = QFrame()
         toolbar_frame.setProperty("card", True)
         tb = QHBoxLayout(toolbar_frame)
-        tb.setContentsMargins(12, 8, 12, 8)
+        tb.setContentsMargins(12, 6, 12, 6)
         tb.setSpacing(8)
 
-        self.launch_chrome_btn = QPushButton("Launch Chrome")
-        self.launch_chrome_btn.setObjectName("primary")
+        # Secondary Quick Actions menu (replaces standalone primary Launch Chrome CTA)
+        self.quick_actions_btn = QPushButton("Quick Actions ▾")
+        quick_menu = QMenu(self)
+        for label, app_id in (
+            ("Open Discord", "discord"),
+            ("Open WhatsApp", "whatsapp"),
+            ("Launch Chrome", "chrome"),
+            ("Open Terminal", "terminal"),
+            ("Open Files", "files"),
+        ):
+            act = QAction(label, quick_menu)
+            if app_id == "chrome":
+                act.triggered.connect(self._on_launch_chrome)
+            else:
+                act.triggered.connect(lambda _chk=False, a=app_id: self.controller.launch_app(a, async_call=True))
+            quick_menu.addAction(act)
+        self.quick_actions_btn.setMenu(quick_menu)
+        tb.addWidget(self.quick_actions_btn)
+
+        # Backward-compatible attribute handle (secondary, non-primary)
+        self.launch_chrome_btn = QPushButton("Chrome")
+        self.launch_chrome_btn.setToolTip("Quickly launch or focus Chrome on Ubuntu")
         self.launch_chrome_btn.clicked.connect(self._on_launch_chrome)
-        tb.addWidget(self.launch_chrome_btn)
+        self.launch_chrome_btn.hide()
 
         self.reconnect_btn = QPushButton("Reconnect")
         self.reconnect_btn.clicked.connect(self._on_reconnect)
@@ -223,7 +438,7 @@ class UbuntuLiveView(QWidget):
 
         self.view_only_btn = QPushButton("View-Only: Off")
         self.view_only_btn.setCheckable(True)
-        self.view_only_btn.setToolTip("Toggle between Interactive remote control and View-Only monitoring")
+        self.view_only_btn.setToolTip("Toggle Interactive vs View-Only live without reloading VNC or re-entering password")
         self.view_only_btn.toggled.connect(self._on_view_only_toggled)
         tb.addWidget(self.view_only_btn)
 
@@ -479,6 +694,11 @@ class UbuntuLiveView(QWidget):
                     if pg is not None and hasattr(pg, "setBackgroundColor"):
                         pg.setBackgroundColor(QColor("#141210"))
                 wv.setStyleSheet("background: #141210; border: none;")
+                if hasattr(wv, "loadFinished"):
+                    try:
+                        wv.loadFinished.connect(lambda _ok: apply_novnc_view_only_js(self.novnc_view, self._view_only))
+                    except Exception:
+                        pass
                 self.novnc_view = wv
                 self.viewer_stack.addWidget(wv)
             except Exception:
@@ -508,7 +728,7 @@ class UbuntuLiveView(QWidget):
         layout.addLayout(offload_head)
 
         self.offload_hint = QLabel(
-            "Tracks tasks routed from your Main PC to Ubuntu. Ready for autonomous remote AI execution & result return."
+            "Tracks autonomous tasks routed from your Main PC to Ubuntu with live step progress, pause/resume, and result return."
         )
         self.offload_hint.setWordWrap(True)
         self.offload_hint.setProperty("role", "muted")
@@ -561,6 +781,10 @@ class UbuntuLiveView(QWidget):
         self.controller.frame_received.connect(self._on_frame_received)
         self.controller.action_recorded.connect(self._on_action_recorded)
         self.controller.jobs_updated.connect(self._render_jobs)
+        self.controller.job_step_updated.connect(self._on_job_step_updated)
+        self.controller.approval_requested.connect(self._on_approval_requested)
+        self.controller.job_completed.connect(self._on_job_completed)
+        self.controller.task_paused_changed.connect(self._on_task_paused_changed)
         self.controller.test_connection_finished.connect(self._on_test_connection_result)
         self.controller.browser_launched.connect(self._on_browser_launched)
 
@@ -579,6 +803,11 @@ class UbuntuLiveView(QWidget):
         self.cmd_box.setStyleSheet(
             f"background: {p['bg_code']}; color: {p['accent']}; border: 1px solid {p['border_default']}; "
             f"border-radius: 8px; padding: 10px 12px; font-family: {FONT_MONO}; font-size: 12px;"
+        )
+        self.approval_banner.setStyleSheet(
+            f"QFrame#UbuntuApprovalBanner {{ background: {p['warn_soft']}; border: 1px solid {p['warn']}; "
+            f"border-radius: 9px; }}"
+            f"QFrame#UbuntuApprovalBanner QLabel {{ background: transparent; border: none; color: {p['text_primary']}; }}"
         )
         self._style_status_badge(self.controller.get_last_status())
 
@@ -698,14 +927,23 @@ class UbuntuLiveView(QWidget):
             return {"ok": False, "error": str(exc)}
 
     # ------------------------------------------------------------------
-    # Live Viewer Controls & Slots
+    # Live Viewer Controls & Slots (F23 Zero-Reload View-Only + 3-Strike Debounce)
     # ------------------------------------------------------------------
 
-    def _load_novnc_if_needed(self):
+    def _current_novnc_origin(self) -> str:
+        cfg = self.controller.get_config()
+        return f"{cfg.get('scheme', 'http')}://{cfg.get('host', '')}:{cfg.get('novnc_port', 6080)}"
+
+    def _load_novnc_if_needed(self, *, force: bool = False):
         if self._display_mode == "novnc" and self.novnc_view is not None and hasattr(self.novnc_view, "setUrl"):
-            url = self.controller.get_novnc_url(view_only=self._view_only)
-            if url:
-                self.novnc_view.setUrl(QUrl(url))
+            origin = self._current_novnc_origin()
+            if force or self._loaded_novnc_origin != origin:
+                # Always load stable base URL (view_only=False) so View-Only toggle never changes URL / reloads vnc.html
+                url = self.controller.get_novnc_url(view_only=False)
+                if url:
+                    self._loaded_novnc_origin = origin
+                    self.novnc_view.setUrl(QUrl(url))
+            apply_novnc_view_only_js(self.novnc_view, self._view_only)
 
     def _on_status_updated(self, status: Dict[str, Any]):
         self._style_status_badge(status)
@@ -727,15 +965,26 @@ class UbuntuLiveView(QWidget):
             return
 
         if not status.get("configured"):
+            self._offline_strikes = 0
             self.stage_stack.setCurrentIndex(self.PAGE_SETUP)
         elif status.get("online"):
+            self._offline_strikes = 0
             was_live = self.stage_stack.currentIndex() == self.PAGE_LIVE
             self.stage_stack.setCurrentIndex(self.PAGE_LIVE)
             if not was_live:
-                self._load_novnc_if_needed()
+                self._load_novnc_if_needed(force=False)
                 if self._display_mode == "snapshot":
                     self.controller.request_snapshot()
         else:
+            was_live = self.stage_stack.currentIndex() == self.PAGE_LIVE
+            if was_live:
+                self._offline_strikes += 1
+                if self._offline_strikes < self.OFFLINE_STRIKE_THRESHOLD:
+                    # Debounce transient Tailscale/network blips so live VNC session is NOT torn down
+                    self.snapshot_meta_label.setText(
+                        f"Reconnecting to Ubuntu node ({self._offline_strikes}/{self.OFFLINE_STRIKE_THRESHOLD})..."
+                    )
+                    return
             self.offline_title.setText(f"{status.get('label') or 'Ubuntu Executor'} Is Offline")
             detail = status.get("error") or status.get("status_copy") or "Could not connect to Ubuntu node."
             self.offline_detail.setText(str(detail))
@@ -746,6 +995,7 @@ class UbuntuLiveView(QWidget):
             return
         pm = QPixmap()
         if pm.loadFromData(raw_bytes):
+            self._offline_strikes = 0
             self._last_pixmap = pm
             self._render_scaled_snapshot()
             ts = datetime.now().strftime("%H:%M:%S")
@@ -782,6 +1032,105 @@ class UbuntuLiveView(QWidget):
         self.controller.set_active_view(False)
         super().closeEvent(event)
 
+    # ------------------------------------------------------------------
+    # Autonomous Task Command Bar & Live Task Control Slots (F24)
+    # ------------------------------------------------------------------
+
+    def _on_run_autonomous_task(self):
+        goal = self.task_input.text().strip()
+        if not goal:
+            return
+        pause_after = bool(self.pause_after_step_chk.isChecked())
+        self.task_input.clear()
+        self.snapshot_meta_label.setText(f"Dispatching to Ubuntu: {goal[:90]}")
+        self.controller.submit_autonomous_task(
+            goal,
+            pause_after_step=pause_after,
+            async_call=True,
+        )
+
+    def _on_pause_immediate(self):
+        self.controller.pause_task(after_current_step=False)
+        self.snapshot_meta_label.setText("Ubuntu automation paused immediately.")
+
+    def _on_pause_after_step(self):
+        self.controller.pause_task(after_current_step=True)
+        self.snapshot_meta_label.setText("Will pause cleanly after the current Ubuntu step finishes.")
+
+    def _on_resume_task(self):
+        steer = self.steer_input.text().strip() or None
+        self.steer_input.clear()
+        if self.takeover_btn.isChecked():
+            self.takeover_btn.blockSignals(True)
+            self.takeover_btn.setChecked(False)
+            self.takeover_btn.setText("Take Over")
+            self.takeover_btn.blockSignals(False)
+        self.controller.resume_task(instruction=steer)
+        self.snapshot_meta_label.setText(
+            f"Resumed Ubuntu task with note: {steer}" if steer else "Resumed Ubuntu task."
+        )
+
+    def _on_takeover_toggled(self, active: bool):
+        self.takeover_btn.setText("Hand Back" if active else "Take Over")
+        if active and self._view_only:
+            # Automatically exit View-Only (via zero-reload JS!) so owner can interact directly
+            self.view_only_btn.setChecked(False)
+        self.controller.takeover_task(active=bool(active))
+        self.snapshot_meta_label.setText(
+            "Manual Takeover active — Ubuntu automation paused and inputs released."
+            if active
+            else "Handed control back to Libra."
+        )
+
+    def _on_stop_task(self):
+        self.approval_banner.hide()
+        self._pending_approval = None
+        if self.takeover_btn.isChecked():
+            self.takeover_btn.blockSignals(True)
+            self.takeover_btn.setChecked(False)
+            self.takeover_btn.setText("Take Over")
+            self.takeover_btn.blockSignals(False)
+        self.controller.emergency_stop()
+        self.snapshot_meta_label.setText("Stopped active Ubuntu tasks and released all inputs.")
+
+    def _on_approval_requested(self, req: Dict[str, Any]):
+        self._pending_approval = dict(req)
+        tier = str(req.get("tier") or "amber").upper()
+        preview = str(req.get("preview") or req.get("reason") or "Confirm Ubuntu action")
+        self.approval_tier_lbl.setText(f"{tier} APPROVAL")
+        self.approval_preview_lbl.setText(preview)
+        self.approval_banner.show()
+
+    def _on_resolve_approval(self, approved: bool):
+        req = self._pending_approval
+        self._pending_approval = None
+        self.approval_banner.hide()
+        if not req:
+            return
+        self.controller.approve_task(
+            str(req.get("job_id") or ""),
+            str(req.get("approval_id") or ""),
+            approved,
+        )
+
+    def _on_job_step_updated(self, _job_id: str, step_rec: Dict[str, Any]):
+        thought = str(step_rec.get("thought") or step_rec.get("summary") or step_rec.get("action") or "")
+        if thought:
+            self.snapshot_meta_label.setText(f"Step {step_rec.get('step', '?')}: {thought[:120]}")
+
+    def _on_job_completed(self, outcome: Dict[str, Any]):
+        self.approval_banner.hide()
+        self._pending_approval = None
+        summary = str(outcome.get("summary") or outcome.get("status") or "Task finished.")
+        self.snapshot_meta_label.setText(f"Ubuntu task finished: {summary[:120]}")
+
+    def _on_task_paused_changed(self, paused: bool):
+        self.pause_btn.setText("Paused" if paused else "Pause")
+
+    # ------------------------------------------------------------------
+    # Viewer Toolbar Handlers (Zero-Reload View-Only & Single-Load Pop-Out)
+    # ------------------------------------------------------------------
+
     def _on_launch_chrome(self):
         self.controller.launch_chrome(async_call=True)
 
@@ -795,17 +1144,22 @@ class UbuntuLiveView(QWidget):
 
     def _on_reconnect(self):
         self._setup_forced = False
+        self._offline_strikes = 0
         self.controller.refresh_status()
-        self._load_novnc_if_needed()
+        self._load_novnc_if_needed(force=True)
         if self._display_mode == "snapshot":
             self.controller.request_snapshot()
 
     def _on_view_only_toggled(self, checked: bool):
+        """
+        F23 Zero-Reload View-Only: toggles noVNC viewOnly live via JS + DOM input shield
+        WITHOUT calling setUrl() so the VNC session never drops or re-prompts for a password!
+        """
         self._view_only = bool(checked)
         self.view_only_btn.setText("View-Only: On" if checked else "View-Only: Off")
-        self._load_novnc_if_needed()
+        apply_novnc_view_only_js(self.novnc_view, self._view_only)
         if self._popout_window is not None and self._popout_window.isVisible():
-            self._popout_window.reload_stream(view_only=self._view_only)
+            self._popout_window.set_view_only(self._view_only)
 
     def _on_toggle_display_mode(self):
         if self._display_mode == "novnc":
@@ -818,9 +1172,9 @@ class UbuntuLiveView(QWidget):
             self.mode_toggle_btn.setText("Mode: Live noVNC")
             self.viewer_stack.setCurrentIndex(1)
             self.controller.set_snapshot_mode(False)
-            self._load_novnc_if_needed()
+            # Preserves existing noVNC session if already loaded for same origin (force=False)
+            self._load_novnc_if_needed(force=False)
         else:
-            # Stay in snapshot stream when QWebEngineView is unavailable
             self._display_mode = "snapshot"
             self.mode_toggle_btn.setText("Mode: Snapshot Stream")
             self.snapshot_meta_label.setText("Embedded WebEngine not installed — using native JPEG snapshot stream.")
@@ -833,7 +1187,10 @@ class UbuntuLiveView(QWidget):
                 theme=self.theme,
                 parent=None,
             )
-        self._popout_window.reload_stream(view_only=self._view_only)
+            self._popout_window.set_view_only(self._view_only)
+        else:
+            self._popout_window.set_view_only(self._view_only)
+            self._popout_window.reload_stream(force=False)
         self._popout_window.show()
         self._popout_window.raise_()
         self._popout_window.activateWindow()
@@ -914,7 +1271,7 @@ class UbuntuLiveView(QWidget):
         p = get_palette(self.theme)
         self.offload_count_lbl.setText(f"{len(jobs)} jobs")
         if not jobs:
-            empty = QLabel("No active Ubuntu offload jobs. Heavy tasks sent to Ubuntu will track progress & results here.")
+            empty = QLabel("No active Ubuntu offload jobs. Enter a goal above or ask Libra to run a task on Ubuntu.")
             empty.setWordWrap(True)
             empty.setProperty("role", "muted")
             self.jobs_layout.addWidget(empty)
@@ -922,9 +1279,19 @@ class UbuntuLiveView(QWidget):
             status_palette = {
                 "completed": p["ok"],
                 "running": p["accent"],
+                "paused": p["warn"],
+                "waiting_approval": p["warn"],
+                "user_takeover": p["info"],
                 "queued": p["info"],
                 "failed": p["danger"],
                 "cancelled": p["text_dim"],
+            }
+            active_states = {
+                JobStatus.QUEUED.value,
+                JobStatus.RUNNING.value,
+                JobStatus.PAUSED.value,
+                JobStatus.WAITING_APPROVAL.value,
+                JobStatus.USER_TAKEOVER.value,
             }
             for rec in jobs[:15]:
                 st = str(rec.status).lower()
@@ -945,16 +1312,36 @@ class UbuntuLiveView(QWidget):
                 t_lbl = QLabel(rec.title)
                 t_lbl.setWordWrap(True)
                 t_lbl.setStyleSheet(f"color: {p['text_primary']}; font-weight: 600; font-size: 12px;")
-                s_lbl = QLabel(st.upper())
+                s_lbl = QLabel(st.replace("_", " ").upper())
                 s_lbl.setStyleSheet(f"color: {c}; font-family: {FONT_MONO}; font-size: 10px; font-weight: 700;")
                 top.addWidget(t_lbl, stretch=1)
                 top.addWidget(s_lbl, alignment=Qt.AlignmentFlag.AlignTop)
                 cl.addLayout(top)
 
-                detail_txt = rec.error or rec.summary or f"Target: {rec.target_node}"
+                step_txt = f"Step {rec.current_step}/{rec.max_steps} · " if rec.current_step else ""
+                detail_txt = f"{step_txt}{rec.error or rec.summary or f'Target: {rec.target_node}'}"
                 d_lbl = QLabel(detail_txt)
                 d_lbl.setWordWrap(True)
                 d_lbl.setStyleSheet(f"color: {p['text_muted']}; font-size: 11px;")
                 cl.addWidget(d_lbl)
+
+                if st in active_states:
+                    mini_row = QHBoxLayout()
+                    mini_row.setSpacing(4)
+                    jid = rec.id
+                    if st in (JobStatus.PAUSED.value, JobStatus.USER_TAKEOVER.value):
+                        b_res = QPushButton("Resume")
+                        b_res.clicked.connect(lambda _c=False, j=jid: self.controller.resume_task(j))
+                        mini_row.addWidget(b_res)
+                    else:
+                        b_pas = QPushButton("Pause")
+                        b_pas.clicked.connect(lambda _c=False, j=jid: self.controller.pause_task(j, after_current_step=False))
+                        mini_row.addWidget(b_pas)
+                    b_stp = QPushButton("Stop")
+                    b_stp.clicked.connect(lambda _c=False, j=jid: self.controller.cancel_job(j))
+                    mini_row.addWidget(b_stp)
+                    mini_row.addStretch()
+                    cl.addLayout(mini_row)
+
                 self.jobs_layout.addWidget(card)
         self.jobs_layout.addStretch()

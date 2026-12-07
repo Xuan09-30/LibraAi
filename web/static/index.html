@@ -138,18 +138,18 @@
           <h1 id="welcome-heading" class="empty-heading">What shall we explore?</h1>
           <p id="welcome-subtitle" class="empty-subtitle">Ask Libra a question, share a document or image, or test how well it reasons on local hardware.</p>
 
-          <div class="starter-grid">
-            <button class="starter-card" type="button" data-prompt="Explain how local-first AI models keep my private notes off cloud servers, in three crisp points.">
-              <span class="starter-kicker">Architecture</span>
-              <span class="starter-title">How local-first AI protects privacy</span>
+          <div id="starter-grid" class="starter-grid">
+            <button class="starter-card" type="button" data-prompt="Help me debug an issue step by step — ask me for the error message and relevant code first.">
+              <span class="starter-kicker">Debugging</span>
+              <span class="starter-title">Walk through a tricky bug step by step</span>
             </button>
-            <button class="starter-card" type="button" data-prompt="Write a clean, well-typed Python function to deduplicate JSONL logs while preserving order.">
-              <span class="starter-kicker">Code Craft</span>
-              <span class="starter-title">Deduplicate JSONL logs in Python</span>
+            <button class="starter-card" type="button" data-prompt="Summarize a document or set of notes I paste into three concise takeaways and open questions.">
+              <span class="starter-kicker">Synthesis</span>
+              <span class="starter-title">Distill notes or a file into takeaways</span>
             </button>
-            <button class="starter-card" type="button" data-prompt="Give me a concise 4-day itinerary for Kyoto focused on quiet gardens, coffee shops, and craft studios.">
-              <span class="starter-kicker">Thinking</span>
-              <span class="starter-title">Plan a quiet 4-day Kyoto itinerary</span>
+            <button class="starter-card" type="button" data-prompt="Compare two technical or design approaches objectively with pros, cons, and edge cases.">
+              <span class="starter-kicker">Reasoning</span>
+              <span class="starter-title">Compare two approaches with tradeoffs</span>
             </button>
           </div>
         </section>
@@ -494,6 +494,10 @@
             <div class="field-group">
               <label for="prof-about" class="field-label">About you</label>
               <textarea id="prof-about" class="text-area" placeholder="Context Libra should keep in mind..."></textarea>
+            </div>
+            <div class="field-group">
+              <label for="prof-interests" class="field-label">Interests (optional)</label>
+              <input id="prof-interests" class="text-input" type="text" placeholder="Leave blank unless you want Libra to reference specific topics">
             </div>
             <div class="field-group">
               <label for="prof-instructions" class="field-label">Custom instructions</label>

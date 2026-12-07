@@ -24,11 +24,15 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 try:
@@ -191,6 +195,64 @@ class BrowserLaunchRequest(BaseModel):
         if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
             raise ValueError("Browser launch URL must start with http:// or https://")
         return cleaned
+
+
+class AppLaunchRequest(BaseModel):
+    app: str = Field(..., min_length=1, max_length=120)
+    args: List[str] = Field(default_factory=list)
+    url: Optional[str] = Field(None, max_length=2048)
+    focus_if_running: bool = Field(True)
+
+    @field_validator("url")
+    @classmethod
+    def validate_app_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise ValueError("App launch URL must start with http:// or https://")
+        return cleaned
+
+
+class ClipboardSetRequest(BaseModel):
+    text: str = Field(..., max_length=65536)
+
+
+class ShellExecRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=2000)
+    cwd: Optional[str] = Field(None, max_length=512)
+    timeout_sec: float = Field(15.0, ge=0.5, le=60.0)
+
+
+class TaskSubmitRequest(BaseModel):
+    job_id: Optional[str] = Field(None, max_length=100)
+    title: str = Field("Untitled Task", max_length=200)
+    goal: str = Field("", max_length=2000)
+    kind: str = Field("autonomous_gui", max_length=64)
+    payload: Dict[str, Any] = Field(default_factory=dict)
+    max_steps: int = Field(20, ge=1, le=100)
+    pause_after_step: bool = Field(False)
+
+
+class TaskPauseRequest(BaseModel):
+    after_current_step: bool = Field(False)
+    reason: str = Field("", max_length=400)
+
+
+class TaskResumeRequest(BaseModel):
+    instruction: Optional[str] = Field(None, max_length=1000)
+
+
+class TaskTakeoverRequest(BaseModel):
+    active: bool = Field(True)
+    handoff_note: str = Field("", max_length=400)
+
+
+class TaskApproveRequest(BaseModel):
+    approval_id: str = Field(..., min_length=1, max_length=120)
+    approved: bool = Field(...)
 
 
 # ---------------------------------------------------------------------------
@@ -627,13 +689,338 @@ class ExecutorBackend:
             "cdp_port": port,
         }
 
+    # ------------------------------------------------------------------
+    # Protocol v2: General OS Windows, App Launcher, Clipboard & Shell
+    # ------------------------------------------------------------------
+
+    _SHELL_BLOCKLIST_PATTERNS = (
+        r"\brm\s+-[^\s]*r[^\s]*f[^\s]*\s+/(?:\s|$)",
+        r"\bmkfs\b",
+        r"\bdd\s+if=",
+        r"\b(?:shutdown|reboot|poweroff|halt)\b",
+        r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+        r"\bchmod\s+-R\s+777\s+/(?:\s|$)",
+        r">\s*/dev/sd[a-z]",
+    )
+
+    _FRIENDLY_APP_MAP: Dict[str, List[str]] = {
+        "chrome": ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"],
+        "browser": ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "firefox"],
+        "firefox": ["firefox"],
+        "discord": ["discord", "discord-canary"],
+        "whatsapp": ["whatsapp-for-linux", "whatsapp-desktop"],
+        "spotify": ["spotify"],
+        "vscode": ["code"],
+        "code": ["code"],
+        "terminal": ["xfce4-terminal", "gnome-terminal", "konsole", "xterm"],
+        "files": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+    }
+
+    _WEB_APP_FALLBACK_URLS: Dict[str, str] = {
+        "whatsapp": "https://web.whatsapp.com",
+        "discord": "https://discord.com/app",
+        "spotify": "https://open.spotify.com",
+        "gmail": "https://mail.google.com",
+        "youtube": "https://www.youtube.com",
+    }
+
+    def list_windows(self) -> List[Dict[str, Any]]:
+        """Lists open X11 desktop windows with PID, wm_class, title, and active flag."""
+        active_title = self.get_active_window_title()
+        windows: List[Dict[str, Any]] = []
+        if self.has_wmctrl():
+            try:
+                out = subprocess.check_output(
+                    ["wmctrl", "-lpGx"],
+                    env=self._x11_env(),
+                    text=True,
+                    timeout=3.0,
+                )
+                for line in out.splitlines():
+                    parts = line.split(None, 8)
+                    if len(parts) < 9:
+                        continue
+                    wid, desk, pid_s, _x, _y, _w, _h, wm_cls, title = parts
+                    windows.append({
+                        "id": wid,
+                        "desktop": int(desk) if desk.lstrip("-").isdigit() else 0,
+                        "pid": int(pid_s) if pid_s.isdigit() else 0,
+                        "wm_class": wm_cls,
+                        "title": title.strip(),
+                        "active": bool(active_title and title.strip() == active_title),
+                    })
+                return windows
+            except Exception:
+                pass
+        if active_title:
+            windows.append({
+                "id": "0x0",
+                "desktop": 0,
+                "pid": 0,
+                "wm_class": "",
+                "title": active_title,
+                "active": True,
+            })
+        return windows
+
+    def list_installed_apps(self) -> List[Dict[str, Any]]:
+        """Discovers installed GUI applications from .desktop entries and PATH binaries."""
+        apps: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        desktop_dirs = [
+            "/usr/share/applications",
+            os.path.expanduser("~/.local/share/applications"),
+        ]
+        for d in desktop_dirs:
+            if not os.path.isdir(d):
+                continue
+            try:
+                for fname in sorted(os.listdir(d)):
+                    if not fname.endswith(".desktop"):
+                        continue
+                    fpath = os.path.join(d, fname)
+                    name = ""
+                    exec_cmd = ""
+                    no_display = False
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                            for raw in f:
+                                line = raw.strip()
+                                if line.startswith("Name=") and not name:
+                                    name = line.split("=", 1)[1].strip()
+                                elif line.startswith("Exec=") and not exec_cmd:
+                                    exec_cmd = re.sub(r"\s+%[fFuUdDnNickvm]", "", line.split("=", 1)[1]).strip()
+                                elif line.lower() == "nodisplay=true":
+                                    no_display = True
+                    except Exception:
+                        continue
+                    if no_display or not name or not exec_cmd:
+                        continue
+                    app_id = fname[:-8].lower()
+                    if app_id in seen_ids:
+                        continue
+                    seen_ids.add(app_id)
+                    apps.append({"id": app_id, "name": name, "exec": exec_cmd, "source": "desktop"})
+            except Exception:
+                pass
+
+        for friendly, bins in self._FRIENDLY_APP_MAP.items():
+            if friendly in seen_ids:
+                continue
+            for b in bins:
+                resolved = shutil.which(b)
+                if resolved:
+                    seen_ids.add(friendly)
+                    apps.append({"id": friendly, "name": friendly.title(), "exec": resolved, "source": "path"})
+                    break
+        return apps[:250]
+
+    def launch_app(
+        self,
+        app: str,
+        *,
+        args: Optional[List[str]] = None,
+        url: Optional[str] = None,
+        focus_if_running: bool = True,
+    ) -> Dict[str, Any]:
+        """Launches or focuses any installed Linux GUI application or web app cleanly (no shell=True)."""
+        clean = str(app or "").strip()
+        if not clean or any(ch in clean for ch in (";", "|", "&", "`", "$", "\n", "\r")):
+            raise ValueError(f"Unsafe or empty application name: {app!r}")
+        low = clean.lower()
+
+        # 1. Focus existing window if already running
+        if focus_if_running:
+            for win in self.list_windows():
+                w_title = str(win.get("title") or "")
+                w_cls = str(win.get("wm_class") or "")
+                if low in w_title.lower() or low in w_cls.lower():
+                    self.focus_window(w_title or clean)
+                    return {
+                        "status": "success",
+                        "already_running": True,
+                        "pid": win.get("pid", 0),
+                        "app": clean,
+                        "window_title": w_title,
+                    }
+
+        # 2. Browser special-case (keeps CDP debug port)
+        if low in ("chrome", "chromium", "google-chrome", "browser"):
+            res = self.launch_browser(url=url)
+            res.setdefault("app", clean)
+            res.setdefault("window_title", "Chrome")
+            return res
+
+        # 3. Resolve binary from friendly map, PATH, or web-app fallback
+        resolved_bin: Optional[str] = None
+        for cand in self._FRIENDLY_APP_MAP.get(low, [clean, low]):
+            found = shutil.which(cand)
+            if found:
+                resolved_bin = found
+                break
+
+        if not resolved_bin:
+            web_url = url or self._WEB_APP_FALLBACK_URLS.get(low)
+            if web_url:
+                res = self.launch_browser(url=web_url)
+                res["app"] = clean
+                res["fallback_web_app"] = web_url
+                res.setdefault("window_title", clean.title())
+                return res
+            raise RuntimeError(f"Application '{clean}' is not installed on this Ubuntu node.")
+
+        cmd = [resolved_bin] + [str(a) for a in (args or [])]
+        if url:
+            cmd.append(str(url))
+        proc = subprocess.Popen(
+            cmd,
+            env=self._x11_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        time.sleep(0.4)
+        return {
+            "status": "success",
+            "already_running": False,
+            "pid": proc.pid,
+            "app": clean,
+            "window_title": self.get_active_window_title() or clean.title(),
+        }
+
+    def get_clipboard(self) -> str:
+        """Reads X11 clipboard text via xclip/xsel with in-memory fallback."""
+        if shutil.which("xclip"):
+            try:
+                return subprocess.check_output(
+                    ["xclip", "-selection", "clipboard", "-o"],
+                    env=self._x11_env(),
+                    text=True,
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        if shutil.which("xsel"):
+            try:
+                return subprocess.check_output(
+                    ["xsel", "--clipboard", "--output"],
+                    env=self._x11_env(),
+                    text=True,
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        return str(getattr(self, "_clipboard_fallback", ""))
+
+    def set_clipboard(self, text: str) -> int:
+        """Writes Unicode text to X11 clipboard via xclip/xsel with in-memory fallback."""
+        val = str(text or "")
+        self._clipboard_fallback = val
+        if shutil.which("xclip"):
+            try:
+                subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-i"],
+                    input=val,
+                    env=self._x11_env(),
+                    text=True,
+                    check=True,
+                    timeout=2.0,
+                )
+                return len(val)
+            except Exception:
+                pass
+        if shutil.which("xsel"):
+            try:
+                subprocess.run(
+                    ["xsel", "--clipboard", "--input"],
+                    input=val,
+                    env=self._x11_env(),
+                    text=True,
+                    check=True,
+                    timeout=2.0,
+                )
+                return len(val)
+            except Exception:
+                pass
+        return len(val)
+
+    def release_all_inputs(self) -> Dict[str, Any]:
+        """Releases any held modifier keys or mouse buttons cleanly on pause/takeover/stop."""
+        if self.has_xdotool():
+            for key_sym in ("Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R", "Super_L"):
+                try:
+                    subprocess.run(["xdotool", "keyup", key_sym], env=self._x11_env(), timeout=1.0, check=False)
+                except Exception:
+                    pass
+            for btn in ("1", "2", "3"):
+                try:
+                    subprocess.run(["xdotool", "mouseup", btn], env=self._x11_env(), timeout=1.0, check=False)
+                except Exception:
+                    pass
+        else:
+            pg = self._get_pyautogui()
+            if pg is not None:
+                for k in ("ctrl", "shift", "alt"):
+                    try:
+                        pg.keyUp(k)
+                    except Exception:
+                        pass
+        return {"status": "success"}
+
+    def exec_shell(self, command: str, *, cwd: Optional[str] = None, timeout_sec: float = 15.0) -> Dict[str, Any]:
+        """Executes a bounded shell command when EXECUTOR_ALLOW_SHELL=1, enforcing blocklist & audit log."""
+        cmd_str = str(command or "").strip()
+        for pat in self._SHELL_BLOCKLIST_PATTERNS:
+            if re.search(pat, cmd_str, flags=re.IGNORECASE):
+                raise PermissionError(f"Blocked destructive shell command matching safety policy.")
+
+        max_bytes = 65536
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            ["/bin/bash", "-lc", cmd_str],
+            cwd=cwd or None,
+            env=self._x11_env(),
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_sec),
+        )
+        stdout = (proc.stdout or "")[:max_bytes]
+        stderr = (proc.stderr or "")[:max_bytes]
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+        try:
+            log_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "executor_shell_audit.jsonl"), "a", encoding="utf-8") as af:
+                af.write(json.dumps({
+                    "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "command": cmd_str[:500],
+                    "cwd": cwd or "",
+                    "returncode": proc.returncode,
+                    "elapsed_ms": elapsed_ms,
+                }) + "\n")
+        except Exception:
+            pass
+
+        return {
+            "status": "success" if proc.returncode == 0 else "error",
+            "returncode": proc.returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "elapsed_ms": elapsed_ms,
+        }
+
     def get_capabilities(self) -> Dict[str, Any]:
-        """Returns structured node capabilities for Desktop GUI and RemoteTaskClient."""
+        """Returns structured node capabilities (Protocol v2) for Desktop GUI and RemoteTaskClient."""
         w, h = self.get_screen_size()
         browser = self.get_browser_status()
+        shell_enabled = os.environ.get("EXECUTOR_ALLOW_SHELL", "0").strip() == "1"
+        targets = ["gui_automation", "browser_cdp", "app_control", "clipboard", "task_lifecycle"]
+        if shell_enabled:
+            targets.append("shell_exec")
         return {
-            "node_version": "1.1.0",
-            "protocol_version": 1,
+            "node_version": "2.0.0",
+            "protocol_version": 2,
             "display": self.display,
             "screen_size": [w, h],
             "gui_control": True,
@@ -647,12 +1034,16 @@ class ExecutorBackend:
             "input_backends": {
                 "xdotool": self.has_xdotool(),
                 "wmctrl": self.has_wmctrl(),
+                "xclip": shutil.which("xclip") is not None,
+                "xsel": shutil.which("xsel") is not None,
                 "mss": MSS_AVAILABLE,
                 "pillow": PIL_AVAILABLE,
             },
             "ollama_installed": shutil.which("ollama") is not None,
+            "shell_exec_enabled": shell_enabled,
+            "pause_gate_supported": True,
             "task_offload_ready": True,
-            "supported_targets": ["gui_automation", "browser_cdp"],
+            "supported_targets": targets,
         }
 
     @staticmethod
@@ -762,10 +1153,26 @@ def create_app(
 
     app = FastAPI(
         title="Project Libra Remote Executor Node",
-        version="1.0.0",
+        version="2.0.0",
         docs_url=None,
         redoc_url=None,
     )
+
+    # Thread-safe Task Registry for Protocol v2 lifecycle & cooperative pause gating
+    task_lock = threading.RLock()
+    tasks_store: Dict[str, Dict[str, Any]] = {}
+    task_order: List[str] = []
+    PAUSED_GATE_STATES = frozenset({"paused", "user_takeover", "waiting_approval", "cancelled"})
+
+    def _utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _record_task_event(job: Dict[str, Any], event_type: str, detail: Dict[str, Any]) -> None:
+        ev = {"type": event_type, "timestamp": _utc_now(), **detail}
+        job.setdefault("events", []).append(ev)
+        if len(job["events"]) > 200:
+            job["events"] = job["events"][-200:]
+        job["updated_at"] = ev["timestamp"]
 
     def require_auth(
         authorization: Optional[str] = Header(None),
@@ -785,12 +1192,33 @@ def create_app(
         if not provided or not hmac.compare_digest(provided, expected_token.strip()):
             raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing executor token.")
 
+    def check_job_gate(
+        x_libra_job_id: Optional[str] = Header(None, alias="X-Libra-Job-Id"),
+    ) -> Optional[str]:
+        """Cooperative pause gate: blocks mutating input when the caller's job is paused/takeover/cancelled."""
+        jid = (x_libra_job_id or "").strip()
+        if not jid:
+            return None
+        with task_lock:
+            job = tasks_store.get(jid)
+            if job is not None and job.get("status") in PAUSED_GATE_STATES:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "detail": "job_paused_or_takeover",
+                        "job_id": jid,
+                        "status": job.get("status"),
+                    },
+                )
+        return jid
+
     @app.get("/health", dependencies=[Depends(require_auth)])
     def health() -> Dict[str, Any]:
         w, h = exec_backend.get_screen_size()
         browser = exec_backend.get_browser_status()
         return {
             "status": "ok",
+            "protocol_version": 2,
             "display": exec_backend.display,
             "screen_size": [w, h],
             "mss_available": MSS_AVAILABLE,
@@ -855,14 +1283,14 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Screenshot failed: {e}")
 
-    @app.post("/move", dependencies=[Depends(require_auth)])
+    @app.post("/move", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def move(req: MoveRequest) -> Dict[str, Any]:
         try:
             return exec_backend.move(req.x, req.y, duration=req.duration)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/click", dependencies=[Depends(require_auth)])
+    @app.post("/click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def click(req: ClickRequest) -> Dict[str, Any]:
         try:
             return exec_backend.click(
@@ -875,35 +1303,35 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/scroll", dependencies=[Depends(require_auth)])
+    @app.post("/scroll", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def scroll(req: ScrollRequest) -> Dict[str, Any]:
         try:
             return exec_backend.scroll(req.clicks, x=req.x, y=req.y)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/press", dependencies=[Depends(require_auth)])
+    @app.post("/press", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def press(req: PressRequest) -> Dict[str, Any]:
         try:
             return exec_backend.press_key(req.key)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/hotkey", dependencies=[Depends(require_auth)])
+    @app.post("/hotkey", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def hotkey(req: HotkeyRequest) -> Dict[str, Any]:
         try:
             return exec_backend.hotkey(req.keys)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/type", dependencies=[Depends(require_auth)])
+    @app.post("/type", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def type_text(req: TypeRequest) -> Dict[str, Any]:
         try:
             return exec_backend.type_text(req.text, interval=req.interval)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/focus_window", dependencies=[Depends(require_auth)])
+    @app.post("/focus_window", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def focus_window(req: FocusWindowRequest) -> Dict[str, Any]:
         try:
             focused = exec_backend.focus_window(req.title)
@@ -911,7 +1339,7 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/browser/launch", dependencies=[Depends(require_auth)])
+    @app.post("/browser/launch", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def launch_browser(req: BrowserLaunchRequest) -> Dict[str, Any]:
         try:
             return exec_backend.launch_browser(url=req.url, cdp_port=req.cdp_port)
@@ -929,6 +1357,229 @@ def create_app(
     @app.get("/system", dependencies=[Depends(require_auth)])
     def system_info() -> Dict[str, Any]:
         return exec_backend.get_system_info()
+
+    # ------------------------------------------------------------------
+    # Protocol v2: General OS, App, Clipboard, Input Release & Shell
+    # ------------------------------------------------------------------
+
+    @app.get("/windows", dependencies=[Depends(require_auth)])
+    def list_windows() -> Dict[str, Any]:
+        return {"windows": exec_backend.list_windows()}
+
+    @app.get("/apps/installed", dependencies=[Depends(require_auth)])
+    def list_installed_apps() -> Dict[str, Any]:
+        return {"apps": exec_backend.list_installed_apps()}
+
+    @app.post("/apps/launch", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def launch_app(req: AppLaunchRequest) -> Dict[str, Any]:
+        try:
+            return exec_backend.launch_app(
+                req.app,
+                args=req.args,
+                url=req.url,
+                focus_if_running=req.focus_if_running,
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get("/clipboard", dependencies=[Depends(require_auth)])
+    def get_clipboard() -> Dict[str, Any]:
+        return {"text": exec_backend.get_clipboard()}
+
+    @app.post("/clipboard", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def set_clipboard(req: ClipboardSetRequest) -> Dict[str, Any]:
+        length = exec_backend.set_clipboard(req.text)
+        return {"status": "success", "length": length}
+
+    @app.post("/input/release_all", dependencies=[Depends(require_auth)])
+    def release_all_inputs() -> Dict[str, Any]:
+        return exec_backend.release_all_inputs()
+
+    @app.post("/shell/exec", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def exec_shell(req: ShellExecRequest) -> Dict[str, Any]:
+        if os.environ.get("EXECUTOR_ALLOW_SHELL", "0").strip() != "1":
+            raise HTTPException(
+                status_code=403,
+                detail="Shell execution is disabled on this Ubuntu node (set EXECUTOR_ALLOW_SHELL=1 to opt in).",
+            )
+        try:
+            return exec_backend.exec_shell(req.command, cwd=req.cwd, timeout_sec=req.timeout_sec)
+        except PermissionError as pe:
+            raise HTTPException(status_code=403, detail=str(pe))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    # ------------------------------------------------------------------
+    # Protocol v2: Task Lifecycle, Pause/Resume/Takeover/Approve & SSE
+    # ------------------------------------------------------------------
+
+    @app.post("/tasks/submit", dependencies=[Depends(require_auth)])
+    def submit_task(req: TaskSubmitRequest) -> Dict[str, Any]:
+        now = _utc_now()
+        jid = (req.job_id or "").strip() or f"job_{uuid.uuid4().hex[:10]}"
+        job: Dict[str, Any] = {
+            "id": jid,
+            "job_id": jid,
+            "title": req.title,
+            "goal": req.goal or req.title,
+            "kind": req.kind,
+            "payload": dict(req.payload or {}),
+            "status": "running",
+            "steps": [],
+            "current_step": 0,
+            "max_steps": int(req.max_steps),
+            "pause_after_step": bool(req.pause_after_step),
+            "pending_approval": None,
+            "steering_instructions": [],
+            "summary": f"Accepted task: {req.title}",
+            "result_artifacts": [],
+            "error": "",
+            "created_at": now,
+            "updated_at": now,
+            "events": [],
+        }
+        _record_task_event(job, "submitted", {"status": "running", "title": req.title})
+        with task_lock:
+            tasks_store[jid] = job
+            if jid not in task_order:
+                task_order.append(jid)
+            while len(task_order) > 100:
+                old = task_order.pop(0)
+                tasks_store.pop(old, None)
+        return dict(job)
+
+    @app.get("/tasks", dependencies=[Depends(require_auth)])
+    def list_tasks() -> Dict[str, Any]:
+        with task_lock:
+            items = [dict(tasks_store[jid]) for jid in reversed(task_order) if jid in tasks_store]
+        return {"tasks": items}
+
+    @app.post("/tasks/emergency_stop", dependencies=[Depends(require_auth)])
+    def emergency_stop_tasks() -> Dict[str, Any]:
+        cancelled: List[str] = []
+        with task_lock:
+            for jid, job in tasks_store.items():
+                if job.get("status") not in ("completed", "failed", "cancelled"):
+                    job["status"] = "cancelled"
+                    job["pending_approval"] = None
+                    job["summary"] = "Cancelled by emergency stop."
+                    _record_task_event(job, "emergency_stop", {"status": "cancelled"})
+                    cancelled.append(jid)
+        exec_backend.release_all_inputs()
+        return {"status": "stopped", "cancelled_ids": cancelled}
+
+    @app.get("/tasks/{job_id}", dependencies=[Depends(require_auth)])
+    def get_task(job_id: str) -> Dict[str, Any]:
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            return dict(job)
+
+    @app.get("/tasks/{job_id}/events", dependencies=[Depends(require_auth)])
+    def stream_task_events(job_id: str):
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            snapshot_events = list(job.get("events") or [])
+            snapshot_status = str(job.get("status") or "running")
+
+        def _event_iter():
+            for ev in snapshot_events:
+                yield f"data: {json.dumps(ev)}\n\n"
+            yield f"data: {json.dumps({'type': 'snapshot', 'job_id': job_id, 'status': snapshot_status})}\n\n"
+
+        return StreamingResponse(_event_iter(), media_type="text/event-stream")
+
+    @app.post("/tasks/{job_id}/pause", dependencies=[Depends(require_auth)])
+    def pause_task(job_id: str, req: TaskPauseRequest = TaskPauseRequest()) -> Dict[str, Any]:
+        should_release = False
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return dict(job)
+            job["pause_after_step"] = bool(req.after_current_step)
+            if not req.after_current_step or job["status"] != "running":
+                job["status"] = "paused"
+                should_release = True
+            job["summary"] = req.reason or ("Will pause after the current step completes." if req.after_current_step and not should_release else "Paused.")
+            _record_task_event(job, "paused", {"status": job["status"], "after_current_step": req.after_current_step, "reason": req.reason})
+            out = dict(job)
+        if should_release:
+            exec_backend.release_all_inputs()
+        return out
+
+    @app.post("/tasks/{job_id}/resume", dependencies=[Depends(require_auth)])
+    def resume_task(job_id: str, req: TaskResumeRequest = TaskResumeRequest()) -> Dict[str, Any]:
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return dict(job)
+            job["status"] = "running"
+            job["pause_after_step"] = False
+            job["pending_approval"] = None
+            if req.instruction:
+                job.setdefault("steering_instructions", []).append(req.instruction)
+                job["summary"] = f"Resumed with instruction: {req.instruction}"
+            else:
+                job["summary"] = "Resumed."
+            _record_task_event(job, "resumed", {"status": "running", "instruction": req.instruction})
+            return dict(job)
+
+    @app.post("/tasks/{job_id}/takeover", dependencies=[Depends(require_auth)])
+    def takeover_task(job_id: str, req: TaskTakeoverRequest = TaskTakeoverRequest()) -> Dict[str, Any]:
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return dict(job)
+            if req.active:
+                job["status"] = "user_takeover"
+                job["summary"] = req.handoff_note or "User took manual control."
+            else:
+                job["status"] = "running"
+                job["summary"] = req.handoff_note or "Manual control handed back to Libra."
+            _record_task_event(job, "takeover", {"status": job["status"], "active": req.active, "handoff_note": req.handoff_note})
+            out = dict(job)
+        if req.active:
+            exec_backend.release_all_inputs()
+        return out
+
+    @app.post("/tasks/{job_id}/approve", dependencies=[Depends(require_auth)])
+    def approve_task(job_id: str, req: TaskApproveRequest) -> Dict[str, Any]:
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return dict(job)
+            job["pending_approval"] = None
+            job["status"] = "running" if req.approved else "paused"
+            job["summary"] = f"Approval {req.approval_id} {'approved' if req.approved else 'rejected'}."
+            _record_task_event(job, "approval_resolved", {"approval_id": req.approval_id, "approved": req.approved, "status": job["status"]})
+            return dict(job)
+
+    @app.post("/tasks/{job_id}/cancel", dependencies=[Depends(require_auth)])
+    def cancel_task(job_id: str) -> Dict[str, Any]:
+        with task_lock:
+            job = tasks_store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Task not found.")
+            job["status"] = "cancelled"
+            job["pending_approval"] = None
+            job["summary"] = "Cancelled."
+            _record_task_event(job, "cancelled", {"status": "cancelled"})
+            out = dict(job)
+        exec_backend.release_all_inputs()
+        return out
 
     return app
 

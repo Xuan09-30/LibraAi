@@ -163,6 +163,11 @@ class LocalLLM:
         self.pending_confirmation = None
         self.pending_clarification: Optional[Dict[str, Any]] = None
         self.pending_app_launch_confirmation: Optional[Dict[str, Any]] = None
+        self.pending_ubuntu_offload: Optional[Dict[str, Any]] = None
+        self.pending_ubuntu_approval: Optional[Dict[str, Any]] = None
+        self.remote_task_client: Optional[Any] = None
+        self.ubuntu_autonomous_runner: Optional[Any] = None
+        self.ubuntu_offload_callback: Optional[Any] = None
         self.chrome_mgr = ChromeProfileManager()
         self.vram_governor = get_vram_governor()
         self._gaming_abort_event = threading.Event()
@@ -196,6 +201,401 @@ class LocalLLM:
         }
         # Non-blocking model residency warm-up with 15m keep-alive (skipped in gaming/pre-game)
         threading.Thread(target=self._warmup_model, daemon=True).start()
+
+    def set_remote_task_client(
+        self,
+        client: Any,
+        runner: Any = None,
+        submit_callback: Optional[Any] = None,
+    ) -> None:
+        """Binds the shared Desktop owner RemoteTaskClient and UbuntuAutonomousAgent runner."""
+        self.remote_task_client = client
+        if runner is not None:
+            self.ubuntu_autonomous_runner = runner
+        if submit_callback is not None:
+            self.ubuntu_offload_callback = submit_callback
+
+    def _is_ubuntu_offload_available(self, client_scope: str) -> bool:
+        """Returns True ONLY on Owner Desktop when an Ubuntu node or runner is configured."""
+        if client_scope != "local_desktop":
+            return False
+        if self.remote_task_client is not None and hasattr(self.remote_task_client, "is_configured"):
+            try:
+                if self.remote_task_client.is_configured():
+                    return True
+            except Exception:
+                pass
+        if self.ubuntu_autonomous_runner is not None:
+            return True
+        return bool(getattr(self.gui_control, "is_remote", False))
+
+    def _get_active_ubuntu_job_id(self) -> Optional[str]:
+        if self.ubuntu_autonomous_runner is not None and hasattr(self.ubuntu_autonomous_runner, "get_active_job_id"):
+            jid = self.ubuntu_autonomous_runner.get_active_job_id()
+            if jid:
+                return jid
+        if self.remote_task_client is not None and hasattr(self.remote_task_client, "get_active_job"):
+            rec = self.remote_task_client.get_active_job()
+            if rec is not None:
+                return rec.id
+        return None
+
+    def _dispatch_ubuntu_offload(
+        self,
+        goal: str,
+        *,
+        dry_run: bool = False,
+        pause_after_step: bool = False,
+        pre_approval_grant: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Dispatches an autonomous goal to the configured Ubuntu runner / controller / task client."""
+        clean_goal = str(goal or "").strip()
+        session_id = getattr(self, "active_session_id", "default") or "default"
+        if dry_run:
+            return {
+                "action": "ubuntu_offload",
+                "status": "dry_run",
+                "goal": clean_goal,
+                "target": "ubuntu_remote",
+                "voice_response": f"Prepared to run on your Ubuntu server: {clean_goal}",
+            }
+
+        if not self._is_ubuntu_offload_available("local_desktop"):
+            return {
+                "action": "ubuntu_offload",
+                "status": "unconfigured",
+                "goal": clean_goal,
+                "voice_response": "Your Ubuntu server isn't connected yet. Open the Ubuntu Live tab to enter its IP and token first.",
+            }
+
+        # Preferred path: Desktop RemoteNodeController async callback (keeps Ubuntu Live UI & queue in sync)
+        if callable(self.ubuntu_offload_callback):
+            try:
+                res = self.ubuntu_offload_callback(
+                    clean_goal,
+                    pause_after_step=pause_after_step,
+                    source_session_id=session_id,
+                    pre_approval_grant=pre_approval_grant,
+                )
+                jid = res.get("job_id") if isinstance(res, dict) else (getattr(res, "id", None) or "")
+                return {
+                    "action": "ubuntu_offload",
+                    "status": "submitted",
+                    "job_id": jid,
+                    "goal": clean_goal,
+                    "target": "ubuntu_remote",
+                    "voice_response": f"On it — I've started running that on your Ubuntu server: {clean_goal}. You can watch live in Ubuntu Live or say 'pause' anytime.",
+                }
+            except Exception as exc:
+                return {
+                    "action": "ubuntu_offload",
+                    "status": "error",
+                    "goal": clean_goal,
+                    "error": str(exc),
+                    "voice_response": f"Couldn't start the Ubuntu task: {exc}",
+                }
+
+        # Direct task_client + optional autonomous runner path
+        job_id = f"job_{int(time.time() * 1000)}"
+        if self.remote_task_client is not None:
+            rec = self.remote_task_client.create_job(
+                title=clean_goal[:90],
+                goal=clean_goal,
+                kind="autonomous_gui",
+                pause_after_step=pause_after_step,
+                source_session_id=session_id,
+            )
+            job_id = rec.id
+
+        if self.ubuntu_autonomous_runner is not None:
+            def _run_bg():
+                self.ubuntu_autonomous_runner.run_goal(
+                    job_id,
+                    clean_goal,
+                    pause_after_step=pause_after_step,
+                    pre_approval_grant=pre_approval_grant,
+                    on_approval_callback=lambda req: setattr(self, "pending_ubuntu_approval", {**req, "created_at": time.time()}),
+                )
+
+            threading.Thread(target=_run_bg, daemon=True, name=f"UbuntuGoal-{job_id}").start()
+
+        return {
+            "action": "ubuntu_offload",
+            "status": "submitted",
+            "job_id": job_id,
+            "goal": clean_goal,
+            "target": "ubuntu_remote",
+            "voice_response": f"On it — I've started that on your Ubuntu server: {clean_goal}. Say 'pause', 'pause after this step', or 'stop' anytime.",
+        }
+
+    def _handle_ubuntu_conversation_flow(
+        self,
+        prompt: str,
+        *,
+        dry_run: bool = False,
+        client_scope: str = "local_desktop",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Owner-only (`local_desktop`) conversational Ubuntu offload, proactive proposal,
+        scheduled Ubuntu tasks, and mid-task voice/text controls (F21 / F22).
+        Strictly blocked on remote_web / guest scopes (F5 invariance).
+        """
+        raw = (prompt or "").strip()
+        p_low = raw.lower().rstrip(".?!")
+        if not raw:
+            return None
+
+        # F5 Invariance: Never allow web/guest clients to trigger or inspect Ubuntu server controls
+        if client_scope != "local_desktop":
+            if re.search(r"\b(?:ubuntu\s+(?:server|node|live)|on\s+(?:my\s+)?ubuntu|remote\s+executor)\b", p_low):
+                return self._sandbox_blocked_response("ubuntu_offload", client_scope=client_scope)
+            return None
+
+        # 1. Resolve pending Ubuntu approval prompt via chat/voice ("yes"/"approve" vs "no"/"reject")
+        if self.pending_ubuntu_approval is not None:
+            pending_apr = self.pending_ubuntu_approval
+            age_sec = time.time() - float(pending_apr.get("created_at", 0.0) or 0.0)
+            if age_sec > 300.0:
+                self.pending_ubuntu_approval = None
+            else:
+                jid = str(pending_apr.get("job_id") or "")
+                aid = str(pending_apr.get("approval_id") or "")
+                if re.match(r"^(?:yes|yeah|yep|approve|approved|confirm|send\s+it|go\s+ahead|do\s+it)$", p_low):
+                    self.pending_ubuntu_approval = None
+                    if not dry_run:
+                        if self.ubuntu_autonomous_runner and hasattr(self.ubuntu_autonomous_runner, "approve"):
+                            self.ubuntu_autonomous_runner.approve(jid, aid, True)
+                        elif self.remote_task_client and hasattr(self.remote_task_client, "approve_task"):
+                            self.remote_task_client.approve_task(jid, aid, True)
+                    return {
+                        "action": "ubuntu_approval",
+                        "status": "approved",
+                        "job_id": jid,
+                        "approval_id": aid,
+                        "voice_response": "Approved — continuing your Ubuntu task.",
+                    }
+                if re.match(r"^(?:no|nope|nah|reject|deny|cancel|don'?t\s+send|stop)$", p_low):
+                    self.pending_ubuntu_approval = None
+                    if not dry_run:
+                        if self.ubuntu_autonomous_runner and hasattr(self.ubuntu_autonomous_runner, "approve"):
+                            self.ubuntu_autonomous_runner.approve(jid, aid, False)
+                        elif self.remote_task_client and hasattr(self.remote_task_client, "approve_task"):
+                            self.remote_task_client.approve_task(jid, aid, False)
+                    return {
+                        "action": "ubuntu_approval",
+                        "status": "rejected",
+                        "job_id": jid,
+                        "approval_id": aid,
+                        "voice_response": "Rejected that step and paused the Ubuntu task for your instructions.",
+                    }
+
+        # 2. Resolve pending proactive Ubuntu offload proposal (TTL 120s)
+        if self.pending_ubuntu_offload is not None:
+            pending_off = self.pending_ubuntu_offload
+            age_sec = time.time() - float(pending_off.get("created_at", 0.0) or 0.0)
+            self.pending_ubuntu_offload = None
+            if age_sec <= 120.0:
+                saved_goal = str(pending_off.get("goal") or "").strip()
+                if re.match(r"^(?:yes|yeah|yep|yup|sure|ok|okay|do\s+it|go\s+ahead|ubuntu|on\s+ubuntu|run\s+(?:it\s+)?on\s+ubuntu|use\s+ubuntu)$", p_low):
+                    res = self._dispatch_ubuntu_offload(saved_goal, dry_run=dry_run)
+                    if not dry_run:
+                        self._record_turn(prompt, res.get("voice_response", ""))
+                    return res
+                if re.match(r"^(?:no|nope|nah|cancel|never\s*mind|abort|stop)$", p_low):
+                    msg = "Okay, I cancelled that Ubuntu task."
+                    if not dry_run:
+                        self._record_turn(prompt, msg)
+                    return {"action": "ubuntu_offload", "status": "cancelled", "goal": saved_goal, "voice_response": msg}
+                if re.match(r"^(?:local|locally|here|on\s+this\s+pc|on\s+my\s+pc|main\s+pc|no,?\s*local(?:ly)?)$", p_low):
+                    return {"_continue_local_prompt": saved_goal}
+
+        # 3. Mid-task voice/text controls when an active Ubuntu job exists
+        active_jid = self._get_active_ubuntu_job_id()
+        if active_jid:
+            if re.search(r"\bpause\s+after\s+(?:this|the\s+current)\s+step\b", p_low):
+                if not dry_run:
+                    if self.ubuntu_autonomous_runner:
+                        self.ubuntu_autonomous_runner.pause(active_jid, after_current_step=True)
+                    elif self.remote_task_client:
+                        self.remote_task_client.pause_task(active_jid, after_current_step=True)
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "pause_after_step",
+                    "job_id": active_jid,
+                    "status": "pause_after_step",
+                    "voice_response": "Got it — I'll pause the Ubuntu task right after this step finishes.",
+                }
+            if re.match(r"^(?:please\s+)?(?:pause(?:\s+(?:the\s+)?(?:ubuntu\s+)?task)?|pause\s+ubuntu|hold\s+on(?:\s+ubuntu)?)$", p_low):
+                if not dry_run:
+                    if self.ubuntu_autonomous_runner:
+                        self.ubuntu_autonomous_runner.pause(active_jid, after_current_step=False)
+                    elif self.remote_task_client:
+                        self.remote_task_client.pause_task(active_jid, after_current_step=False)
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "pause",
+                    "job_id": active_jid,
+                    "status": "paused",
+                    "voice_response": "Paused the Ubuntu task and released all inputs.",
+                }
+            m_res = re.match(r"^(?:please\s+)?(?:resume|continue)(?:\s+(?:the\s+)?(?:ubuntu\s+)?task)?(?:\s+(?:and|with)\s+(.+))?$", raw, re.IGNORECASE)
+            if m_res:
+                steer = (m_res.group(1) or "").strip() or None
+                if not dry_run:
+                    if self.ubuntu_autonomous_runner:
+                        self.ubuntu_autonomous_runner.resume(active_jid, instruction=steer)
+                    elif self.remote_task_client:
+                        self.remote_task_client.resume_task(active_jid, instruction=steer)
+                msg = f"Resuming your Ubuntu task with instruction: {steer}." if steer else "Resuming your Ubuntu task."
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "resume",
+                    "job_id": active_jid,
+                    "instruction": steer,
+                    "status": "running",
+                    "voice_response": msg,
+                }
+            if re.match(r"^(?:i'?ll\s+take\s+over|take\s+over(?:\s+ubuntu)?|manual\s+control|let\s+me\s+take\s+over)$", p_low):
+                if not dry_run:
+                    if self.ubuntu_autonomous_runner:
+                        self.ubuntu_autonomous_runner.takeover(active_jid, active=True)
+                    elif self.remote_task_client:
+                        self.remote_task_client.takeover_task(active_jid, active=True)
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "takeover",
+                    "job_id": active_jid,
+                    "status": "user_takeover",
+                    "voice_response": "Manual takeover enabled — automation is paused and Ubuntu inputs are released.",
+                }
+            if re.match(r"^(?:hand\s+back|you\s+take\s+over|your\s+turn|back\s+to\s+you)$", p_low):
+                if not dry_run:
+                    if self.ubuntu_autonomous_runner:
+                        self.ubuntu_autonomous_runner.takeover(active_jid, active=False)
+                    elif self.remote_task_client:
+                        self.remote_task_client.takeover_task(active_jid, active=False)
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "handback",
+                    "job_id": active_jid,
+                    "status": "running",
+                    "voice_response": "Control handed back — continuing your Ubuntu task.",
+                }
+            if re.match(r"^(?:emergency\s+stop|stop\s+(?:the\s+)?ubuntu(?:\s+task)?|cancel\s+(?:the\s+)?ubuntu(?:\s+task)?)$", p_low):
+                if not dry_run:
+                    if self.ubuntu_autonomous_runner:
+                        self.ubuntu_autonomous_runner.cancel(active_jid)
+                    elif self.remote_task_client:
+                        self.remote_task_client.cancel_task(active_jid)
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "stop",
+                    "job_id": active_jid,
+                    "status": "cancelled",
+                    "voice_response": "Stopped the active Ubuntu task and released all inputs.",
+                }
+
+        # 4. Ubuntu status inquiry
+        if re.match(r"^(?:ubuntu\s+status|what(?:'s|\s+is)\s+ubuntu\s+doing|status\s+of\s+(?:my\s+)?ubuntu\s+task)$", p_low):
+            if active_jid:
+                st = (
+                    self.ubuntu_autonomous_runner.get_job_state(active_jid)
+                    if self.ubuntu_autonomous_runner and hasattr(self.ubuntu_autonomous_runner, "get_job_state")
+                    else None
+                )
+                rec = self.remote_task_client.get_job(active_jid) if self.remote_task_client else None
+                status_txt = (st or {}).get("status") or (rec.status if rec else "running")
+                summary_txt = (st or {}).get("summary") or (rec.summary if rec else "")
+                step_num = (st or {}).get("current_step") or (rec.current_step if rec else 0)
+                return {
+                    "action": "ubuntu_task_control",
+                    "control": "status",
+                    "job_id": active_jid,
+                    "status": status_txt,
+                    "voice_response": f"Ubuntu task ({status_txt}, step {step_num}): {summary_txt or 'working on your goal.'}",
+                }
+            return {
+                "action": "ubuntu_task_control",
+                "control": "status",
+                "status": "idle",
+                "voice_response": "No Ubuntu task is currently running.",
+            }
+
+        # 5. Scheduled tasks targeting Ubuntu server (F22)
+        if hasattr(self.scheduler, "parse_scheduled_task_request"):
+            parsed_sched = self.scheduler.parse_scheduled_task_request(raw)
+            if parsed_sched:
+                sched_res = self.scheduler.add_scheduled_task(
+                    parsed_sched["task"],
+                    parsed_sched["time"],
+                    target_env=parsed_sched.get("target_env", "ubuntu_task"),
+                    payload=parsed_sched.get("payload"),
+                    recurrence=parsed_sched.get("recurrence", ""),
+                    show_toast=True,
+                    dry_run=dry_run,
+                )
+                msg = sched_res.get("message") or f"Scheduled Ubuntu task: {parsed_sched['task']}."
+                if not dry_run:
+                    self._record_turn(prompt, msg)
+                return {
+                    "action": "schedule_ubuntu_task",
+                    "status": "scheduled" if sched_res.get("success") else "error",
+                    "target_env": "ubuntu_task",
+                    "task": parsed_sched["task"],
+                    "time": parsed_sched["time"],
+                    "recurrence": parsed_sched.get("recurrence", ""),
+                    "trigger_epoch": sched_res.get("trigger_epoch"),
+                    "target_time_str": sched_res.get("target_time_str"),
+                    "voice_response": msg,
+                }
+
+        # 6. Explicit Ubuntu offload command ("on my Ubuntu server, open Discord and type hi")
+        explicit_ubuntu_pats = (
+            r"^(?:please\s+)?(?:on|in)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?[,:\s]+(.+)$",
+            r"^(?:please\s+)?(?:run|execute|do)(?:\s+this)?\s+(?:on|in)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?[,:\s]+(.+)$",
+            r"^(.+?)\s+(?:on|in|inside)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)$",
+        )
+        for pat in explicit_ubuntu_pats:
+            m_exp = re.search(pat, raw, re.IGNORECASE)
+            if m_exp:
+                goal_txt = m_exp.group(1).strip().strip(":,-")
+                if len(goal_txt) >= 3:
+                    res = self._dispatch_ubuntu_offload(goal_txt, dry_run=dry_run)
+                    if not dry_run:
+                        self._record_turn(prompt, res.get("voice_response", ""))
+                    return res
+
+        # 7. Proactive offload proposal when Ubuntu IS configured & user asks a multi-step messaging/GUI automation task
+        if self._is_ubuntu_offload_available(client_scope):
+            from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
+
+            is_msg_task = UbuntuAutonomousAgent.parse_messaging_goal(raw) is not None
+            is_multi_gui_task = bool(
+                re.search(
+                    r"\b(?:open|go\s+to|launch)\s+(?:discord|whatsapp|slack|telegram|firefox|vscode|terminal)\b.+\b(?:and|then)\b",
+                    p_low,
+                )
+            )
+            if is_msg_task or is_multi_gui_task:
+                self.pending_ubuntu_offload = {
+                    "goal": raw,
+                    "created_at": time.time(),
+                    "session_id": getattr(self, "active_session_id", "default") or "default",
+                }
+                proposal_msg = (
+                    f"Should I run this inside your Ubuntu server? "
+                    f"Say 'yes' to run \"{raw}\" on Ubuntu, 'local' to run on this PC, or 'cancel'."
+                )
+                if not dry_run:
+                    self._record_turn(prompt, proposal_msg)
+                return {
+                    "action": "ubuntu_offload_proposal",
+                    "status": "awaiting_confirmation",
+                    "goal": raw,
+                    "voice_response": proposal_msg,
+                }
+
+        return None
 
     def _on_gaming_mode_event(self, event: str, payload: Dict[str, Any]):
         """Handles VRAMAutoGovernor transitions; cleanly aborts in-flight GPU inference when a game starts."""
@@ -1267,18 +1667,26 @@ class LocalLLM:
 
         # E. Discord & WhatsApp message sending (Amber tier)
         msg_patterns = [
-            # "send a discord/whatsapp message to <contact> saying <text>"
+            # 0: "send a discord/whatsapp message to <contact> saying <text>"
             r"(?:please\s+)?send\s+(?:a\s+)?(discord|whatsapp)\s+(?:message|dm)\s+to\s+(.+?)\s+(?:saying|that\s+says|with\s+message|:)\s+(.+)$",
-            # "message/dm/text <contact> on discord/whatsapp saying <text>"
+            # 1: "message/dm/text <contact> on discord/whatsapp saying <text>"
             r"(?:please\s+)?(?:message|dm|text|send\s+a\s+message\s+to)\s+(.+?)\s+on\s+(discord|whatsapp)\s+(?:saying|that\s+says|:)\s+(.+)$",
-            # "whatsapp/discord <contact> saying <text>"
+            # 2: "whatsapp/discord <contact> saying <text>"
             r"^(?:please\s+)?(discord|whatsapp)\s+(.+?)\s+(?:saying|:)\s+(.+)$",
+            # 3: "go to/open whatsapp/discord and reply [a message] <text> to [my] <contact>"
+            r"(?:go\s+to|open)\s+(discord|whatsapp)\s+and\s+(?:reply(?:\s+a\s+message)?|send(?:\s+a\s+message)?)\s+['\"]?(.+?)['\"]?\s+to\s+(?:my\s+)?(.+?)[\.\?!]*$",
+            # 4: "reply [a message] <text> to [my] <contact> on whatsapp/discord"
+            r"(?:please\s+)?reply(?:\s+(?:a\s+)?message)?\s+['\"]?(.+?)['\"]?\s+to\s+(?:my\s+)?(.+?)\s+on\s+(discord|whatsapp)[\.\?!]*$",
         ]
         for idx, pat in enumerate(msg_patterns):
             m = re.search(pat, cleaned_query, re.IGNORECASE)
             if m:
                 if idx == 1:
                     contact_raw, platform_raw, body_raw = m.group(1), m.group(2), m.group(3)
+                elif idx == 3:
+                    platform_raw, body_raw, contact_raw = m.group(1), m.group(2), m.group(3)
+                elif idx == 4:
+                    body_raw, contact_raw, platform_raw = m.group(1), m.group(2), m.group(3)
                 else:
                     platform_raw, contact_raw, body_raw = m.group(1), m.group(2), m.group(3)
                 platform = platform_raw.strip().lower()
@@ -1672,6 +2080,18 @@ class LocalLLM:
                     if not dry_run:
                         self._record_turn(prompt, cancel_msg)
                     return self._process_response(plan_res, prompt, dry_run=dry_run)
+
+        # 0.05 Owner-Only Ubuntu Autonomous Offload, Proposal, Scheduling & Task Controls (F21/F22)
+        ubuntu_res = self._handle_ubuntu_conversation_flow(
+            prompt,
+            dry_run=dry_run,
+            client_scope=client_scope,
+        )
+        if ubuntu_res is not None:
+            if "_continue_local_prompt" in ubuntu_res:
+                prompt = str(ubuntu_res["_continue_local_prompt"])
+            else:
+                return self._process_response(ubuntu_res, prompt, dry_run=dry_run)
 
         # 0. Active Chrome Profile Follow-Up Resolution (within continuous window)
         if self.pending_chrome_profile is not None:
@@ -4117,14 +4537,18 @@ class LocalLLM:
         elif is_chitchat:
             chosen_action = "chat"
         else:
+            router_model = self.models.get("router", "qwen3:8b")
+            chat_model = self.models.get("chat", "qwen3:8b")
+            is_gaming = bool(getattr(self, "vram_governor", None) and self.vram_governor.is_gaming_lite_mode())
+            router_keep_alive = "0s" if (is_gaming or router_model != chat_model) else "15m"
             raw_json = self.call_ollama(
-                model=self.models.get("router", "qwen3:8b"),
+                model=router_model,
                 prompt=f'Query: "{cleaned_query}"',
                 system_prompt=system_prompt,
                 as_json=True,
                 timeout=20,
                 include_history=False,
-                keep_alive="0s"
+                keep_alive=router_keep_alive
             )
 
             parsed = extract_valid_json(raw_json)

@@ -338,6 +338,11 @@ class RemoteGUIControlAgent:
         self._session = session or requests.Session()
         self._last_screen_size: Tuple[int, int] = (1280, 720)
         self.on_action_callback: Optional[Callable[[Dict[str, Any]], None]] = on_action_callback
+        self.active_job_id: Optional[str] = None
+
+    def set_active_job_id(self, job_id: Optional[str]) -> None:
+        """Sets or clears the active X-Libra-Job-Id attached to mutating remote calls."""
+        self.active_job_id = str(job_id).strip() if job_id else None
 
     def set_on_action_callback(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         """Attaches or clears the live desktop Activity Feed action telemetry observer."""
@@ -358,11 +363,14 @@ class RemoteGUIControlAgent:
         except Exception:
             pass
 
-    def _headers(self) -> Dict[str, str]:
+    def _headers(self, job_id: Optional[str] = None) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
             headers["X-Executor-Token"] = self._token
+        eff_job = job_id if job_id is not None else self.active_job_id
+        if eff_job:
+            headers["X-Libra-Job-Id"] = str(eff_job)
         return headers
 
     def _request_json(
@@ -371,6 +379,7 @@ class RemoteGUIControlAgent:
         path: str,
         payload: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not self.base_url:
             raise RuntimeError("Remote executor host is not configured.")
@@ -379,7 +388,7 @@ class RemoteGUIControlAgent:
             method=method.upper(),
             url=url,
             json=payload,
-            headers=self._headers(),
+            headers=self._headers(job_id=job_id),
             timeout=timeout or self.timeout_sec,
         )
         if resp.status_code >= 400:
@@ -389,7 +398,9 @@ class RemoteGUIControlAgent:
                 detail = body.get("detail") or str(body)
             except Exception:
                 detail = (resp.text or "")[:200]
-            raise RuntimeError(f"Remote executor HTTP {resp.status_code}: {detail}")
+            err = RuntimeError(f"Remote executor HTTP {resp.status_code}: {detail}")
+            setattr(err, "status_code", resp.status_code)
+            raise err
         return resp.json()
 
     # ------------------------------------------------------------------
@@ -767,6 +778,118 @@ class RemoteGUIControlAgent:
             return self._request_json("GET", f"/browser/status?cdp_port={port}", timeout=3.0)
         except Exception as e:
             return {"running": False, "cdp_port": int(cdp_port or self.cdp_port), "error": str(e)}
+
+    # ------------------------------------------------------------------
+    # Protocol v2: General OS, App, Clipboard, Input Release & Shell
+    # ------------------------------------------------------------------
+
+    def list_windows(self) -> list:
+        try:
+            data = self._request_json("GET", "/windows", timeout=4.0)
+            wins = data.get("windows")
+            return wins if isinstance(wins, list) else []
+        except Exception:
+            return []
+
+    def list_installed_apps(self) -> list:
+        try:
+            data = self._request_json("GET", "/apps/installed", timeout=5.0)
+            apps = data.get("apps")
+            return apps if isinstance(apps, list) else []
+        except Exception:
+            return []
+
+    def launch_app(
+        self,
+        app: str,
+        *,
+        args: Optional[list] = None,
+        url: Optional[str] = None,
+        focus_if_running: bool = True,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        clean_app = str(app or "").strip()
+        if not clean_app:
+            return {"status": "error", "remote": True, "message": "App name is required."}
+        if dry_run:
+            return {
+                "status": "success",
+                "action": "launch_app",
+                "app": clean_app,
+                "dry_run": True,
+                "remote": True,
+                "voice_response": f"Prepared to launch {clean_app} on Ubuntu.",
+            }
+        try:
+            payload: Dict[str, Any] = {
+                "app": clean_app,
+                "args": list(args or []),
+                "focus_if_running": bool(focus_if_running),
+            }
+            if url:
+                payload["url"] = str(url).strip()
+            res = self._request_json("POST", "/apps/launch", payload, timeout=max(self.timeout_sec, 12.0))
+            res["remote"] = True
+            self._emit_action("launch_app", f"Launched/focused '{clean_app}'", res.get("status") != "error")
+            return res
+        except Exception as e:
+            self._emit_action("launch_app", f"Launch '{clean_app}' failed: {e}", False)
+            return {"status": "error", "action": "launch_app", "app": clean_app, "remote": True, "message": str(e)}
+
+    def get_clipboard(self) -> str:
+        try:
+            data = self._request_json("GET", "/clipboard", timeout=3.0)
+            return str(data.get("text") or "")
+        except Exception:
+            return ""
+
+    def set_clipboard(self, text: str) -> Dict[str, Any]:
+        try:
+            res = self._request_json("POST", "/clipboard", {"text": str(text or "")}, timeout=4.0)
+            res["remote"] = True
+            return res
+        except Exception as e:
+            return {"status": "error", "remote": True, "message": str(e)}
+
+    def paste_unicode_text(self, text: str, dry_run: bool = False) -> Dict[str, Any]:
+        """Reliably inputs Unicode/emoji/multiline text via remote clipboard + Ctrl+V."""
+        if dry_run:
+            return {"status": "success", "action": "paste_text", "dry_run": True, "remote": True}
+        clip_res = self.set_clipboard(text)
+        if clip_res.get("status") == "error":
+            return self.type_text(text, dry_run=False)
+        time.sleep(0.06)
+        res = self.hotkey("ctrl", "v", dry_run=False)
+        if res.get("status") == "success":
+            self._emit_action("paste_text", f"Pasted {len(text or '')} chars via clipboard", True)
+        return res
+
+    def release_all_inputs(self) -> Dict[str, Any]:
+        try:
+            res = self._request_json("POST", "/input/release_all", timeout=3.0)
+            res["remote"] = True
+            return res
+        except Exception as e:
+            return {"status": "error", "remote": True, "message": str(e)}
+
+    def exec_shell(
+        self,
+        command: str,
+        *,
+        cwd: Optional[str] = None,
+        timeout_sec: float = 15.0,
+    ) -> Dict[str, Any]:
+        try:
+            payload: Dict[str, Any] = {"command": str(command or ""), "timeout_sec": float(timeout_sec)}
+            if cwd:
+                payload["cwd"] = str(cwd)
+            res = self._request_json("POST", "/shell/exec", payload, timeout=max(self.timeout_sec, timeout_sec + 5.0))
+            res["remote"] = True
+            self._emit_action("shell_exec", f"Ran command: {str(command)[:60]}", res.get("returncode") == 0)
+            return res
+        except Exception as e:
+            self._emit_action("shell_exec", f"Shell exec failed: {e}", False)
+            return {"status": "error", "remote": True, "message": str(e)}
 
 
 def create_gui_control_agent(

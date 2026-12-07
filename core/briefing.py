@@ -19,6 +19,37 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+_CHAT_STREAM_LOCK = threading.Lock()
+_ACTIVE_CHAT_STREAMS = 0
+
+
+def set_chat_stream_active(delta: int) -> int:
+    """Tracks active chat streams (+1 on enter, -1 on exit) to prevent Ollama contention."""
+    global _ACTIVE_CHAT_STREAMS
+    with _CHAT_STREAM_LOCK:
+        _ACTIVE_CHAT_STREAMS = max(0, _ACTIVE_CHAT_STREAMS + int(delta))
+        return _ACTIVE_CHAT_STREAMS
+
+
+def is_chat_stream_active() -> bool:
+    with _CHAT_STREAM_LOCK:
+        return _ACTIVE_CHAT_STREAMS > 0
+
+
+class _ChatStreamGuard:
+    def __enter__(self):
+        set_chat_stream_active(1)
+        return self
+
+    def __exit__(self, *_exc):
+        set_chat_stream_active(-1)
+        return False
+
+
+def mark_chat_stream_active():
+    """Context manager marking an active chat stream for briefing non-contention."""
+    return _ChatStreamGuard()
+
 try:
     from core.scheduler import ReminderEngine
 except ImportError:
@@ -1107,6 +1138,8 @@ class BriefingAndWorkspaces:
 
     def _synthesize_bullets_with_llm(self, telemetry: Dict[str, Any]) -> List[str]:
         """Prompts local Ollama chat model for strictly 3 concise briefing bullets."""
+        if is_chat_stream_active():
+            return []
         try:
             city = str((telemetry.get("weather") or {}).get("city") or DEFAULT_LOC_NAME).strip()
             ollama_host = (

@@ -39,10 +39,13 @@ class ExecutionTarget(str, Enum):
 
 
 class JobStatus(str, Enum):
-    """Canonical lifecycle states for an offload job."""
+    """Canonical lifecycle states for an offload job (Protocol v2)."""
 
     QUEUED = "queued"
     RUNNING = "running"
+    PAUSED = "paused"
+    WAITING_APPROVAL = "waiting_approval"
+    USER_TAKEOVER = "user_takeover"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -76,7 +79,7 @@ def _coerce_status(status: Union[JobStatus, str]) -> str:
 class OffloadJobRecord:
     """
     Serializable record tracking a local or Ubuntu-offloaded AI task.
-    Client for the Ubuntu AI Offload & Capability Contract.
+    Client for the Ubuntu AI Offload & Capability Contract (v2, backward-compatible).
     """
 
     id: str
@@ -90,6 +93,16 @@ class OffloadJobRecord:
     error: str = ""
     target: ExecutionTarget = ExecutionTarget.UBUNTU_REMOTE
     payload: Dict[str, Any] = field(default_factory=dict)
+    # Additive Protocol v2 fields (defaulted for full backward compatibility)
+    goal: str = ""
+    kind: str = "autonomous_gui"
+    steps: List[Dict[str, Any]] = field(default_factory=list)
+    current_step: int = 0
+    max_steps: int = 20
+    pause_after_step: bool = False
+    pending_approval: Optional[Dict[str, Any]] = None
+    source_session_id: str = "default"
+    scheduled_task_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -104,6 +117,15 @@ class OffloadJobRecord:
             "error": self.error,
             "target": self.target.value if isinstance(self.target, ExecutionTarget) else str(self.target),
             "payload": copy.deepcopy(self.payload),
+            "goal": self.goal,
+            "kind": self.kind,
+            "steps": copy.deepcopy(self.steps),
+            "current_step": int(self.current_step),
+            "max_steps": int(self.max_steps),
+            "pause_after_step": bool(self.pause_after_step),
+            "pending_approval": copy.deepcopy(self.pending_approval),
+            "source_session_id": self.source_session_id,
+            "scheduled_task_id": self.scheduled_task_id,
         }
 
     @classmethod
@@ -113,6 +135,8 @@ class OffloadJobRecord:
         now = _utc_now_iso()
         artifacts = data.get("result_artifacts")
         payload = data.get("payload")
+        steps = data.get("steps")
+        pending_app = data.get("pending_approval")
         return cls(
             id=str(data.get("id") or f"job_{uuid.uuid4().hex[:10]}"),
             title=str(data.get("title") or "Untitled Task"),
@@ -125,13 +149,22 @@ class OffloadJobRecord:
             error=str(data.get("error") or ""),
             target=_coerce_target(data.get("target", ExecutionTarget.UBUNTU_REMOTE)),
             payload=copy.deepcopy(payload) if isinstance(payload, dict) else {},
+            goal=str(data.get("goal") or ""),
+            kind=str(data.get("kind") or "autonomous_gui"),
+            steps=copy.deepcopy(steps) if isinstance(steps, list) else [],
+            current_step=int(data.get("current_step", 0) or 0),
+            max_steps=int(data.get("max_steps", 20) or 20),
+            pause_after_step=bool(data.get("pause_after_step", False)),
+            pending_approval=copy.deepcopy(pending_app) if isinstance(pending_app, dict) else None,
+            source_session_id=str(data.get("source_session_id") or "default"),
+            scheduled_task_id=str(data["scheduled_task_id"]) if data.get("scheduled_task_id") is not None else None,
         )
 
 
 class RemoteTaskClient:
     """
     Client & job ledger for communicating with Project Libra's remote Ubuntu execution
-    node (`/health`, `/capabilities`, `/system`, and future `/tasks/*` endpoints).
+    node (`/health`, `/capabilities`, `/system`, `/tasks/*` Protocol v2 endpoints).
     """
 
     def __init__(
@@ -145,11 +178,13 @@ class RemoteTaskClient:
         base_url: Optional[str] = None,
         token: Optional[str] = None,
         timeout: Optional[float] = None,
+        db_path: Optional[str] = None,
     ):
         self._project_root = project_root
         self._session = session or requests.Session()
         self._max_jobs = max(1, int(max_jobs))
         self.on_job_update = on_job_update
+        self._db_path = db_path
 
         self._lock = threading.RLock()
         self._jobs: Dict[str, OffloadJobRecord] = {}
@@ -191,6 +226,67 @@ class RemoteTaskClient:
             self.base_url = str(base_url).strip().rstrip("/")
         if timeout is not None:
             self.timeout_sec = max(0.2, float(timeout))
+        if self._db_path:
+            self._init_sqlite()
+
+    # ------------------------------------------------------------------
+    # Optional SQLite Job Persistence
+    # ------------------------------------------------------------------
+
+    def _init_sqlite(self) -> None:
+        import json as _json
+        import os as _os
+        import sqlite3 as _sqlite3
+
+        try:
+            parent = _os.path.dirname(_os.path.abspath(self._db_path))
+            if parent:
+                _os.makedirs(parent, exist_ok=True)
+            with _sqlite3.connect(self._db_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS offload_jobs (
+                        id TEXT PRIMARY KEY,
+                        updated_at TEXT NOT NULL,
+                        record_json TEXT NOT NULL
+                    )
+                    """
+                )
+                rows = conn.execute(
+                    "SELECT record_json FROM offload_jobs ORDER BY updated_at ASC LIMIT ?",
+                    (self._max_jobs,),
+                ).fetchall()
+                for (raw_json,) in rows:
+                    try:
+                        rec = OffloadJobRecord.from_dict(_json.loads(raw_json))
+                        self._jobs[rec.id] = rec
+                        if rec.id not in self._job_order:
+                            self._job_order.append(rec.id)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _persist_job(self, record: OffloadJobRecord) -> None:
+        if not self._db_path:
+            return
+        import json as _json
+        import sqlite3 as _sqlite3
+
+        try:
+            with _sqlite3.connect(self._db_path) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO offload_jobs (id, updated_at, record_json)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        updated_at = excluded.updated_at,
+                        record_json = excluded.record_json
+                    """,
+                    (record.id, record.updated_at, _json.dumps(record.to_dict())),
+                )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Configuration & Sanitized Auth Helpers
@@ -330,6 +426,12 @@ class RemoteTaskClient:
         target_node: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
         summary: str = "",
+        goal: str = "",
+        kind: str = "autonomous_gui",
+        max_steps: int = 20,
+        pause_after_step: bool = False,
+        source_session_id: str = "default",
+        scheduled_task_id: Optional[str] = None,
     ) -> OffloadJobRecord:
         resolved_target = _coerce_target(target)
         resolved_node = (
@@ -350,6 +452,15 @@ class RemoteTaskClient:
             error="",
             target=resolved_target,
             payload=copy.deepcopy(payload) if isinstance(payload, dict) else {},
+            goal=str(goal or title or ""),
+            kind=str(kind or "autonomous_gui"),
+            steps=[],
+            current_step=0,
+            max_steps=max(1, int(max_steps or 20)),
+            pause_after_step=bool(pause_after_step),
+            pending_approval=None,
+            source_session_id=str(source_session_id or "default"),
+            scheduled_task_id=scheduled_task_id,
         )
         with self._lock:
             self._jobs[record.id] = record
@@ -359,6 +470,7 @@ class RemoteTaskClient:
                 self._jobs.pop(oldest_id, None)
                 self._remote_ids.pop(oldest_id, None)
             snapshot = copy.deepcopy(record)
+        self._persist_job(snapshot)
         self._emit_job_update(snapshot)
         return snapshot
 
@@ -374,6 +486,7 @@ class RemoteTaskClient:
                 self._jobs.pop(oldest_id, None)
                 self._remote_ids.pop(oldest_id, None)
             snapshot = copy.deepcopy(rec)
+        self._persist_job(snapshot)
         self._emit_job_update(snapshot)
         return snapshot
 
@@ -385,6 +498,11 @@ class RemoteTaskClient:
         summary: Optional[str] = None,
         result_artifacts: Optional[List[Dict[str, Any]]] = None,
         error: Optional[str] = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
+        append_step: Optional[Dict[str, Any]] = None,
+        current_step: Optional[int] = None,
+        pause_after_step: Optional[bool] = None,
+        pending_approval: Any = ...,
     ) -> Optional[OffloadJobRecord]:
         with self._lock:
             record = self._jobs.get(job_id)
@@ -398,8 +516,19 @@ class RemoteTaskClient:
                 record.result_artifacts = copy.deepcopy(result_artifacts)
             if error is not None:
                 record.error = self._sanitize_error(error)
+            if steps is not None:
+                record.steps = copy.deepcopy(steps)
+            if append_step is not None and isinstance(append_step, dict):
+                record.steps.append(copy.deepcopy(append_step))
+            if current_step is not None:
+                record.current_step = int(current_step)
+            if pause_after_step is not None:
+                record.pause_after_step = bool(pause_after_step)
+            if pending_approval is not ...:
+                record.pending_approval = copy.deepcopy(pending_approval) if isinstance(pending_approval, dict) else None
             record.updated_at = _utc_now_iso()
             snapshot = copy.deepcopy(record)
+        self._persist_job(snapshot)
         self._emit_job_update(snapshot)
         return snapshot
 
@@ -407,6 +536,15 @@ class RemoteTaskClient:
         with self._lock:
             rec = self._jobs.get(job_id)
             return copy.deepcopy(rec) if rec is not None else None
+
+    def get_active_job(self) -> Optional[OffloadJobRecord]:
+        """Returns the most recent non-terminal job, or None."""
+        with self._lock:
+            for jid in reversed(self._job_order):
+                rec = self._jobs.get(jid)
+                if rec is not None and rec.status not in _TERMINAL_STATUSES:
+                    return copy.deepcopy(rec)
+        return None
 
     def list_jobs(
         self,
@@ -428,7 +566,7 @@ class RemoteTaskClient:
             return result
 
     # ------------------------------------------------------------------
-    # Task Dispatch, Polling, Cancellation & Routing (Sync + Async)
+    # Task Dispatch, Lifecycle Controls (Pause/Resume/Takeover/Approve)
     # ------------------------------------------------------------------
 
     def decide_target(
@@ -451,6 +589,12 @@ class RemoteTaskClient:
         *,
         target: Union[ExecutionTarget, str] = ExecutionTarget.UBUNTU_REMOTE,
         local_handler: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        goal: str = "",
+        kind: str = "autonomous_gui",
+        max_steps: int = 20,
+        pause_after_step: bool = False,
+        source_session_id: str = "default",
+        scheduled_task_id: Optional[str] = None,
     ) -> OffloadJobRecord:
         """
         Submits a task locally (via `local_handler`) or to the remote Ubuntu node (`/tasks/submit`).
@@ -458,7 +602,17 @@ class RemoteTaskClient:
         """
         resolved_target = _coerce_target(target)
         task_payload = copy.deepcopy(payload) if isinstance(payload, dict) else {}
-        rec = self.create_job(title=title, target=resolved_target, payload=task_payload)
+        rec = self.create_job(
+            title=title,
+            target=resolved_target,
+            payload=task_payload,
+            goal=goal or title,
+            kind=kind,
+            max_steps=max_steps,
+            pause_after_step=pause_after_step,
+            source_session_id=source_session_id,
+            scheduled_task_id=scheduled_task_id,
+        )
 
         if resolved_target == ExecutionTarget.LOCAL:
             if local_handler is None:
@@ -499,7 +653,11 @@ class RemoteTaskClient:
             body = {
                 "job_id": rec.id,
                 "title": rec.title,
+                "goal": rec.goal,
+                "kind": rec.kind,
                 "payload": task_payload,
+                "max_steps": rec.max_steps,
+                "pause_after_step": rec.pause_after_step,
             }
             resp = self._request_json("POST", "/tasks/submit", payload=body)
             remote_id = str(resp.get("id") or resp.get("job_id") or rec.id)
@@ -529,6 +687,137 @@ class RemoteTaskClient:
                 error=err_msg,
             ) or rec
 
+    def pause_task(
+        self,
+        job_id: str,
+        *,
+        after_current_step: bool = True,
+        reason: str = "",
+    ) -> Optional[OffloadJobRecord]:
+        rec = self.get_job(job_id)
+        if rec is None or rec.status in _TERMINAL_STATUSES:
+            return rec
+        if rec.target == ExecutionTarget.UBUNTU_REMOTE and self.base_url:
+            with self._lock:
+                remote_id = self._remote_ids.get(job_id, job_id)
+            try:
+                self._request_json(
+                    "POST",
+                    f"/tasks/{remote_id}/pause",
+                    payload={"after_current_step": bool(after_current_step), "reason": str(reason or "")},
+                )
+            except Exception:
+                pass
+        if after_current_step and rec.status == JobStatus.RUNNING.value:
+            return self.update_job(
+                job_id,
+                pause_after_step=True,
+                summary=reason or "Will pause after the current step completes.",
+            )
+        return self.update_job(
+            job_id,
+            status=JobStatus.PAUSED,
+            pause_after_step=bool(after_current_step),
+            summary=reason or "Paused.",
+        )
+
+    def resume_task(
+        self,
+        job_id: str,
+        *,
+        instruction: Optional[str] = None,
+    ) -> Optional[OffloadJobRecord]:
+        rec = self.get_job(job_id)
+        if rec is None or rec.status in _TERMINAL_STATUSES:
+            return rec
+        if rec.target == ExecutionTarget.UBUNTU_REMOTE and self.base_url:
+            with self._lock:
+                remote_id = self._remote_ids.get(job_id, job_id)
+            try:
+                self._request_json(
+                    "POST",
+                    f"/tasks/{remote_id}/resume",
+                    payload={"instruction": instruction},
+                )
+            except Exception:
+                pass
+        note = f"Resumed ({instruction})" if instruction else "Resumed."
+        return self.update_job(
+            job_id,
+            status=JobStatus.RUNNING,
+            pause_after_step=False,
+            pending_approval=None,
+            summary=note,
+        )
+
+    def takeover_task(
+        self,
+        job_id: str,
+        *,
+        active: bool = True,
+        handoff_note: str = "",
+    ) -> Optional[OffloadJobRecord]:
+        rec = self.get_job(job_id)
+        if rec is None or rec.status in _TERMINAL_STATUSES:
+            return rec
+        if rec.target == ExecutionTarget.UBUNTU_REMOTE and self.base_url:
+            with self._lock:
+                remote_id = self._remote_ids.get(job_id, job_id)
+            try:
+                self._request_json(
+                    "POST",
+                    f"/tasks/{remote_id}/takeover",
+                    payload={"active": bool(active), "handoff_note": str(handoff_note or "")},
+                )
+            except Exception:
+                pass
+        new_status = JobStatus.USER_TAKEOVER if active else JobStatus.RUNNING
+        note = handoff_note or ("User took manual control." if active else "Control handed back to Libra.")
+        return self.update_job(job_id, status=new_status, pause_after_step=False, summary=note)
+
+    def approve_task(
+        self,
+        job_id: str,
+        approval_id: str,
+        approved: bool,
+    ) -> Optional[OffloadJobRecord]:
+        rec = self.get_job(job_id)
+        if rec is None or rec.status in _TERMINAL_STATUSES:
+            return rec
+        if rec.target == ExecutionTarget.UBUNTU_REMOTE and self.base_url:
+            with self._lock:
+                remote_id = self._remote_ids.get(job_id, job_id)
+            try:
+                self._request_json(
+                    "POST",
+                    f"/tasks/{remote_id}/approve",
+                    payload={"approval_id": str(approval_id), "approved": bool(approved)},
+                )
+            except Exception:
+                pass
+        next_status = JobStatus.RUNNING if approved else JobStatus.PAUSED
+        msg = "Action approved — continuing." if approved else "Action rejected — paused for instructions."
+        return self.update_job(
+            job_id,
+            status=next_status,
+            pending_approval=None,
+            summary=msg,
+        )
+
+    def emergency_stop(self) -> Dict[str, Any]:
+        """Cancels all active jobs locally and issues POST /tasks/emergency_stop to Ubuntu node."""
+        cancelled_ids: List[str] = []
+        if self.base_url:
+            try:
+                self._request_json("POST", "/tasks/emergency_stop")
+            except Exception:
+                pass
+        for rec in self.list_jobs():
+            if rec.status not in _TERMINAL_STATUSES:
+                self.update_job(rec.id, status=JobStatus.CANCELLED, pending_approval=None, summary="Emergency stopped.")
+                cancelled_ids.append(rec.id)
+        return {"status": "stopped", "cancelled_ids": cancelled_ids}
+
     def poll_task(self, job_id: str) -> Optional[OffloadJobRecord]:
         """Polls remote node `/tasks/{id}` for status/artifacts updates."""
         rec = self.get_job(job_id)
@@ -551,6 +840,9 @@ class RemoteTaskClient:
                 summary=resp.get("summary", rec.summary),
                 result_artifacts=artifacts if isinstance(artifacts, list) else None,
                 error=resp.get("error", rec.error),
+                steps=resp.get("steps") if isinstance(resp.get("steps"), list) else None,
+                current_step=resp.get("current_step") if resp.get("current_step") is not None else None,
+                pending_approval=resp.get("pending_approval") if "pending_approval" in resp else ...,
             )
         except Exception as exc:
             return self.update_job(
@@ -577,6 +869,7 @@ class RemoteTaskClient:
         return self.update_job(
             job_id,
             status=JobStatus.CANCELLED,
+            pending_approval=None,
             summary=rec.summary or "Cancelled.",
         )
 

@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sys
@@ -50,7 +51,7 @@ class ReminderEngine:
         return sqlite3.connect(self.db_path)
 
     def _init_db(self):
-        """Initializes the reminders table if not exists."""
+        """Initializes the reminders table and idempotently migrates scheduled Ubuntu task columns."""
         conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute("""
@@ -60,9 +61,25 @@ class ReminderEngine:
                 trigger_epoch REAL NOT NULL,
                 target_time_str TEXT,
                 status TEXT DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                target_env TEXT DEFAULT 'local_reminder',
+                payload_json TEXT DEFAULT '{}',
+                recurrence TEXT DEFAULT '',
+                last_job_id TEXT DEFAULT '',
+                result_summary TEXT DEFAULT ''
             );
         """)
+        existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(reminders)").fetchall()}
+        additive_cols = {
+            "target_env": "TEXT DEFAULT 'local_reminder'",
+            "payload_json": "TEXT DEFAULT '{}'",
+            "recurrence": "TEXT DEFAULT ''",
+            "last_job_id": "TEXT DEFAULT ''",
+            "result_summary": "TEXT DEFAULT ''",
+        }
+        for col_name, col_def in additive_cols.items():
+            if col_name not in existing_cols:
+                cursor.execute(f"ALTER TABLE reminders ADD COLUMN {col_name} {col_def}")
         conn.commit()
         if self.db_path != ":memory:":
             conn.close()
@@ -360,17 +377,278 @@ class ReminderEngine:
             "target_time_str": formatted_target,
             "short_time": short_time,
             "natural_time_str": natural_time_str,
+            "target_env": "local_reminder",
             "status": "pending",
             "message": spoken,
         }
 
+    @staticmethod
+    def _parse_payload_json(raw: Any) -> Dict[str, Any]:
+        if isinstance(raw, dict):
+            return dict(raw)
+        try:
+            parsed = json.loads(str(raw or "{}"))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def parse_scheduled_task_request(prompt: str) -> Optional[Dict[str, Any]]:
+        """
+        Parses natural-language scheduled tasks targeting the Ubuntu server (F22):
+          - 'schedule a task on my Ubuntu server at 8 PM to open Discord and type hi'
+          - 'schedule on Ubuntu in 15 minutes to open WhatsApp and reply okay to mom'
+          - 'every day at 9 AM run backup check on Ubuntu'
+          - 'every 2 hours on Ubuntu check system status'
+          - 'in 20 minutes run on Ubuntu: open Chrome and check github.com'
+        Returns None for plain local reminders or non-scheduling queries.
+        """
+        raw = (prompt or "").strip().rstrip(".?!")
+        if not raw:
+            return None
+        low = raw.lower()
+
+        mentions_ubuntu = bool(re.search(r"\b(?:ubuntu(?:\s+server|\s+node)?|remote\s+server|remote\s+node)\b", low))
+        if not mentions_ubuntu:
+            return None
+
+        has_schedule_cue = bool(
+            re.search(
+                r"\b(?:schedule|every\s+(?:day|hour|weekday|\d+\s*(?:minutes?|mins?|hours?|hrs?))|daily|hourly|at\s+\d|in\s+\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|tomorrow)\b",
+                low,
+            )
+        )
+        if not has_schedule_cue:
+            return None
+
+        recurrence = ""
+        time_expr = ""
+
+        # Detect recurrence
+        m_every_n = re.search(r"\bevery\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\b", low)
+        if m_every_n:
+            n_val = int(m_every_n.group(1))
+            unit = "hours" if m_every_n.group(2).startswith("h") else "minutes"
+            recurrence = f"every {n_val} {unit}"
+            time_expr = f"in {n_val} {unit}"
+        elif re.search(r"\b(?:every\s+weekday|weekdays)\b", low):
+            recurrence = "weekdays"
+        elif re.search(r"\b(?:every\s+day|daily)\b", low):
+            recurrence = "daily"
+        elif re.search(r"\b(?:every\s+hour|hourly)\b", low):
+            recurrence = "hourly"
+            time_expr = "in 1 hour"
+
+        # Extract explicit time expression if not already inferred from every-N
+        if not time_expr:
+            m_rel = re.search(r"\bin\s+(\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?))\b", low)
+            m_at = re.search(r"\b(?:at|for)\s+((?:tomorrow\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b", low)
+            m_tom = re.search(r"\b(tomorrow(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?)\b", low)
+            if m_rel:
+                time_expr = f"in {m_rel.group(1).strip()}"
+            elif m_at:
+                time_expr = m_at.group(1).strip()
+            elif m_tom:
+                time_expr = m_tom.group(1).strip()
+            elif recurrence in ("daily", "weekdays"):
+                time_expr = "in 24 hours"
+
+        if not time_expr:
+            return None
+
+        # Extract the actual goal/action to execute on Ubuntu
+        goal = ""
+        for pat in (
+            r"(?:to|:)\s+(.+)$",
+            r"\b(?:run|execute|do)\s+(?:on\s+(?:my\s+)?ubuntu(?:\s+server)?\s+)?(.+)$",
+        ):
+            m_g = re.search(pat, raw, re.IGNORECASE)
+            if m_g:
+                cand = m_g.group(1).strip()
+                # Strip trailing schedule / ubuntu clauses from goal
+                cand = re.sub(
+                    r"\s+(?:on|in)\s+(?:my\s+)?(?:ubuntu(?:\s+server|\s+node)?|remote\s+(?:server|node))\s*$",
+                    "",
+                    cand,
+                    flags=re.IGNORECASE,
+                ).strip()
+                cand = re.sub(
+                    r"\s+(?:at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|in\s+\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|every\s+(?:day|hour|\d+\s*(?:mins?|minutes?|hrs?|hours?)))\s*$",
+                    "",
+                    cand,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if len(cand) >= 3:
+                    goal = cand
+                    break
+
+        if not goal:
+            # Strip scheduling boilerplate to leave core goal
+            cleaned = re.sub(
+                r"\b(?:please\s+)?(?:schedule(?:\s+a\s+task)?|every\s+(?:day|hour|weekday|\d+\s*(?:minutes?|mins?|hours?|hrs?))|daily|hourly|on\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?|in\s+\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|tomorrow)\b",
+                " ",
+                raw,
+                flags=re.IGNORECASE,
+            )
+            goal = re.sub(r"\s+", " ", cleaned).strip(" ,:-")
+
+        if not goal:
+            return None
+
+        return {
+            "task": goal,
+            "time": time_expr,
+            "target_env": "ubuntu_task",
+            "recurrence": recurrence,
+            "payload": {
+                "goal": goal,
+                "unattended": True,
+                "kind": "autonomous_gui",
+            },
+        }
+
+    def add_scheduled_task(
+        self,
+        task: str,
+        natural_time_str: str,
+        *,
+        target_env: str = "ubuntu_task",
+        payload: Optional[Dict[str, Any]] = None,
+        recurrence: str = "",
+        show_toast: bool = False,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Schedules an autonomous task (typically `target_env='ubuntu_task'`) in SQLite."""
+        clean_task = (task or "Scheduled Ubuntu Task").strip()
+        epoch = self.parse_target_time(natural_time_str)
+        if epoch is None:
+            return {
+                "success": False,
+                "error": f"Could not parse valid future time from '{natural_time_str}'",
+                "task": clean_task,
+                "time_str": natural_time_str,
+                "target_env": target_env,
+            }
+
+        target_dt = datetime.fromtimestamp(epoch, tz=self.tz)
+        formatted_target = target_dt.strftime("%Y-%m-%d %I:%M %p")
+        short_time = target_dt.strftime("%I:%M %p").lstrip("0")
+        payload_dict = dict(payload) if isinstance(payload, dict) else {"goal": clean_task, "unattended": True}
+        payload_dict.setdefault("goal", clean_task)
+        payload_dict.setdefault("unattended", True)
+        payload_str = json.dumps(payload_dict, ensure_ascii=False)
+        clean_rec = str(recurrence or "").strip().lower()
+
+        reminder_id = 0
+        if not dry_run:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO reminders (
+                    task, trigger_epoch, target_time_str, status, created_at,
+                    target_env, payload_json, recurrence, last_job_id, result_summary
+                )
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, '', '')
+                """,
+                (
+                    clean_task,
+                    epoch,
+                    formatted_target,
+                    datetime.now(self.tz).isoformat(),
+                    str(target_env or "ubuntu_task"),
+                    payload_str,
+                    clean_rec,
+                ),
+            )
+            reminder_id = cursor.lastrowid
+            conn.commit()
+            if self.db_path != ":memory:":
+                conn.close()
+
+        if show_toast:
+            self.send_windows_toast(
+                title="Libra Ubuntu Task Scheduled",
+                message=f"{clean_task} — set for {short_time}",
+                dry_run=dry_run,
+            )
+
+        rec_note = f" ({clean_rec})" if clean_rec else ""
+        spoken = f"Scheduled on Ubuntu for {short_time}{rec_note}: {clean_task}."
+        return {
+            "success": True,
+            "id": reminder_id,
+            "task": clean_task,
+            "trigger_epoch": epoch,
+            "target_time_str": formatted_target,
+            "short_time": short_time,
+            "natural_time_str": natural_time_str,
+            "target_env": str(target_env or "ubuntu_task"),
+            "payload": payload_dict,
+            "recurrence": clean_rec,
+            "status": "pending",
+            "message": spoken,
+        }
+
+    def record_task_execution(
+        self,
+        reminder_id: int,
+        *,
+        last_job_id: str = "",
+        result_summary: str = "",
+    ) -> None:
+        """Persists the Ubuntu offload job_id and summary back onto the scheduled task row."""
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE reminders SET last_job_id = ?, result_summary = ? WHERE id = ?",
+            (str(last_job_id or ""), str(result_summary or "")[:1000], int(reminder_id)),
+        )
+        conn.commit()
+        if self.db_path != ":memory:":
+            conn.close()
+
+    def _compute_next_recurrence_epoch(self, base_epoch: float, recurrence: str) -> Optional[float]:
+        rec = str(recurrence or "").strip().lower()
+        if not rec:
+            return None
+        base_dt = datetime.fromtimestamp(base_epoch, tz=self.tz)
+        now_dt = datetime.now(self.tz)
+        dt = base_dt
+
+        m_every = re.match(r"^every\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)$", rec)
+        if m_every:
+            val = max(1, int(m_every.group(1)))
+            delta = timedelta(hours=val) if m_every.group(2).startswith("h") else timedelta(minutes=val)
+            while dt <= now_dt:
+                dt += delta
+            return float(dt.timestamp())
+
+        if rec == "hourly":
+            while dt <= now_dt:
+                dt += timedelta(hours=1)
+            return float(dt.timestamp())
+
+        if rec == "daily":
+            while dt <= now_dt:
+                dt += timedelta(days=1)
+            return float(dt.timestamp())
+
+        if rec == "weekdays":
+            while dt <= now_dt or dt.weekday() >= 5:
+                dt += timedelta(days=1)
+            return float(dt.timestamp())
+
+        return None
+
     def list_pending_reminders(self) -> List[Dict[str, Any]]:
-        """Returns all active pending reminders ordered by trigger time."""
+        """Returns all active pending reminders & scheduled tasks ordered by trigger time."""
         conn = self._get_connection()
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT id, task, trigger_epoch, target_time_str, created_at
+            SELECT id, task, trigger_epoch, target_time_str, created_at,
+                   target_env, payload_json, recurrence, last_job_id, result_summary
             FROM reminders
             WHERE status = 'pending'
             ORDER BY trigger_epoch ASC
@@ -389,6 +667,11 @@ class ReminderEngine:
                 "target_time_str": r[3],
                 "status": "pending",
                 "created_at": r[4],
+                "target_env": r[5] or "local_reminder",
+                "payload": self._parse_payload_json(r[6]),
+                "recurrence": r[7] or "",
+                "last_job_id": r[8] or "",
+                "result_summary": r[9] or "",
             })
         return items
 
@@ -425,7 +708,8 @@ class ReminderEngine:
 
         cursor.execute(
             """
-            SELECT id, task, trigger_epoch, target_time_str, created_at
+            SELECT id, task, trigger_epoch, target_time_str, created_at,
+                   target_env, payload_json, recurrence, last_job_id, result_summary
             FROM reminders
             WHERE trigger_epoch <= ? AND status = 'pending'
             ORDER BY trigger_epoch ASC
@@ -451,6 +735,11 @@ class ReminderEngine:
                     "target_time_str": r[3],
                     "status": "missed",
                     "created_at": r[4],
+                    "target_env": r[5] or "local_reminder",
+                    "payload": self._parse_payload_json(r[6]),
+                    "recurrence": r[7] or "",
+                    "last_job_id": r[8] or "",
+                    "result_summary": r[9] or "",
                 })
 
         if self.db_path != ":memory:":
@@ -461,8 +750,8 @@ class ReminderEngine:
     def get_due_reminders(self, trigger_toast: bool = True, dry_run: bool = False) -> list[dict]:
         """
         Queries trigger_epoch <= now_epoch AND status='pending'.
-        Marks matched rows as 'completed', dispatches Windows 11 Action Center toast notifications,
-        and returns them for immediate voice announcement.
+        Marks matched rows as 'completed', automatically enqueues the next occurrence for
+        recurring schedules, dispatches Windows 11 Action Center toasts, and returns due items.
         """
         now_epoch = time.time()
         conn = self._get_connection()
@@ -470,7 +759,8 @@ class ReminderEngine:
 
         cursor.execute(
             """
-            SELECT id, task, trigger_epoch, target_time_str, created_at
+            SELECT id, task, trigger_epoch, target_time_str, created_at,
+                   target_env, payload_json, recurrence, last_job_id, result_summary
             FROM reminders
             WHERE trigger_epoch <= ? AND status = 'pending'
             ORDER BY trigger_epoch ASC
@@ -486,9 +776,36 @@ class ReminderEngine:
                 f"UPDATE reminders SET status = 'completed' WHERE id IN ({','.join(['?']*len(ids))})",
                 ids,
             )
-            conn.commit()
 
             for r in rows:
+                target_env = r[5] or "local_reminder"
+                payload_dict = self._parse_payload_json(r[6])
+                recurrence = r[7] or ""
+
+                if recurrence and not dry_run:
+                    next_epoch = self._compute_next_recurrence_epoch(float(r[2]), recurrence)
+                    if next_epoch:
+                        next_dt = datetime.fromtimestamp(next_epoch, tz=self.tz)
+                        next_fmt = next_dt.strftime("%Y-%m-%d %I:%M %p")
+                        cursor.execute(
+                            """
+                            INSERT INTO reminders (
+                                task, trigger_epoch, target_time_str, status, created_at,
+                                target_env, payload_json, recurrence, last_job_id, result_summary
+                            )
+                            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, '', '')
+                            """,
+                            (
+                                r[1],
+                                next_epoch,
+                                next_fmt,
+                                datetime.now(self.tz).isoformat(),
+                                target_env,
+                                r[6] or "{}",
+                                recurrence,
+                            ),
+                        )
+
                 item = {
                     "id": r[0],
                     "task": r[1],
@@ -496,17 +813,27 @@ class ReminderEngine:
                     "target_time_str": r[3],
                     "status": "completed",
                     "created_at": r[4],
+                    "target_env": target_env,
+                    "payload": payload_dict,
+                    "recurrence": recurrence,
+                    "last_job_id": r[8] or "",
+                    "result_summary": r[9] or "",
                 }
                 due.append(item)
                 if trigger_toast:
-                    is_timer = "timer" in str(r[1]).lower()
-                    t_title = "Libra Timer Finished" if is_timer else "Libra Reminder"
-                    t_msg = f"Hold up, your {r[1]} went off right now!" if is_timer else f"Hold up, it's time to {r[1]}."
+                    if target_env == "ubuntu_task":
+                        t_title = "Libra Scheduled Ubuntu Task"
+                        t_msg = f"Dispatching Ubuntu task: {r[1]}"
+                    else:
+                        is_timer = "timer" in str(r[1]).lower()
+                        t_title = "Libra Timer Finished" if is_timer else "Libra Reminder"
+                        t_msg = f"Hold up, your {r[1]} went off right now!" if is_timer else f"Hold up, it's time to {r[1]}."
                     self.send_windows_toast(
                         title=t_title,
                         message=t_msg,
                         dry_run=dry_run,
                     )
+            conn.commit()
 
         if self.db_path != ":memory:":
             conn.close()

@@ -275,13 +275,21 @@ class ModelManager:
 
         return capture_result.get("image")
 
-    def analyze_screen(self, prompt: str = "", active_window_only: bool = False, window_info: Optional[Dict[str, Any]] = None, dry_run: bool = False) -> Dict[str, Any]:
+    def analyze_screen(
+        self,
+        prompt: str = "",
+        active_window_only: bool = False,
+        window_info: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
+        screenshot_img: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         """
-        Captures the active foreground window or primary display and analyzes it using qwen2.5vl:7b.
+        Captures the active foreground window or primary display (or inspects a supplied
+        remote `screenshot_img` PIL image) and analyzes it using qwen2.5vl:7b.
         Integrates ground-truth active window metadata to prevent any hallucinations.
         """
         clean_prompt = prompt or "Describe what you see on the screen concisely in 1-2 spoken sentences."
-        target_scope = "active window" if active_window_only else "full screen"
+        target_scope = "remote screen" if screenshot_img is not None else ("active window" if active_window_only else "full screen")
 
         if dry_run:
             app_lbl = window_info.get("app_label", "desktop") if window_info else "desktop"
@@ -295,11 +303,13 @@ class ModelManager:
         vision_spec = self.acquire_model("vision", dry_run=False)
         active_vision_model = vision_spec["active_model"]
 
-        # Capture screenshot using isolated worker thread
+        # Use supplied remote screenshot or capture local screenshot using isolated worker thread
         b64_image = None
         try:
-            bbox = self._get_active_window_bbox() if active_window_only else None
-            screenshot = self.capture_screenshot(bbox=bbox)
+            screenshot = screenshot_img
+            if screenshot is None:
+                bbox = self._get_active_window_bbox() if active_window_only else None
+                screenshot = self.capture_screenshot(bbox=bbox)
             if screenshot:
                 if screenshot.width > 1280:
                     scale = 1280.0 / screenshot.width
@@ -307,7 +317,7 @@ class ModelManager:
                     screenshot = screenshot.resize(new_size)
 
                 buffer = io.BytesIO()
-                screenshot.save(buffer, format="JPEG", quality=85)
+                screenshot.convert("RGB").save(buffer, format="JPEG", quality=85)
                 b64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
             else:
                 print("[ModelManager Screen Capture Warning]: Screenshot returned None from worker thread.")

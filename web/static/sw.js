@@ -1,5 +1,5 @@
-// Project Libra PWA Service Worker (v12.0.0 — Obsidian Linen & Warm Brass)
-const CACHE_NAME = 'libra-pwa-v12.0.0';
+// Project Libra PWA Service Worker (v12.1.0 — Obsidian Linen & Warm Brass)
+const CACHE_NAME = 'libra-pwa-v12.1.0';
 
 const STATIC_ASSETS = [
   '/',

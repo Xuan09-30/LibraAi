@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 import requests
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
-from core.remote_task_client import ExecutionTarget, OffloadJobRecord, RemoteTaskClient
+from core.remote_task_client import ExecutionTarget, JobStatus, OffloadJobRecord, RemoteTaskClient
 from tools.remote_gui_control import (
     RemoteGUIControlAgent,
     build_novnc_url,
@@ -36,12 +36,16 @@ def _utc_now_iso() -> str:
 
 
 class RemoteNodeController(QObject):
-    """Thread-safe PyQt6 controller bridging Ubuntu Live UI with RemoteTaskClient & RemoteGUIControlAgent."""
+    """Thread-safe PyQt6 controller bridging Ubuntu Live UI with RemoteTaskClient, RemoteGUIControlAgent & UbuntuAutonomousAgent."""
 
     status_updated = pyqtSignal(dict)
     frame_received = pyqtSignal(bytes)
     action_recorded = pyqtSignal(dict)
     jobs_updated = pyqtSignal(list)
+    job_step_updated = pyqtSignal(str, dict)
+    approval_requested = pyqtSignal(dict)
+    job_completed = pyqtSignal(dict)
+    task_paused_changed = pyqtSignal(bool)
     config_saved = pyqtSignal(dict)
     browser_launched = pyqtSignal(dict)
     test_connection_finished = pyqtSignal(dict)
@@ -53,6 +57,7 @@ class RemoteNodeController(QObject):
         llm_provider: Optional[Callable[[], Any]] = None,
         on_reload_callback: Optional[Callable[[], Any]] = None,
         task_client: Optional[RemoteTaskClient] = None,
+        autonomous_runner: Optional[Any] = None,
         snapshot_interval_ms: int = 1500,
         status_interval_ms: int = 12000,
         auto_poll: bool = False,
@@ -81,6 +86,7 @@ class RemoteNodeController(QObject):
             self.task_client.on_job_update = self._on_client_job_update
 
         self._agent: Optional[RemoteGUIControlAgent] = None
+        self._runner: Optional[Any] = autonomous_runner
         self._rebuild_agent_from_config()
 
         self.snapshot_timer = QTimer(self)
@@ -499,5 +505,259 @@ class RemoteNodeController(QObject):
 
         threading.Thread(target=_worker, daemon=True, name="UbuntuOffloadSubmit").start()
 
-    def cancel_job(self, job_id: str) -> Optional[OffloadJobRecord]:
-        return self.task_client.cancel_task(job_id)
+    def cancel_job(self, job_id: Optional[str] = None) -> Optional[OffloadJobRecord]:
+        jid = self._resolve_active_job_id(job_id)
+        if not jid:
+            return None
+        if self._runner is not None and hasattr(self._runner, "cancel"):
+            try:
+                self._runner.cancel(jid)
+            except Exception:
+                pass
+        rec = self.task_client.cancel_task(jid)
+        if not self._stopped:
+            self.task_paused_changed.emit(False)
+        return rec
+
+    # ------------------------------------------------------------------
+    # Protocol v2: Autonomous Ubuntu Agent & Live Task Controls (F25)
+    # ------------------------------------------------------------------
+
+    def set_autonomous_runner(self, runner: Any) -> None:
+        with self._lock:
+            self._runner = runner
+
+    def get_autonomous_runner(self) -> Any:
+        with self._lock:
+            if self._runner is not None:
+                return self._runner
+        from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
+
+        llm = self._llm_provider() if callable(self._llm_provider) else None
+        runner = UbuntuAutonomousAgent(
+            gui_control=self._get_agent(),
+            spatial=getattr(llm, "spatial", None) if llm is not None else None,
+            model_mgr=getattr(llm, "model_mgr", None) if llm is not None else None,
+            task_client=self.task_client,
+            connector_registry=getattr(llm, "connector_registry", None) if llm is not None else None,
+        )
+        with self._lock:
+            self._runner = runner
+        return runner
+
+    def _resolve_active_job_id(self, job_id: Optional[str] = None) -> Optional[str]:
+        if job_id:
+            return str(job_id)
+        if self._runner is not None and hasattr(self._runner, "get_active_job_id"):
+            jid = self._runner.get_active_job_id()
+            if jid:
+                return jid
+        active = self.task_client.get_active_job()
+        return active.id if active is not None else None
+
+    def launch_app(
+        self,
+        app: str,
+        *,
+        url: Optional[str] = None,
+        async_call: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Launches or focuses any installed app on the Ubuntu node."""
+        def _exec() -> Dict[str, Any]:
+            agent = self._get_agent()
+            try:
+                if hasattr(agent, "launch_app"):
+                    res = agent.launch_app(app, url=url)
+                elif app.lower() in ("chrome", "chromium", "browser"):
+                    res = agent.launch_remote_browser(url=url)
+                else:
+                    res = {"status": "error", "error": "Remote agent does not support launch_app."}
+            except Exception as exc:
+                res = {"status": "error", "error": str(exc)}
+            ok = str(res.get("status", "")).lower() in ("success", "ok", "started", "already_running")
+            self.record_action({
+                "timestamp": _utc_now_iso(),
+                "action": "launch_app",
+                "detail": res.get("message") or res.get("error") or f"Opened {app} on Ubuntu.",
+                "ok": ok,
+            })
+            return res
+
+        if async_call:
+            threading.Thread(target=_exec, daemon=True, name=f"UbuntuLaunch-{app}").start()
+            return None
+        return _exec()
+
+    def submit_autonomous_task(
+        self,
+        goal: str,
+        *,
+        kind: str = "autonomous_gui",
+        pause_after_step: bool = False,
+        pre_approval_grant: Optional[Dict[str, Any]] = None,
+        unattended: bool = False,
+        source_session_id: str = "default",
+        scheduled_task_id: Optional[str] = None,
+        async_call: bool = True,
+    ) -> Dict[str, Any]:
+        """Creates an OffloadJobRecord and runs an arbitrary multi-step goal via UbuntuAutonomousAgent."""
+        clean_goal = str(goal or "").strip()
+        if not clean_goal:
+            return {"status": "error", "error": "Goal cannot be empty."}
+
+        rec = self.task_client.create_job(
+            title=clean_goal[:90],
+            target=ExecutionTarget.UBUNTU_REMOTE,
+            payload={"goal": clean_goal, "unattended": bool(unattended)},
+            goal=clean_goal,
+            kind=kind,
+            pause_after_step=bool(pause_after_step),
+            source_session_id=source_session_id,
+            scheduled_task_id=scheduled_task_id,
+        )
+        # Register job on remote node best-effort so X-Libra-Job-Id pause gate knows this job_id
+        if self.task_client.base_url:
+            try:
+                self.task_client._request_json(
+                    "POST",
+                    "/tasks/submit",
+                    payload={
+                        "job_id": rec.id,
+                        "title": rec.title,
+                        "goal": rec.goal,
+                        "kind": rec.kind,
+                        "payload": rec.payload,
+                        "max_steps": rec.max_steps,
+                        "pause_after_step": rec.pause_after_step,
+                    },
+                )
+            except Exception:
+                pass
+
+        runner = self.get_autonomous_runner()
+        # Keep runner's gui_control synced to latest remote agent
+        if hasattr(runner, "gui") and runner.gui is None:
+            runner.gui = self._get_agent()
+
+        self.record_action({
+            "timestamp": _utc_now_iso(),
+            "action": "autonomous_task",
+            "detail": f"Started Ubuntu task: {clean_goal}",
+            "ok": True,
+        })
+
+        def _on_step(jid: str, step_rec: Dict[str, Any]) -> None:
+            if not self._stopped:
+                self.job_step_updated.emit(jid, step_rec)
+                self.record_action({
+                    "timestamp": step_rec.get("timestamp") or _utc_now_iso(),
+                    "action": str(step_rec.get("action") or "step"),
+                    "detail": str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}"),
+                    "ok": step_rec.get("status") != "error",
+                })
+                st_now = runner.get_job_state(jid) if hasattr(runner, "get_job_state") else None
+                if st_now:
+                    is_paused = st_now.get("status") in (
+                        JobStatus.PAUSED.value,
+                        JobStatus.USER_TAKEOVER.value,
+                        JobStatus.WAITING_APPROVAL.value,
+                    )
+                    self.task_paused_changed.emit(is_paused)
+
+        def _on_approval(req: Dict[str, Any]) -> None:
+            if not self._stopped:
+                self.approval_requested.emit(req)
+                self.task_paused_changed.emit(True)
+
+        def _run_job() -> Dict[str, Any]:
+            outcome = runner.run_goal(
+                rec.id,
+                clean_goal,
+                max_steps=rec.max_steps,
+                pause_after_step=bool(pause_after_step),
+                pre_approval_grant=pre_approval_grant,
+                unattended=bool(unattended),
+                on_step_callback=_on_step,
+                on_approval_callback=_on_approval,
+            )
+            outcome_out = dict(outcome) if isinstance(outcome, dict) else {"job_id": rec.id, "status": "completed"}
+            outcome_out.setdefault("job_id", rec.id)
+            outcome_out.setdefault("goal", clean_goal)
+            outcome_out.setdefault("source_session_id", source_session_id)
+            outcome_out.setdefault("scheduled_task_id", scheduled_task_id)
+            if not self._stopped:
+                self.task_paused_changed.emit(False)
+                self.job_completed.emit(outcome_out)
+                self.jobs_updated.emit(self.list_jobs())
+            return outcome_out
+
+        if async_call:
+            threading.Thread(target=_run_job, daemon=True, name=f"UbuntuAuto-{rec.id}").start()
+            return {"job_id": rec.id, "status": JobStatus.RUNNING.value, "goal": clean_goal}
+
+        return _run_job()
+
+    def pause_task(self, job_id: Optional[str] = None, *, after_current_step: bool = True) -> Dict[str, Any]:
+        jid = self._resolve_active_job_id(job_id)
+        if not jid:
+            return {"status": "idle", "message": "No active Ubuntu task to pause."}
+        if self._runner is not None and hasattr(self._runner, "pause"):
+            res = self._runner.pause(jid, after_current_step=after_current_step)
+        else:
+            rec = self.task_client.pause_task(jid, after_current_step=after_current_step)
+            res = {"status": rec.status if rec else "not_found", "job_id": jid, "pause_after_step": after_current_step}
+        if not self._stopped and not after_current_step:
+            self.task_paused_changed.emit(True)
+        return res
+
+    def resume_task(self, job_id: Optional[str] = None, *, instruction: Optional[str] = None) -> Dict[str, Any]:
+        jid = self._resolve_active_job_id(job_id)
+        if not jid:
+            return {"status": "idle", "message": "No paused Ubuntu task to resume."}
+        if self._runner is not None and hasattr(self._runner, "resume"):
+            res = self._runner.resume(jid, instruction=instruction)
+        else:
+            rec = self.task_client.resume_task(jid, instruction=instruction)
+            res = {"status": rec.status if rec else "not_found", "job_id": jid, "instruction": instruction}
+        if not self._stopped:
+            self.task_paused_changed.emit(False)
+        return res
+
+    def takeover_task(
+        self,
+        job_id: Optional[str] = None,
+        *,
+        active: bool = True,
+        handoff_note: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        jid = self._resolve_active_job_id(job_id)
+        if not jid:
+            return {"status": "idle", "message": "No active Ubuntu task for takeover."}
+        if self._runner is not None and hasattr(self._runner, "takeover"):
+            res = self._runner.takeover(jid, active=active, handoff_note=handoff_note)
+        else:
+            rec = self.task_client.takeover_task(jid, active=active, handoff_note=handoff_note or "")
+            res = {"status": rec.status if rec else "not_found", "job_id": jid, "active": active}
+        if not self._stopped:
+            self.task_paused_changed.emit(bool(active))
+        return res
+
+    def approve_task(self, job_id: str, approval_id: str, approved: bool) -> Dict[str, Any]:
+        if self._runner is not None and hasattr(self._runner, "approve"):
+            res = self._runner.approve(job_id, approval_id, approved)
+        else:
+            rec = self.task_client.approve_task(job_id, approval_id, approved)
+            res = {"status": rec.status if rec else "not_found", "job_id": job_id, "approved": approved}
+        if not self._stopped:
+            self.task_paused_changed.emit(not approved)
+        return res
+
+    def emergency_stop(self) -> Dict[str, Any]:
+        if self._runner is not None and hasattr(self._runner, "emergency_stop"):
+            res = self._runner.emergency_stop()
+        else:
+            res = self.task_client.emergency_stop()
+        if not self._stopped:
+            self.task_paused_changed.emit(False)
+            self.jobs_updated.emit(self.list_jobs())
+        return res

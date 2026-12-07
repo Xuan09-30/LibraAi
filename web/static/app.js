@@ -420,9 +420,54 @@
   // ---------------------------------------------------------------------------
   // MESSAGE DOM BUILDERS
   // ---------------------------------------------------------------------------
+  let _lastSuggestionFetchTs = 0;
+
+  function renderStarterSuggestions(items) {
+    const grid = $('starter-grid');
+    if (!grid || !Array.isArray(items) || !items.length) return;
+    grid.innerHTML = '';
+    for (const s of items.slice(0, 3)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'starter-card';
+      btn.setAttribute('data-prompt', String(s.prompt || s.title || '').trim());
+      if (s.source) btn.setAttribute('data-source', String(s.source));
+
+      const kicker = document.createElement('span');
+      kicker.className = 'starter-kicker';
+      kicker.textContent = String(s.kicker || 'Idea');
+
+      const title = document.createElement('span');
+      title.className = 'starter-title';
+      title.textContent = String(s.title || s.prompt || '');
+
+      btn.appendChild(kicker);
+      btn.appendChild(title);
+      grid.appendChild(btn);
+    }
+  }
+
+  async function loadStarterSuggestions(force = false) {
+    if (!state.user) return;
+    const now = Date.now();
+    if (!force && now - _lastSuggestionFetchTs < 1500) return;
+    _lastSuggestionFetchTs = now;
+    try {
+      const resp = await apiFetch('/api/suggestions');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && Array.isArray(data.suggestions) && data.suggestions.length) {
+        renderStarterSuggestions(data.suggestions);
+      }
+    } catch (_) {}
+  }
+
   function showEmptyState(visible) {
     const empty = $('empty-state');
     if (empty) empty.hidden = !visible;
+    if (visible && state.user) {
+      loadStarterSuggestions(false);
+    }
   }
 
   function appendUserMessage(text, attachment = null) {
@@ -505,6 +550,10 @@
 
   function appendThoughtStep(shell, step) {
     if (!shell || !shell.thinkEl || !step) return;
+    const rawTitle = String(step.title || '').trim();
+    const rawDetail = String(step.detail || step.thought || '').trim();
+    if (!rawTitle && !rawDetail) return;
+
     shell.thinkEl.hidden = false;
     const stepsWrap = shell.thinkEl.querySelector('.thought-steps-list');
     if (!stepsWrap) return;
@@ -517,8 +566,8 @@
     num.textContent = step.step ? `${step.step}.` : '•';
 
     const txt = document.createElement('span');
-    const title = step.title ? `${step.title}: ` : '';
-    txt.textContent = `${title}${step.detail || ''}`;
+    const title = rawTitle ? `${rawTitle}${rawDetail ? ': ' : ''}` : '';
+    txt.textContent = `${title}${rawDetail}`;
 
     item.appendChild(num);
     item.appendChild(txt);
@@ -955,15 +1004,31 @@
           } else if (evt.type === 'thought_step' && evt.step) {
             appendThoughtStep(shell, evt.step);
           } else if (evt.type === 'clear') {
-            // Reset ONLY answer buffer — NEVER wipe thinkEl! (B4)
+            // Reset answer + partial tag buffers cleanly — NEVER wipe thinkEl! (B4, F8)
             activeStream.answerText = '';
+            activeStream.rawStreamBuf = '';
+            activeStream.inThinkTag = false;
             renderProgressive(false);
           } else if (evt.type === 'token') {
             ingestStreamToken(String(evt.content || ''));
             renderProgressive(false);
+          } else if (evt.type === 'error') {
+            flushStreamBuffer();
+            const errMsg = String(evt.message || 'Response interrupted.');
+            showToast(errMsg, 'error');
+            if (!activeStream.answerText.trim()) {
+              activeStream.answerText = errMsg;
+            } else if (evt.partial) {
+              activeStream.answerText += `\n\n_${errMsg}_`;
+            }
+            renderProgressive(true);
           } else if (evt.type === 'audio' && evt.audio_base64 && state.ttsEnabled) {
             audioPlayer.enqueueBase64Wav(evt.audio_base64);
           } else if (evt.type === 'done') {
+            flushStreamBuffer();
+            if (evt.reply_text && !activeStream.answerText.trim()) {
+              activeStream.answerText = String(evt.reply_text);
+            }
             activeStream.done = true;
             if (evt.token_metrics && state.user && state.user.is_host) {
               updateHudSpeed(evt.token_metrics.tokens_per_sec || evt.token_metrics.tok_per_sec);
@@ -972,6 +1037,7 @@
         }
       }
 
+      flushStreamBuffer();
       activeStream.done = true;
       renderProgressive(true);
       if (!activeStream.answerText && !activeStream.thinkText) {
@@ -985,6 +1051,7 @@
     } catch (err) {
       cancelProgressiveTimers();
       if (err && err.name === 'AbortError') {
+        flushStreamBuffer();
         if (activeStream && !activeStream.answerText && !activeStream.thinkText) {
           shell.row.remove();
         } else if (activeStream) {
@@ -993,12 +1060,27 @@
           attachAssistantActions(shell, activeStream.answerText);
         }
       } else {
+        flushStreamBuffer();
         shell.proseEl.textContent = `Could not reach Libra: ${err.message || 'Connection interrupted'}`;
       }
     } finally {
       activeStream = null;
       state.abortController = null;
       setStreamingUI(false);
+    }
+  }
+
+  function flushStreamBuffer() {
+    if (!activeStream || !activeStream.rawStreamBuf) return;
+    const rem = activeStream.rawStreamBuf;
+    activeStream.rawStreamBuf = '';
+    if (activeStream.inThinkTag) {
+      const cleaned = rem.replace(/<\/think>/gi, '');
+      activeStream.thinkText += cleaned;
+      activeStream.inThinkTag = false;
+    } else {
+      const cleaned = rem.replace(/<\/?think>/gi, '');
+      activeStream.answerText += cleaned;
     }
   }
 
@@ -1014,7 +1096,7 @@
           activeStream.rawStreamBuf = activeStream.rawStreamBuf.slice(closeIdx + 8);
           activeStream.inThinkTag = false;
         } else {
-          // Hold back up to 7 chars in case </think> splits across chunks
+          // Hold back up to 8 chars in case </think> splits across chunks
           const safeLen = Math.max(0, activeStream.rawStreamBuf.length - 8);
           if (safeLen > 0) {
             activeStream.thinkText += activeStream.rawStreamBuf.slice(0, safeLen);
@@ -1170,6 +1252,7 @@
           loadGamingBadge();
         }
         refreshFeedbackBadge();
+        loadStarterSuggestions();
         return;
       }
     } catch (_) {
@@ -1647,6 +1730,8 @@
     document.querySelectorAll('#settings-modal .settings-panel').forEach((panel) => {
       panel.hidden = panel.id !== `settings-tab-${tabName}`;
     });
+    const body = document.querySelector('#settings-modal .modal-body');
+    if (body) body.scrollTop = 0;
   }
 
   async function loadProfileFields() {
@@ -1658,6 +1743,7 @@
       $('prof-name').value = p.display_name || '';
       $('prof-location').value = p.location || '';
       $('prof-about').value = p.about_user || '';
+      if ($('prof-interests')) $('prof-interests').value = p.interests || '';
       $('prof-instructions').value = p.custom_instructions || '';
     } catch (_) {}
   }
@@ -1966,12 +2052,12 @@
     $('voice-btn')?.addEventListener('click', toggleVoiceRecording);
     $('export-chat-btn')?.addEventListener('click', exportCurrentSession);
 
-    // Curated starter prompt cards
-    document.querySelectorAll('.starter-card').forEach((card) => {
-      card.addEventListener('click', () => {
-        const p = card.getAttribute('data-prompt');
-        if (p) sendMessage(p);
-      });
+    // Delegated click listener for dynamic grounded starter suggestion cards
+    $('starter-grid')?.addEventListener('click', (e) => {
+      const card = e.target.closest('.starter-card');
+      if (!card) return;
+      const p = card.getAttribute('data-prompt');
+      if (p) sendMessage(p);
     });
 
     // Delegated copy-code buttons inside Markdown blocks
@@ -2107,6 +2193,7 @@
           display_name: $('prof-name').value.trim(),
           location: $('prof-location').value.trim(),
           about_user: $('prof-about').value.trim(),
+          interests: ($('prof-interests')?.value || '').trim(),
           custom_instructions: $('prof-instructions').value.trim(),
         }),
       });

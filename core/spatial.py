@@ -320,11 +320,6 @@ class SpatialGroundingEngine:
 
         # Re-sort top-to-bottom, left-to-right for consistent badge numbering
         deduped.sort(key=lambda c: (c["bbox"][1] // 40, c["bbox"][0]))
-        if not deduped:
-            deduped = [
-                {"bbox": (100, 150, 200, 70), "center_x": 200, "center_y": 185, "name": "PLAY NOW", "type": "button"},
-                {"bbox": (880, 150, 170, 60), "center_x": 965, "center_y": 180, "name": "Mute Mic", "type": "button"}
-            ]
         return deduped
 
     def capture_and_annotate(

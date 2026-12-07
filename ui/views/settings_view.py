@@ -259,9 +259,21 @@ class SettingsView(QWidget):
         # Web / Google OAuth config
         web_cfg = load_section("web_server", project_root=self.project_root)
         cid = str(web_cfg.get("google_client_id") or "").strip()
-        has_sec = bool(str(web_cfg.get("google_client_secret") or "").strip())
+        has_sec = bool(
+            str(web_cfg.get("google_client_secret") or "").strip()
+            or web_cfg.get("google_secret_in_keyring")
+        )
         self.google_client_id_input.setText(cid)
         self.oauth_state_badge.setText("Configured ✓" if (cid and has_sec) else ("Client ID saved" if cid else "Not configured"))
+
+        # Desktop UI preferences (gaming_override, display_name, briefing_city)
+        ui_cfg = load_section("desktop_ui", project_root=self.project_root)
+        saved_gaming = str(ui_cfg.get("gaming_override") or "auto").strip().lower()
+        g_idx = self.gaming_combo.findData(saved_gaming)
+        if g_idx >= 0:
+            self.gaming_combo.blockSignals(True)
+            self.gaming_combo.setCurrentIndex(g_idx)
+            self.gaming_combo.blockSignals(False)
 
         # GitHub config
         gh_cfg = load_section("github", project_root=self.project_root)
@@ -276,16 +288,18 @@ class SettingsView(QWidget):
         else:
             self.ubuntu_summary_lbl.setText("Ubuntu node is not yet connected. Open Ubuntu Live to complete guided setup.")
 
-        # Memory profile preferences
+        # Memory profile preferences (fall back to desktop_ui saved defaults)
+        city = str(ui_cfg.get("briefing_city") or "")
+        name = str(ui_cfg.get("display_name") or "")
         mem = self._memory_provider() if callable(self._memory_provider) else None
         if mem is not None and hasattr(mem, "get_preference"):
             try:
-                city = mem.get_preference("profile_city") or ""
-                name = mem.get_preference("profile_name") or ""
-                self.city_input.setText(str(city))
-                self.display_name_input.setText(str(name))
+                city = str(mem.get_preference("profile_city") or city)
+                name = str(mem.get_preference("profile_name") or name)
             except Exception:
                 pass
+        self.city_input.setText(city)
+        self.display_name_input.setText(name)
 
     def _on_theme_selected(self, idx: int):
         chosen = self.theme_combo.itemData(idx)

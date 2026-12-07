@@ -568,6 +568,65 @@ class AssistantView(QWidget):
             self.session_combo.setCurrentIndex(idx)
         self.session_combo.blockSignals(False)
 
+    def clear_conversation(self) -> None:
+        """Clears the conversation feed and collapses/resets the thinking trace drawer."""
+        self.terminal.clear()
+        self.trace_box.clear()
+        self._trace_entries.clear()
+        self.trace_toggle_btn.blockSignals(True)
+        self.trace_toggle_btn.setChecked(False)
+        self.trace_toggle_btn.blockSignals(False)
+        self.trace_toggle_btn.setText("▸ Thinking && Action Trace (0)")
+        self.trace_toggle_btn.hide()
+        self.trace_box.hide()
+        self.subtitle_label.setText("New thread ready — Say 'Hey Libra' or type below")
+
+    def load_session_messages(self, messages: List[Dict[str, Any]]) -> None:
+        """Clears current view and renders persisted user/assistant turns for a selected thread."""
+        self.clear_conversation()
+        if not messages:
+            return
+        for msg in messages:
+            role = str(msg.get("role") or "assistant").lower()
+            content = str(msg.get("content") or msg.get("text") or "").strip()
+            if not content:
+                continue
+            if role == "user":
+                self.append_message("USER", content)
+            elif role == "system":
+                self.append_message("SYSTEM", content)
+            else:
+                self.append_message("LIBRA", content)
+
+    def set_worker_ready_state(self, state: str, detail: str = "") -> None:
+        """Updates top status pill & banner with truthful worker lifecycle state."""
+        p = get_palette(self.theme)
+        st = str(state or "ready").strip().lower()
+        if st == "initializing":
+            label = detail or "Initializing engines…"
+            self.stat_box.setText("● Initializing · Local Workstation")
+            self.stat_box.setStyleSheet(
+                f"color: {p['warn']}; background: {p['warn_soft']}; "
+                f"border: 1px solid {p['border_default']}; border-radius: 7px; padding: 5px 11px; font-weight: 600; font-size: 12px;"
+            )
+            self.update_status_banner(label)
+        elif st == "error":
+            label = detail or "Worker Offline — Restarting or check Ollama"
+            self.stat_box.setText("● Error · Worker Offline")
+            self.stat_box.setStyleSheet(
+                f"color: {p['danger']}; background: {p['danger_soft']}; "
+                f"border: 1px solid {p['danger']}; border-radius: 7px; padding: 5px 11px; font-weight: 600; font-size: 12px;"
+            )
+            self.update_status_banner(f"Error: {label}" if not label.lower().startswith("error") else label)
+        else:
+            label = detail or "Ready — Say 'Hey Libra' or type below"
+            self.stat_box.setText("● Online · Local Workstation")
+            self.stat_box.setStyleSheet(
+                f"color: {p['ok']}; background: {p['ok_soft']}; "
+                f"border: 1px solid {p['border_default']}; border-radius: 7px; padding: 5px 11px; font-weight: 600; font-size: 12px;"
+            )
+            self.update_status_banner(label)
+
     def _toggle_trace_drawer(self, checked: bool):
         self.trace_box.setVisible(checked)
         prefix = "▾" if checked else "▸"
@@ -619,12 +678,15 @@ class AssistantView(QWidget):
     def update_status_banner(self, text: str):
         self.status_banner.setText(text)
         themes = get_status_themes(self.theme)
+        p = get_palette(self.theme)
         upper = str(text or "").upper()
-        if "SPEAKING" in upper:
+        if "ERROR" in upper or "OFFLINE" in upper or "FAILED" in upper:
+            t = {"bg": p["danger_soft"], "color": p["danger"], "border": p["danger"]}
+        elif "SPEAKING" in upper:
             t = themes["SPEAKING"]
         elif "RECORDING" in upper or "FOLLOW-UP" in upper or "LISTENING" in upper:
             t = themes["LISTENING"]
-        elif "PROCESSING" in upper or "TRANSCRIBING" in upper or "THINKING" in upper:
+        elif "PROCESSING" in upper or "TRANSCRIBING" in upper or "THINKING" in upper or "INITIALIZING" in upper:
             t = themes["THINKING"]
         else:
             t = themes["IDLE"]
