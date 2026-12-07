@@ -1,290 +1,257 @@
 import os
-
 import re
-
 import io
-
 import sys
-
+import html
 import hmac
 import json
-
 import time
+import secrets
 from datetime import datetime
-
 import wave
-
 import base64
-
 import logging
-
 import threading
-
 from typing import Optional, Dict, Any, List
 
-import numpy as np
-
-import soundfile as sf
-
-import scipy.signal
-
 from fastapi import (
-
     FastAPI, Request, Response, HTTPException, Depends,
-
     File, UploadFile, Query, Path, Body, WebSocket, WebSocketDisconnect, Form
-
 )
-
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse, RedirectResponse
-
 import urllib
-
 import urllib.parse
-
 import urllib.request
-
 import httpx
-
 import asyncio
-
 from fastapi.staticfiles import StaticFiles
-
 from fastapi.middleware.cors import CORSMiddleware
-
 from pydantic import BaseModel, Field
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-
 if PROJECT_ROOT not in sys.path:
-
     sys.path.insert(0, PROJECT_ROOT)
 
 from core.version import LIBRA_VERSION, get_full_version_string
-
-from core.orchestrator import SupervisorHub
-
-from core.llm import LocalLLM
-
+from core.config_manager import (
+    get_secret as _cm_get_secret,
+    load_merged_config as _cm_load_merged_config,
+    load_section as _cm_load_section,
+    save_local_config_section as _cm_save_local_config_section,
+    set_secret as _cm_set_secret,
+)
 from core.context_distiller import ContextDistiller
-
 from tools.system_monitor import SystemMonitor
-
 from tools.computer_use_agent import AutonomousComputerUseAgent
-
 from core.trust_guard import get_trust_guard
-
 from core.briefing import BriefingAndWorkspaces
-
 from tools.file_manager import FileManager
+
+
+def _create_default_supervisor_hub() -> Any:
+    from core.orchestrator import SupervisorHub
+    return SupervisorHub()
 
 logger = logging.getLogger("libra.web")
 
 # ---------------------------------------------------------------------------
-
-# CONFIGURATION LOADER
-
+# CONFIGURATION LOADER (via unified core/config_manager.py)
 # ---------------------------------------------------------------------------
 
-DEFAULT_CONFIG = {
-
+DEFAULT_CONFIG: Dict[str, Any] = {
     "host": "127.0.0.1",
-
     "port": 8765,
-
     "admin_email": "REDACTED",
-
-    "allowed_gmail": "REDACTED",
-
+    "allowed_gmail": "",
     "access_token": "libra_access_token_phase10_secure",
-
-    "enabled": True
-
+    "enabled": True,
+    "allow_guest_trial": True,
+    "cors_origins": [],
 }
 
+
 def load_web_config(config_path: str = "config.json") -> Dict[str, Any]:
-
-    full_path = os.path.join(PROJECT_ROOT, config_path)
-
+    """
+    Loads unified web server configuration:
+      DEFAULT_CONFIG -> config.json -> config.local.json -> environment variables.
+    Ensures `admin_email` overrides in `config.local.json` are never shadowed by a
+    stale default `allowed_gmail`.
+    """
     cfg = dict(DEFAULT_CONFIG)
+    merged = _cm_load_merged_config(config_path=config_path)
+    web_sec = merged.get("web_server", {})
+    if isinstance(web_sec, dict):
+        cfg.update(web_sec)
 
-    if os.path.exists(full_path):
+    for k in (
+        "cloudflare_access",
+        "tailscale",
+        "cloudflare_quick_tunnel_fallback",
+        "allow_custom_user_email_header",
+    ):
+        if k in merged:
+            cfg[k] = merged[k]
 
-        try:
-
-            with open(full_path, "r", encoding="utf-8") as f:
-
-                raw_cfg = json.load(f)
-
-                web_sec = raw_cfg.get("web_server", {})
-
-                cfg.update(web_sec)
-
-                if "allowed_gmail" not in cfg and "admin_email" in cfg:
-
-                    cfg["allowed_gmail"] = cfg["admin_email"]
-
-                for k in ["cloudflare_access", "tailscale", "cloudflare_quick_tunnel_fallback", "allow_custom_user_email_header"]:
-                    if k in raw_cfg:
-                        cfg[k] = raw_cfg[k]
-
-        except Exception as e:
-
-            logger.warning(f"Error reading config.json for web_server: {e}")
-
-    # Merge uncommitted local secrets if config.local.json exists
-
-    local_path = os.path.join(PROJECT_ROOT, "config.local.json")
-
-    if os.path.exists(local_path):
-
-        try:
-
-            with open(local_path, "r", encoding="utf-8") as f:
-
-                local_raw = json.load(f)
-
-                web_sec = local_raw.get("web_server", {})
-
-                cfg.update(web_sec)
-
-                if "allowed_gmail" not in cfg and "admin_email" in cfg:
-
-                    cfg["allowed_gmail"] = cfg["admin_email"]
-
-        except Exception as e:
-
-            logger.warning(f"Error reading config.local.json for web_server: {e}")
+    # Fix allowed_gmail shadowing: if allowed_gmail is blank or a placeholder, inherit admin_email
+    admin_val = str(cfg.get("admin_email") or "").strip()
+    allowed_val = str(cfg.get("allowed_gmail") or "").strip()
+    if not allowed_val or (allowed_val == "REDACTED" and admin_val and admin_val != "REDACTED"):
+        cfg["allowed_gmail"] = admin_val or "REDACTED"
 
     # Environment variable overrides
-
     if "LIBRA_ADMIN_EMAIL" in os.environ:
-
-        cfg["admin_email"] = os.environ["LIBRA_ADMIN_EMAIL"]
-
-        cfg["allowed_gmail"] = os.environ["LIBRA_ADMIN_EMAIL"]
-
+        cfg["admin_email"] = os.environ["LIBRA_ADMIN_EMAIL"].strip()
+        cfg["allowed_gmail"] = cfg["admin_email"]
     if "LIBRA_ACCESS_TOKEN" in os.environ:
-
-        cfg["access_token"] = os.environ["LIBRA_ACCESS_TOKEN"]
-
+        cfg["access_token"] = os.environ["LIBRA_ACCESS_TOKEN"].strip()
     if "LIBRA_WEB_PORT" in os.environ:
-
         try:
-
             cfg["port"] = int(os.environ["LIBRA_WEB_PORT"])
-
         except ValueError:
-
             pass
+    if "LIBRA_ALLOW_GUEST_TRIAL" in os.environ:
+        cfg["allow_guest_trial"] = os.environ["LIBRA_ALLOW_GUEST_TRIAL"].strip().lower() in ("1", "true", "yes", "on")
 
     return cfg
 
+
 def load_github_config(config_path: str = "config.json") -> Dict[str, Any]:
-    full_path = os.path.join(PROJECT_ROOT, config_path)
-    local_path = os.path.join(PROJECT_ROOT, "config.local.json")
-    gh = {}
-    if os.path.exists(full_path):
-        try:
-            with open(full_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                val = data.get("github", {})
-                if isinstance(val, dict):
-                    gh.update(val)
-        except Exception:
-            pass
-    if os.path.exists(local_path):
-        try:
-            with open(local_path, "r", encoding="utf-8") as f:
-                local_data = json.load(f)
-                val = local_data.get("github", {})
-                if isinstance(val, dict) and val.get("token"):
-                    gh.update(val)
-        except Exception:
-            pass
-    if "GITHUB_TOKEN" in os.environ:
-        gh["token"] = os.environ["GITHUB_TOKEN"]
+    """Loads GitHub integration settings via unified config_manager + GITHUB_TOKEN env."""
+    defaults = {"enabled": False, "repo": "REDACTED/LibraAi", "token": ""}
+    gh = _cm_load_section("github", defaults=defaults, config_path=config_path)
+    if "GITHUB_TOKEN" in os.environ and os.environ["GITHUB_TOKEN"].strip():
+        gh["token"] = os.environ["GITHUB_TOKEN"].strip()
         gh["enabled"] = True
-    return gh or {"enabled": False, "repo": "REDACTED/LibraAi", "token": ""}
+    return gh
+
+
+def _render_auth_page(title: str, heading: str, body_html: str, script_js: str = "") -> str:
+    """Renders server-side auth/callback pages in the unified Obsidian Linen & Warm Brass palette."""
+    safe_title = html.escape(title)
+    safe_heading = html.escape(heading)
+    script_block = f"<script>{script_js}</script>" if script_js else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{safe_title} — Libra</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      background: radial-gradient(900px 520px at 50% -10%, rgba(225, 163, 71, 0.08), transparent 70%), #141210;
+      color: #f1ede8;
+      font-family: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px;
+    }}
+    .card {{
+      background: #1c1917;
+      border: 1px solid rgba(236, 228, 218, 0.13);
+      border-top-color: rgba(236, 228, 218, 0.22);
+      border-radius: 16px;
+      max-width: 480px; width: 100%; padding: 32px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }}
+    .brand {{
+      font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase;
+      color: #e1a347; font-weight: 600; margin-bottom: 10px;
+    }}
+    h1 {{
+      font-family: Georgia, "Fraunces", serif;
+      font-size: 24px; font-weight: 600; letter-spacing: -0.02em;
+      margin-bottom: 10px; color: #f1ede8;
+    }}
+    p {{ font-size: 14px; line-height: 1.6; color: #beb8b0; margin-bottom: 16px; }}
+    code {{
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px; color: #e1a347; background: #171513;
+      padding: 2px 6px; border-radius: 5px;
+    }}
+    .uri-box {{
+      background: #171513; border: 1px solid rgba(236, 228, 218, 0.13); border-radius: 10px;
+      padding: 11px 13px; font-family: "JetBrains Mono", ui-monospace, Menlo, monospace;
+      font-size: 12px; color: #f1ede8; word-break: break-all; margin-bottom: 18px; user-select: all;
+    }}
+    .field {{ margin-bottom: 14px; }}
+    label {{ display: block; font-size: 12.5px; font-weight: 500; color: #beb8b0; margin-bottom: 6px; }}
+    input {{
+      width: 100%; background: #1a1816; border: 1px solid rgba(236, 228, 218, 0.14);
+      border-radius: 10px; padding: 11px 13px; color: #f1ede8; font-size: 14px; outline: none;
+      transition: border-color 0.16s ease;
+    }}
+    input:focus {{ border-color: #e1a347; }}
+    .status {{ font-size: 13px; margin-bottom: 14px; display: none; padding: 10px 12px; border-radius: 10px; }}
+    .status.err {{ display: block; background: rgba(222, 88, 74, 0.14); color: #f8b4ad; border: 1px solid rgba(222, 88, 74, 0.3); }}
+    .btn {{
+      display: inline-block; text-align: center; text-decoration: none;
+      width: 100%; background: #e1a347; color: #19140f; border: none; border-radius: 10px;
+      padding: 12px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+      transition: background 0.16s ease;
+    }}
+    .btn:hover {{ background: #ebb35c; }}
+    .btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+    .back {{ display: block; text-align: center; margin-top: 18px; color: #928b83; font-size: 13px; text-decoration: none; }}
+    .back:hover {{ color: #f1ede8; }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">Libra Companion</div>
+    <h1>{safe_heading}</h1>
+    {body_html}
+  </main>
+  {script_block}
+</body>
+</html>"""
+
 
 # ---------------------------------------------------------------------------
-
-# AUDIO CONVERSION UTILITIES
-
+# AUDIO CONVERSION UTILITIES (lazy imports so server imports cleanly headless)
 # ---------------------------------------------------------------------------
 
-def convert_to_16k_mono_pcm(audio_bytes: bytes) -> np.ndarray:
-
+def convert_to_16k_mono_pcm(audio_bytes: bytes) -> Any:
     """
-
     Converts arbitrary incoming audio bytes (WebM Opus, OGG, WAV, MP3, FLAC) to
-
     a 16kHz mono float32 numpy array normalized to [-1.0, 1.0] for faster-whisper.
-
     """
+    import numpy as np
 
     if not audio_bytes:
-
         return np.zeros(0, dtype=np.float32)
 
     # 1. Primary decoder: PyAV (FFmpeg) handles WebM/Opus recorded by mobile Chrome seamlessly
-
     try:
-
         import av
-
         with av.open(io.BytesIO(audio_bytes)) as container:
-
             resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
-
             frames = []
-
             for frame in container.decode(audio=0):
-
                 for rf in resampler.resample(frame):
-
                     frames.append(rf.to_ndarray()[0])
-
             if frames:
-
                 return np.clip(np.concatenate(frames), -1.0, 1.0)
-
     except Exception as e:
-
         logger.debug(f"PyAV audio decoding fallback: {e}")
 
     # 2. Secondary decoder: soundfile (for standard WAV/FLAC)
-
     try:
-
+        import soundfile as sf
         data, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
-
         if data.ndim > 1:
-
             data = np.mean(data, axis=1)
-
         if sr != 16000:
-
+            import scipy.signal
             num_samples = int(len(data) * 16000 / sr)
-
             data = scipy.signal.resample(data, num_samples).astype(np.float32)
-
         return np.clip(data, -1.0, 1.0)
-
     except Exception:
-
         pass
 
     # 3. Fallback: treat as raw 16-bit PCM (16000 Hz)
-
     try:
-
         pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-
         return np.clip(pcm, -1.0, 1.0)
-
     except Exception:
-
         return np.zeros(0, dtype=np.float32)
 
 def get_or_init_tts(supervisor):
@@ -415,11 +382,17 @@ class GameKillRequest(BaseModel):
 
 class UpdateVaultFactRequest(BaseModel):
 
-    value: str = Field(..., description="Updated fact text content")
+    value: Optional[str] = Field(None, description="Updated fact text content")
 
     category: Optional[str] = Field(None, description="Updated category")
 
     pinned: Optional[bool] = Field(None, description="Updated pin status")
+
+class GuestTokenCreateRequest(BaseModel):
+
+    label: str = Field("Guest", description="Display name for the guest invite")
+
+    expires_in_days: Optional[int] = Field(7, description="Number of days until token expires")
 
 class TrustConfirmRequest(BaseModel):
 
@@ -535,7 +508,7 @@ def verify_cloudflare_access_jwt(
 # ---------------------------------------------------------------------------
 # FASTAPI APPLICATION FACTORY
 # ---------------------------------------------------------------------------
-def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.json") -> FastAPI:
+def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> FastAPI:
 
     cfg = load_web_config(config_path)
 
@@ -554,28 +527,36 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
     )
 
+    cors_origins = list(cfg.get("cors_origins") or [])
+    port_num = int(cfg.get("port", 8765))
+    default_origins = [
+        f"http://localhost:{port_num}",
+        f"http://127.0.0.1:{port_num}",
+        "http://localhost:8765",
+        "http://127.0.0.1:8765",
+    ]
+    for orig in default_origins:
+        if orig not in cors_origins:
+            cors_origins.append(orig)
+
     app.add_middleware(
-
         CORSMiddleware,
-
-        allow_origins=["*"],
-
+        allow_origins=cors_origins,
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-zA-Z0-9-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)$",
         allow_credentials=True,
-
-        allow_methods=["*"],
-
-        allow_headers=["*"],
-
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Libra-Token", "X-Requested-With"],
     )
 
-    supervisor: SupervisorHub = hub if hub is not None else SupervisorHub()
-
+    supervisor: Any = hub if hub is not None else _create_default_supervisor_hub()
     monitor = SystemMonitor()
 
     app.state.rate_limit_max_requests = int(cfg.get("rate_limit_per_minute", 60))
     app.state.rate_limit_window_sec = 60.0
     app.state.rate_limit_buckets = {}
     app.state.trusted_proxy_ips = {"127.0.0.1", "::1", "localhost", "testclient"}
+    app.state.allow_guest_trial = bool(cfg.get("allow_guest_trial", True))
+    app.state.llm_request_lock = threading.RLock()
 
     cf_cfg = cfg.get("cloudflare_access", {})
     ts_cfg = cfg.get("tailscale", {})
@@ -585,8 +566,48 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
     app.state.cloudflare_access_certs_url = str(cf_cfg.get("certs_url", "")).strip()
     app.state.tailscale_enabled = bool(ts_cfg.get("enabled", False))
     app.state.allow_custom_user_email_header = bool(cfg.get("allow_custom_user_email_header", False))
-
     app.state.active_tunnel = cfg.get("active_tunnel", "none")
+
+    extra_host_emails = {
+        str(e).strip().lower()
+        for e in (cfg.get("allowed_host_emails") or [])
+        if str(e).strip()
+    }
+    if admin_email:
+        extra_host_emails.add(admin_email)
+
+    def _is_host_email(email_addr: str) -> bool:
+        clean = (email_addr or "").strip().lower()
+        return bool(clean and clean in extra_host_emails)
+
+    def _is_direct_localhost(request: Optional[Request]) -> bool:
+        if request is None:
+            return False
+        client_host = request.client.host if getattr(request, "client", None) else ""
+        is_proxied = bool(request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"))
+        return (not is_proxied) and (client_host in ("127.0.0.1", "::1", "localhost"))
+
+    def _is_https_request(request: Optional[Request]) -> bool:
+        if request is None:
+            return False
+        host_hdr = (request.headers.get("host") or "").lower()
+        return (
+            request.headers.get("x-forwarded-proto", "").lower() == "https"
+            or getattr(getattr(request, "url", None), "scheme", "") == "https"
+            or "trycloudflare" in host_hdr
+            or "ngrok" in host_hdr
+        )
+
+    def _set_auth_cookie(response: Response, token_val: str, request: Optional[Request] = None, max_age: int = 2592000):
+        response.set_cookie(
+            key="libra_auth",
+            value=token_val,
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
 
     def _resolve_client_ip(request: Optional[Request]) -> str:
         """
@@ -631,10 +652,10 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
     app.state.resolve_client_ip = _resolve_client_ip
 
-    def _enforce_rate_limit(bucket_key: str):
+    def _enforce_rate_limit(bucket_key: str, max_override: Optional[int] = None, window_override: Optional[float] = None):
         now_ts = time.time()
-        max_reqs = getattr(app.state, "rate_limit_max_requests", 60)
-        win_sec = getattr(app.state, "rate_limit_window_sec", 60.0)
+        max_reqs = max_override if max_override is not None else getattr(app.state, "rate_limit_max_requests", 60)
+        win_sec = window_override if window_override is not None else getattr(app.state, "rate_limit_window_sec", 60.0)
         buckets = getattr(app.state, "rate_limit_buckets", {})
         history = [t for t in buckets.get(bucket_key, []) if now_ts - t < win_sec]
         if len(history) >= max_reqs:
@@ -646,27 +667,96 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         history.append(now_ts)
         buckets[bucket_key] = history
 
+    def _resolve_token_identity(token: str) -> Optional[Dict[str, Any]]:
+        """Validates a bearer/cookie token against master token, user tokens, and guest tokens."""
+        clean_tok = (token or "").strip()
+        if not clean_tok:
+            return None
+
+        # Host Master Token (constant-time comparison via hmac.compare_digest)
+        if access_token and hmac.compare_digest(clean_tok.encode("utf-8"), str(access_token).encode("utf-8")):
+            return {
+                "authenticated": True,
+                "role": "host",
+                "is_host": True,
+                "method": "master_token",
+                "token": clean_tok,
+                "email": admin_email,
+                "label": "Host Admin",
+            }
+
+        memory = getattr(supervisor.llm, "memory", None)
+        if memory and hasattr(memory, "validate_user_token"):
+            user_info = memory.validate_user_token(clean_tok)
+            if isinstance(user_info, dict) and user_info.get("email"):
+                u_role = str(user_info.get("role", "guest")).lower()
+                return {
+                    "authenticated": True,
+                    "role": u_role,
+                    "is_host": u_role == "host",
+                    "method": "user_token",
+                    "token": clean_tok,
+                    "email": str(user_info.get("email", "")).strip().lower(),
+                    "label": user_info.get("display_name") or "User",
+                }
+
+        if memory and hasattr(memory, "validate_guest_token"):
+            guest_info = memory.validate_guest_token(clean_tok)
+            if isinstance(guest_info, dict):
+                raw_label = str(guest_info.get("label") or "Guest").strip()
+                if raw_label.lower().startswith("guest-"):
+                    g_email = f"{raw_label.lower()}@guest.libra.local"
+                    disp_label = "Guest"
+                else:
+                    slug = re.sub(r"[^a-z0-9._-]", "_", raw_label.lower().replace(" ", "_")) or "guest"
+                    g_email = f"{slug}@guest.local"
+                    disp_label = raw_label
+                return {
+                    "authenticated": True,
+                    "role": "guest",
+                    "is_host": False,
+                    "method": "guest_token",
+                    "token": clean_tok,
+                    "email": g_email,
+                    "label": disp_label,
+                }
+        return None
+
+    def _assert_session_access(session_id: str, auth: Dict[str, Any], allow_nonexistent: bool = False) -> Optional[str]:
+        """Enforces strict multi-tenant session ownership (403 on cross-user or non-host 'default')."""
+        role = str(auth.get("role", "guest")).lower()
+        user_email = str(auth.get("email") or "").strip().lower()
+        if role != "host" and session_id == "default":
+            raise HTTPException(status_code=403, detail="Forbidden: Host default session is protected.")
+        memory = getattr(supervisor.llm, "memory", None)
+        if memory and hasattr(memory, "get_session_owner"):
+            owner = memory.get_session_owner(session_id)
+            if owner is not None:
+                clean_owner = str(owner).strip().lower()
+                if clean_owner and clean_owner != user_email:
+                    raise HTTPException(status_code=403, detail="Forbidden: You do not have access to this session.")
+                if not clean_owner and role != "host":
+                    raise HTTPException(status_code=403, detail="Forbidden: Protected session cannot be accessed.")
+                return clean_owner
+            elif not allow_nonexistent:
+                return None
+        return None
+
     static_dir = os.path.join(os.path.dirname(__file__), "static")
 
     # -----------------------------------------------------------------------
-
     # ZERO-TRUST CLOUDFLARE & TOKEN AUTHENTICATION DEPENDENCY
-
     # -----------------------------------------------------------------------
 
     def authenticate_request(request: Request) -> Dict[str, Any]:
         """
         Enforces Cloudflare / Token / Localhost Identity Lock:
-        1. Cloudflare Access Google OAuth: 'Cf-Access-Authenticated-User-Email'.
-        2. Custom identity header: 'X-User-Email'.
-        3. Tailscale identity header: 'Tailscale-User-Login'.
-        4. Bearer token / 'x-libra-token' / '?token=...' / cookie 'libra_token'.
-        5. Direct localhost access on the host PC (when no external proxy header is present).
+        1. Cloudflare Access Google OAuth: 'Cf-Access-Authenticated-User-Email' + verified RS256 JWT.
+        2. Custom identity header: 'X-User-Email' (only when explicitly enabled).
+        3. Tailscale identity header: 'Tailscale-User-Login' (only when explicitly enabled).
+        4. Bearer token / 'x-libra-token' / '?token=...' / cookie 'libra_token' / 'libra_auth'.
+        5. Direct localhost access on the host PC (when no external proxy header or invalid token is present).
         """
-        # 1. Header-based email identity (Cloudflare Access / Tailscale / X-User-Email)
-        # Round 3 Item 1: authenticate_request must NOT trust Cf-Access-Authenticated-User-Email
-        # or Tailscale-User-Login unless the matching proxy is explicitly enabled in config.
-        # For Cloudflare Access, verify the Cf-Access-Jwt-Assertion JWT.
         email = None
         cf_access_enabled = getattr(app.state, "cloudflare_access_enabled", False)
         ts_enabled = getattr(app.state, "tailscale_enabled", False)
@@ -709,18 +799,25 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         if email:
             clean_email = email.lower().strip()
-            if clean_email == admin_email or clean_email.startswith(admin_email.split("@")[0]):
-                return {"authenticated": True, "role": "host", "method": "identity_header", "email": clean_email}
-            else:
-                memory = getattr(supervisor.llm, "memory", None)
-                if memory and hasattr(memory, "get_user_by_email"):
-                    u = memory.get_user_by_email(clean_email)
-                    if u:
-                        return {"authenticated": True, "role": u.get("role", "tester"), "method": "identity_header", "email": clean_email, "label": u.get("display_name", "User")}
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Forbidden: Identity '{clean_email}' is not authorized to access Project Libra."
-                )
+            if _is_host_email(clean_email):
+                return {"authenticated": True, "role": "host", "is_host": True, "method": "identity_header", "email": clean_email}
+            memory = getattr(supervisor.llm, "memory", None)
+            if memory and hasattr(memory, "get_user_by_email"):
+                u = memory.get_user_by_email(clean_email)
+                if u:
+                    u_role = str(u.get("role", "tester")).lower()
+                    return {
+                        "authenticated": True,
+                        "role": u_role,
+                        "is_host": u_role == "host",
+                        "method": "identity_header",
+                        "email": clean_email,
+                        "label": u.get("display_name", "User"),
+                    }
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: Identity '{clean_email}' is not authorized to access Project Libra."
+            )
 
         # 2. Token-based authentication
         auth_header = request.headers.get("authorization", "")
@@ -736,47 +833,25 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         elif "libra_auth" in request.cookies:
             token = request.cookies.get("libra_auth", "").strip()
 
-        # Host Master Token (constant-time comparison via hmac.compare_digest)
-        if token and access_token and hmac.compare_digest(token.encode("utf-8"), str(access_token).encode("utf-8")):
-            return {"authenticated": True, "role": "host", "method": "master_token", "token": token, "email": admin_email, "label": "Host Admin"}
+        if token:
+            resolved = _resolve_token_identity(token)
+            if resolved:
+                return resolved
 
-        # Per-User Unique Token (Multi-User Registered Users or Guest Tokens)
-        memory = getattr(supervisor.llm, "memory", None)
-        if memory and hasattr(memory, "validate_user_token") and token:
-            user_info = memory.validate_user_token(token)
-            if user_info:
-                return {
-                    "authenticated": True,
-                    "role": user_info.get("role", "guest"),
-                    "method": "user_token",
-                    "token": token,
-                    "email": user_info.get("email", ""),
-                    "label": user_info.get("display_name", "User")
-                }
-
-        # Legacy Guest Access Token fallback
-        if memory and hasattr(memory, "validate_guest_token") and token:
-            guest_info = memory.validate_guest_token(token)
-            if guest_info:
-                return {
-                    "authenticated": True,
-                    "role": "guest",
-                    "method": "guest_token",
-                    "token": token,
-                    "email": f"{guest_info.get('label', 'Guest').lower().replace(' ', '_')}@guest.local",
-                    "label": guest_info.get("label", "Guest")
-                }
-
-        # 3. Direct Localhost Host Access (when no invalid token was supplied and not proxied via Cloudflare)
-        client_host = request.client.host if request.client else ""
-        is_proxied = bool(request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"))
-        if not token and not is_proxied and client_host in ("127.0.0.1", "::1", "localhost"):
-            return {"authenticated": True, "role": "host", "method": "localhost_direct", "email": admin_email}
+        # 3. Direct Localhost Host Access (when no invalid token was supplied and not proxied)
+        if not token and _is_direct_localhost(request):
+            return {"authenticated": True, "role": "host", "is_host": True, "method": "localhost_direct", "email": admin_email}
 
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Valid authentication credentials required."
         )
+
+    async def require_host(auth: Dict[str, Any] = Depends(authenticate_request)) -> Dict[str, Any]:
+        """FastAPI dependency enforcing Host RBAC prior to multipart/body validation."""
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Host permission required.")
+        return auth
 
     # -----------------------------------------------------------------------
 
@@ -796,7 +871,11 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         if os.path.exists(index_file):
 
-            return FileResponse(index_file, media_type="text/html")
+            return FileResponse(
+                index_file,
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"}
+            )
 
         return HTMLResponse("<h1>Project Libra Web Agent Online</h1>", status_code=200)
 
@@ -829,7 +908,11 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         if os.path.exists(sw):
 
-            return FileResponse(sw, media_type="application/javascript")
+            return FileResponse(
+                sw,
+                media_type="application/javascript",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"}
+            )
 
         raise HTTPException(status_code=404, detail="Service worker not found")
 
@@ -894,57 +977,77 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
             "filename": clean_filename,
 
+            "saved_name": saved_name,
+
             "file_path": saved_path,
 
             "file_type": file_type,
 
             "file_size": len(content),
 
+            "url": f"/api/files/{saved_name}",
+
             "preview_url": f"/api/files/{saved_name}"
 
         }
 
+    _INLINE_UNSAFE_EXTS = {".svg", ".svgz", ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs"}
+    _ALLOWED_ASSET_CATEGORIES = {"plots", "charts", "generated", "images"}
+
+    def _safe_file_response(target_path: str) -> FileResponse:
+        import mimetypes
+        ext = os.path.splitext(target_path)[1].lower()
+        mime_type, _ = mimetypes.guess_type(target_path)
+        headers = {"X-Content-Type-Options": "nosniff"}
+        if ext in _INLINE_UNSAFE_EXTS:
+            return FileResponse(
+                target_path,
+                filename=os.path.basename(target_path),
+                media_type="application/octet-stream",
+                headers=headers,
+            )
+        return FileResponse(target_path, media_type=mime_type or "application/octet-stream", headers=headers)
+
     @app.get("/api/files/{filename}")
     async def get_uploaded_file(filename: str, auth: Dict[str, Any] = Depends(authenticate_request)):
         safe_name = os.path.basename(filename)
+        if not safe_name or safe_name in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid filename")
         user_ns = re.sub(r"[^a-z0-9._@-]", "_", (auth.get("email") or auth.get("role") or "anonymous").strip().lower()) or "anonymous"
-        user_target = os.path.join(upload_dir, user_ns, safe_name)
-        target_path = user_target if os.path.isfile(user_target) else os.path.join(upload_dir, safe_name)
-        if not os.path.isfile(target_path):
+        user_dir_real = os.path.realpath(os.path.join(upload_dir, user_ns))
+        user_target = os.path.realpath(os.path.join(user_dir_real, safe_name))
+        target_path = None
+        if user_target.startswith(user_dir_real + os.sep) and os.path.isfile(user_target):
+            target_path = user_target
+        elif auth.get("role") == "host":
+            root_real = os.path.realpath(upload_dir)
+            fallback_target = os.path.realpath(os.path.join(root_real, safe_name))
+            if fallback_target.startswith(root_real + os.sep) and os.path.isfile(fallback_target):
+                target_path = fallback_target
+        if not target_path:
             raise HTTPException(status_code=404, detail="File not found")
-
-        # Infer MIME
-
-        import mimetypes
-
-        mime_type, _ = mimetypes.guess_type(target_path)
-
-        return FileResponse(target_path, media_type=mime_type or "application/octet-stream")
+        return _safe_file_response(target_path)
 
     @app.get("/api/assets/{category}/{filename}")
-
-    async def get_asset_file(category: str, filename: str):
-
-        safe_cat = os.path.basename(category)
-
+    async def get_asset_file(
+        category: str,
+        filename: str,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        safe_cat = os.path.basename(category).strip().lower()
+        if safe_cat not in _ALLOWED_ASSET_CATEGORIES:
+            raise HTTPException(status_code=403, detail="Forbidden: Asset category is not accessible.")
         safe_file = os.path.basename(filename)
-
-        target = os.path.join(PROJECT_ROOT, "assets", safe_cat, safe_file)
-
-        if not os.path.isfile(target):
-
+        if not safe_file or safe_file in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid asset filename.")
+        cat_root = os.path.realpath(os.path.join(PROJECT_ROOT, "assets", safe_cat))
+        target = os.path.realpath(os.path.join(cat_root, safe_file))
+        if not target.startswith(cat_root + os.sep) or not os.path.isfile(target):
             raise HTTPException(status_code=404, detail="Asset not found")
-
-        import mimetypes
-
-        mime_type, _ = mimetypes.guess_type(target)
-
-        return FileResponse(target, media_type=mime_type or "application/octet-stream")
+        return _safe_file_response(target)
 
     # -----------------------------------------------------------------------
-
-    # MEMORY VAULT API (Phase 11 Obsidian Sync)
-
+    # MEMORY VAULT API (Phase 11 Obsidian Sync — Host Only)
     # -----------------------------------------------------------------------
 
     @app.get("/api/vault")
@@ -957,72 +1060,50 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             raise HTTPException(status_code=403, detail="Forbidden: Memory Vault is restricted to Host.")
 
         memory = getattr(supervisor.llm, "memory", None)
-
         if memory and hasattr(memory, "get_vault_facts"):
-
-            facts = memory.get_vault_facts(query=q, category=category)
-
+            try:
+                facts = memory.get_vault_facts(query=q, category=category, exclude_guest_namespaces=True)
+            except TypeError:
+                facts = memory.get_vault_facts(query=q, category=category)
             return {"status": "success", "facts": facts, "count": len(facts)}
-
         return {"status": "error", "message": "Memory offline", "facts": []}
 
-    @app.post("/api/vault")
+    @app.post("/api/vault", dependencies=[Depends(require_host)])
     async def create_vault_fact_api(
         req: VaultFactRequest = Body(...),
-        auth: Dict[str, Any] = Depends(authenticate_request)
+        auth: Dict[str, Any] = Depends(require_host)
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Memory Vault is restricted to Host.")
-
         memory = getattr(supervisor.llm, "memory", None)
-
         if memory and hasattr(memory, "upsert_semantic_fact"):
-
             fid = memory.upsert_semantic_fact(
-
                 entity=req.entity,
-
                 relation=req.relation,
-
                 value=req.value,
-
                 category=req.category or "general",
-
                 pinned=bool(req.pinned)
-
             )
-
             return {"status": "success", "id": fid}
-
         return {"status": "error", "message": "Memory offline"}
 
-    @app.put("/api/vault/{fact_id}")
+    @app.put("/api/vault/{fact_id}", dependencies=[Depends(require_host)])
     async def update_vault_fact_api(
         fact_id: int = Path(...),
         req: UpdateVaultFactRequest = Body(...),
-        auth: Dict[str, Any] = Depends(authenticate_request)
+        auth: Dict[str, Any] = Depends(require_host)
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Memory Vault is restricted to Host.")
-
         memory = getattr(supervisor.llm, "memory", None)
-
         if memory and hasattr(memory, "update_vault_fact"):
-
             ok = memory.update_vault_fact(
-
                 fact_id=fact_id,
-
                 value=req.value,
-
                 category=req.category,
-
                 pinned=req.pinned
-
             )
-
             return {"status": "success" if ok else "error", "id": fact_id}
-
         return {"status": "error", "message": "Memory offline"}
 
     @app.delete("/api/vault/{fact_id}")
@@ -1032,28 +1113,21 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Memory Vault is restricted to Host.")
-
         memory = getattr(supervisor.llm, "memory", None)
-
         if memory and hasattr(memory, "delete_vault_fact"):
-
             ok = memory.delete_vault_fact(fact_id=fact_id)
-
             return {"status": "success" if ok else "error", "id": fact_id}
-
         return {"status": "error", "message": "Memory offline"}
 
     # -----------------------------------------------------------------------
-
-    # AIRDROP BRIDGE API (Phone <-> PC)
-
+    # AIRDROP BRIDGE API (Phone <-> PC — Host Only)
     # -----------------------------------------------------------------------
 
-    @app.post("/api/bridge/drop")
+    @app.post("/api/bridge/drop", dependencies=[Depends(require_host)])
     async def bridge_drop_file(
         file: UploadFile = File(...),
         open_on_pc: bool = Form(False),
-        auth: Dict[str, Any] = Depends(authenticate_request)
+        auth: Dict[str, Any] = Depends(require_host)
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Bridge Drop is restricted to Host.")
@@ -1071,59 +1145,34 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             raise HTTPException(status_code=413, detail="File too large (max 100MB)")
 
         with open(dest_path, "wb") as f:
-
             f.write(content)
 
-        ext = os.path.splitext(clean_filename)[1].lower()
-
         rag_indexed = False
-
         if ext in [".pdf", ".docx", ".txt", ".md", ".py", ".csv", ".json"]:
-
             try:
-
                 doc_rag = getattr(supervisor.llm, "document_rag", None)
-
                 if doc_rag and hasattr(doc_rag, "index_file"):
-
-                    res = doc_rag.index_file(dest_path)
-
+                    res = await asyncio.to_thread(doc_rag.index_file, dest_path)
                     rag_indexed = (res.get("status") == "indexed")
-
             except Exception as e:
-
                 logger.warning(f"RAG auto-index error: {e}")
 
         opened = False
-
         if open_on_pc and sys.platform == "win32":
-
             try:
-
                 os.startfile(dest_path)
-
                 opened = True
-
             except Exception as e:
-
                 logger.warning(f"Error opening on PC: {e}")
 
         return {
-
             "status": "success",
-
             "message": f"Successfully dropped {clean_filename} to PC Downloads/LibraDrop.",
-
             "path": dest_path,
-
             "filename": clean_filename,
-
             "size": len(content),
-
             "indexed_rag": rag_indexed,
-
             "opened_on_pc": opened
-
         }
 
     @app.get("/api/bridge/download")
@@ -1133,18 +1182,18 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: File download is restricted to Host.")
-        norm_path = os.path.normpath(path)
+        norm_path = os.path.realpath(path)
         if not os.path.isfile(norm_path):
             raise HTTPException(status_code=404, detail="File not found on PC.")
         user_home = os.path.expanduser("~")
         import tempfile
         allowed_dirs = [
-            os.path.normpath(os.path.join(user_home, "Downloads")),
-            os.path.normpath(os.path.join(user_home, "Desktop")),
-            os.path.normpath(os.path.join(user_home, "Documents")),
-            os.path.normpath(os.path.join(PROJECT_ROOT, "uploads")),
-            os.path.normpath(os.path.join(PROJECT_ROOT, "assets")),
-            os.path.normpath(tempfile.gettempdir()),
+            os.path.realpath(os.path.join(user_home, "Downloads")),
+            os.path.realpath(os.path.join(user_home, "Desktop")),
+            os.path.realpath(os.path.join(user_home, "Documents")),
+            os.path.realpath(os.path.join(PROJECT_ROOT, "uploads")),
+            os.path.realpath(os.path.join(PROJECT_ROOT, "assets")),
+            os.path.realpath(tempfile.gettempdir()),
         ]
         is_safe = any(norm_path.lower().startswith(d.lower() + os.sep) or norm_path.lower() == d.lower() for d in allowed_dirs)
         lower_p = norm_path.lower()
@@ -1152,61 +1201,48 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         if any(b in lower_p for b in blocked_keywords) or not is_safe:
             raise HTTPException(status_code=403, detail="Forbidden: Access to this file path is restricted.")
         filename = os.path.basename(norm_path)
-
         import mimetypes
-
         mime_type, _ = mimetypes.guess_type(norm_path)
-
         return FileResponse(
-
             norm_path,
-
             filename=filename,
-
-            media_type=mime_type or "application/octet-stream"
-
+            media_type=mime_type or "application/octet-stream",
+            headers={"X-Content-Type-Options": "nosniff"},
         )
 
     # -----------------------------------------------------------------------
-
-    # TRUST GUARD CONFIRMATION & UNDO API
-
+    # TRUST GUARD CONFIRMATION & UNDO API (Host Only)
     # -----------------------------------------------------------------------
 
     @app.get("/api/trust/pending")
-
     async def get_trust_pending(auth: Dict[str, Any] = Depends(authenticate_request)):
-
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Trust approvals are restricted to Host.")
         tg = get_trust_guard()
-
         return {"status": "success", "pending": tg.get_pending_approvals()}
 
-    @app.post("/api/trust/confirm")
+    @app.post("/api/trust/confirm", dependencies=[Depends(require_host)])
     async def confirm_trust_action(
         req: TrustConfirmRequest = Body(...),
-        auth: Dict[str, Any] = Depends(authenticate_request)
+        auth: Dict[str, Any] = Depends(require_host)
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Only host can resolve trust actions.")
         tg = get_trust_guard()
-
         return tg.resolve_approval(req.token, req.approve)
 
-    @app.post("/api/trust/undo")
+    @app.post("/api/trust/undo", dependencies=[Depends(require_host)])
     async def undo_trust_action(
         req: TrustUndoRequest = Body(...),
-        auth: Dict[str, Any] = Depends(authenticate_request)
+        auth: Dict[str, Any] = Depends(require_host)
     ):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Only host can undo trust actions.")
         tg = get_trust_guard()
-
         return tg.undo_last(req.file_path)
 
     # -----------------------------------------------------------------------
-
-    # DAILY TACTICAL BRIEFING API
-
+    # DAILY BRIEFING API (Single Unified Engine, Async Non-Blocking, Host Only)
     # -----------------------------------------------------------------------
 
     @app.get("/api/briefing")
@@ -1217,15 +1253,24 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Daily briefing is restricted to Host.")
 
-        briefing = getattr(supervisor.llm, "briefing_engine", None)
-
+        briefing = getattr(supervisor.llm, "briefing_engine", None) or getattr(supervisor.llm, "briefing_and_workspaces", None)
         if not briefing:
+            briefing = BriefingAndWorkspaces(
+                memory=getattr(supervisor.llm, "memory", None),
+                monitor=monitor,
+                llm=getattr(supervisor, "llm", None),
+            )
 
-            briefing = BriefingAndWorkspaces(memory=getattr(supervisor.llm, "memory", None))
-
-        res = briefing.generate_tactical_briefing(force=force, deliver_audio=False)
-
-        return res._data if hasattr(res, "_data") else {"status": "success", "summary": str(res)}
+        try:
+            res = await asyncio.to_thread(briefing.generate_tactical_briefing, force, False)
+            if isinstance(res, dict):
+                return dict(res)
+            if hasattr(res, "_data") and isinstance(res._data, dict):
+                return dict(res._data)
+            return {"status": "success", "summary": str(res)}
+        except Exception as exc:
+            logger.error(f"Daily briefing generation failed: {exc}")
+            raise HTTPException(status_code=500, detail=f"Briefing temporarily unavailable: {exc}")
 
     @app.post("/api/tts")
     async def api_synthesize_tts(
@@ -1233,12 +1278,14 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         auth: Dict[str, Any] = Depends(authenticate_request)
     ):
         """
-        Synthesizes high-fidelity neural audio using Kokoro-82M (af_heart - Libra's female voice).
+        Synthesizes high-fidelity neural audio using Kokoro-82M (af_heart - Libra's voice).
         Returns base64 encoded 24kHz WAV audio.
         """
-        clean_text = req.text.strip()
+        clean_text = (req.text or "").strip()
         if not clean_text:
             raise HTTPException(status_code=400, detail="Empty text provided for TTS")
+        if len(clean_text) > 4000:
+            raise HTTPException(status_code=413, detail="TTS text exceeds 4,000 character limit.")
 
         b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, clean_text)
         if not b64:
@@ -1259,309 +1306,354 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
     # -----------------------------------------------------------------------
 
     class SendCodeRequest(BaseModel):
-
         email: str
-
         mode: Optional[str] = "login"  # "login" or "signup"
 
     class VerifyCodeRequest(BaseModel):
-
         email: str
-
         code: str
 
     class GoogleLoginRequest(BaseModel):
-
         credential: Optional[str] = None
-
         email: Optional[str] = None
-
         name: Optional[str] = None
 
+    class GuestTrialConfigRequest(BaseModel):
+        enabled: bool
+
+    @app.post("/api/auth/guest-trial")
+    async def post_guest_trial(request: Request, response: Response):
+        """
+        Public, rate-limited friend-try sandbox entrypoint.
+        When Host has `allow_guest_trial` enabled (default True), mints a 24-hour
+        sandboxed guest token, unique guest email, and dedicated starter session.
+        """
+        client_ip = _resolve_client_ip(request)
+        _enforce_rate_limit(f"guest_trial_ip:{client_ip}", max_override=15, window_override=60.0)
+
+        if not getattr(app.state, "allow_guest_trial", True):
+            raise HTTPException(
+                status_code=403,
+                detail="Guest trials are currently disabled by the Host. Ask the Host for an invite link or sign in.",
+            )
+
+        memory = getattr(supervisor.llm, "memory", None)
+        if not memory or not hasattr(memory, "create_guest_token"):
+            raise HTTPException(status_code=500, detail="Guest session service unavailable.")
+
+        guest_handle = f"guest-{secrets.token_hex(4)}"
+        guest_email = f"{guest_handle}@guest.libra.local"
+        tok_rec = memory.create_guest_token(label=guest_handle, expires_in_days=1)
+        raw_tok = tok_rec.get("token", "")
+        if not raw_tok:
+            raise HTTPException(status_code=500, detail="Could not issue guest trial token.")
+
+        sid = ""
+        if hasattr(memory, "create_session"):
+            try:
+                sid = memory.create_session(
+                    title="Welcome to Libra",
+                    client_scope="remote_web",
+                    user_email=guest_email,
+                )
+            except Exception as exc:
+                logger.warning(f"Guest starter session creation warning: {exc}")
+
+        _set_auth_cookie(response, raw_tok, request=request, max_age=86400)
+        return {
+            "status": "success",
+            "token": raw_tok,
+            "role": "guest",
+            "email": guest_email,
+            "name": "Guest",
+            "display_name": "Guest",
+            "session_id": sid,
+            "expires_in_hours": 24,
+        }
+
+    @app.post("/api/auth/guest-trial/config")
+    async def post_guest_trial_config(
+        req: GuestTrialConfigRequest,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        """Host only: Enables or disables public 1-click guest trials."""
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Only Host can configure Guest Trial mode.")
+        app.state.allow_guest_trial = bool(req.enabled)
+        try:
+            _cm_save_local_config_section("web_server", {"allow_guest_trial": bool(req.enabled)}, config_path=config_path)
+        except Exception as exc:
+            logger.warning(f"Could not persist allow_guest_trial to config.local.json: {exc}")
+        return {"status": "success", "allow_guest_trial": app.state.allow_guest_trial}
+
     @app.post("/api/auth/send-code")
-
     async def post_send_verification_code(req: SendCodeRequest, request: Request):
-
-        """Dispatches a strictly unique 6-digit OTP code to the requested email."""
-
+        """
+        Dispatches a strictly unique 6-digit OTP code to the requested email.
+        Security hardening (F6): NEVER returns plaintext `dev_code` or `totp_secret`
+        over the HTTP API.
+        """
         clean_email = req.email.strip().lower()
         client_ip = _resolve_client_ip(request)
-        _enforce_rate_limit(f"otp_ip:{client_ip}")
-        _enforce_rate_limit(f"otp:{clean_email}")
+        _enforce_rate_limit(f"otp_ip:{client_ip}", max_override=12, window_override=60.0)
+        _enforce_rate_limit(f"otp:{clean_email}", max_override=6, window_override=60.0)
 
         if not clean_email or "@" not in clean_email or "." not in clean_email:
-
             raise HTTPException(status_code=400, detail="Please enter a valid email address.")
 
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory or not hasattr(memory, "generate_email_otp"):
-
             raise HTTPException(status_code=500, detail="MemoryCore authentication manager unavailable.")
 
-        # Check existing user based on mode
-
         existing = memory.check_user_exists(clean_email) if hasattr(memory, "check_user_exists") else None
-
         if req.mode == "login" and not existing:
-
-            # Allow host accounts to auto-proceed or prompt
-
-            if not (clean_email in ("REDACTED", "REDACTED") or clean_email.startswith("chenxuanchuah")):
-
+            if not _is_host_email(clean_email):
                 return {
-
                     "status": "not_found",
-
                     "message": "Account not found for this email. Please switch to Sign Up to create your account.",
-
-                    "email": clean_email
-
+                    "email": clean_email,
                 }
-
         elif req.mode == "signup" and existing:
-
             return {
-
                 "status": "already_exists",
-
                 "message": "This email is already registered. Please switch to Sign In.",
-
-                "email": clean_email
-
+                "email": clean_email,
             }
 
-        code, sent, msg, totp_sec, is_new = memory.generate_email_otp(clean_email, config_path=config_path)
-
-        from core.email_auth import generate_totp_uri
-
-        totp_uri = generate_totp_uri(totp_sec, clean_email) if totp_sec else ""
-
+        _code, sent, msg, _totp_sec, is_new = memory.generate_email_otp(clean_email, config_path=config_path)
+        safe_msg = (
+            "Verification code sent to your email inbox."
+            if sent
+            else "Passcode generated on the host machine (SMTP is not configured). Check the host server logs if testing locally."
+        )
         return {
-
             "status": "success",
-
-            "message": msg,
-
+            "message": safe_msg,
             "email": clean_email,
-
-            "email_sent": sent,
-
-            "dev_code": code if not sent else None,
-
-            "totp_secret": totp_sec,
-
-            "totp_uri": totp_uri,
-
-            "is_new_user": is_new
-
+            "email_sent": bool(sent),
+            "dev_code": None,
+            "is_new_user": bool(is_new),
         }
 
     @app.post("/api/auth/google-login")
+    async def post_google_login(req: GoogleLoginRequest, request: Request, response: Response):
+        """
+        Hardened Google ID Token verification endpoint (F6).
+        Rejects raw email-only payloads or unverified JWTs with HTTP 401.
+        Requires a genuine Google ID token verified via Google tokeninfo matching
+        this server's configured OAuth Client ID.
+        """
+        client_ip = _resolve_client_ip(request)
+        _enforce_rate_limit(f"google_login_ip:{client_ip}", max_override=15, window_override=60.0)
 
-    async def post_google_login(req: GoogleLoginRequest, response: Response):
+        raw_cred = (req.credential or "").strip()
+        parts = raw_cred.split(".") if raw_cred else []
+        if len(parts) != 3 or not all(parts):
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized: A cryptographically signed Google ID token is required. Use /auth/google/login.",
+            )
 
-        """Authenticates user directly using Google account from device."""
+        try:
+            hdr_b64 = parts[0] + "=" * (-len(parts[0]) % 4)
+            jwt_header = json.loads(base64.urlsafe_b64decode(hdr_b64.encode("ascii")).decode("utf-8"))
+            alg = str(jwt_header.get("alg", "")).strip().lower()
+            if not alg or alg == "none":
+                raise ValueError("unsigned JWT")
+        except Exception:
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized: Unsigned or malformed Google ID token rejected.",
+            )
 
-        clean_email = ""
+        creds = _get_google_oauth_credentials()
+        expected_client_id = creds.get("client_id", "").strip()
+        if not expected_client_id:
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized: Google OAuth is not configured on this server.",
+            )
 
-        dname = ""
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as http_client:
+                verify_resp = await http_client.get(
+                    "https://oauth2.googleapis.com/tokeninfo",
+                    params={"id_token": raw_cred},
+                )
+            if verify_resp.status_code != 200:
+                raise HTTPException(status_code=401, detail="Unauthorized: Google ID token verification failed.")
+            token_info = verify_resp.json()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(f"Google tokeninfo verification error: {exc}")
+            raise HTTPException(status_code=401, detail="Unauthorized: Could not verify Google ID token.")
 
-        if req.credential:
+        if str(token_info.get("aud", "")).strip() != expected_client_id:
+            raise HTTPException(status_code=401, detail="Unauthorized: Google token audience mismatch.")
+        if str(token_info.get("email_verified", "")).lower() not in ("true", "1"):
+            raise HTTPException(status_code=401, detail="Unauthorized: Google email is not verified.")
 
-            try:
-
-                parts = req.credential.split(".")
-
-                if len(parts) >= 2:
-
-                    padded = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
-
-                    payload = json.loads(base64.urlsafe_b64decode(padded))
-
-                    clean_email = payload.get("email", "").strip().lower()
-
-                    dname = payload.get("name", "")
-
-            except Exception as e:
-
-                logger.warning(f"Google credential decode error: {e}")
-
-        if not clean_email and req.email:
-
-            clean_email = req.email.strip().lower()
-
-            dname = req.name or clean_email.split("@")[0]
-
+        clean_email = str(token_info.get("email") or "").strip().lower()
+        dname = str(token_info.get("name") or (clean_email.split("@")[0] if clean_email else "")).strip()
         if not clean_email or "@" not in clean_email:
-
-            raise HTTPException(status_code=400, detail="Invalid Google account email.")
+            raise HTTPException(status_code=401, detail="Unauthorized: Verified email missing from Google token.")
 
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory:
-
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        is_host = (
-
-            clean_email in ("REDACTED", "REDACTED")
-
-            or clean_email.startswith("chenxuanchuah")
-
-            or clean_email == admin_email
-
-        )
-
-        role = "host" if is_host else "guest"
-
+        role = "host" if _is_host_email(clean_email) else "tester"
         user = memory.get_or_create_registered_user(clean_email, default_role=role, display_name=dname)
-
         tok = user.get("unique_token", "")
-
-        response.set_cookie(key="libra_auth", value=tok, max_age=2592000, httponly=False, samesite="lax")
+        _set_auth_cookie(response, tok, request=request)
 
         return {
-
             "status": "success",
-
             "token": tok,
-
             "role": user.get("role", role),
-
             "email": user.get("email", clean_email),
-
             "display_name": user.get("display_name", dname),
-
-            "is_new_user": user.get("is_new_user", False)
-
+            "is_new_user": user.get("is_new_user", False),
         }
 
     @app.post("/api/auth/verify-code")
-
-    async def post_verify_code(req: VerifyCodeRequest, response: Response):
-
-        """Validates 6-digit OTP code and returns unique per-user token and cookie."""
-
+    async def post_verify_code(req: VerifyCodeRequest, request: Request, response: Response):
+        """Validates 6-digit OTP code (rate-limited) and returns unique per-user token and HttpOnly cookie."""
         clean_email = req.email.strip().lower()
-
         clean_code = str(req.code).strip()
+        client_ip = _resolve_client_ip(request)
+        _enforce_rate_limit(f"verify_otp_ip:{client_ip}", max_override=10, window_override=60.0)
+        _enforce_rate_limit(f"verify_otp:{clean_email}", max_override=6, window_override=60.0)
 
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory or not hasattr(memory, "verify_email_otp"):
-
             raise HTTPException(status_code=500, detail="MemoryCore authentication manager unavailable.")
 
         ok, user, msg = memory.verify_email_otp(clean_email, clean_code, admin_email=admin_email)
-
         if not ok or not user:
-
             raise HTTPException(status_code=400, detail=msg or "Verification failed.")
 
         tok = user.get("unique_token", "")
-
-        response.set_cookie(key="libra_auth", value=tok, max_age=2592000, httponly=False, samesite="lax")
+        _set_auth_cookie(response, tok, request=request)
 
         return {
-
             "status": "success",
-
             "token": tok,
-
             "role": user.get("role", "guest"),
-
             "email": user.get("email", clean_email),
-
             "display_name": user.get("display_name", ""),
-
-            "is_new_user": user.get("is_new_user", False)
-
+            "is_new_user": user.get("is_new_user", False),
         }
 
     @app.get("/api/auth/me")
-
     async def get_auth_me(auth: Dict[str, Any] = Depends(authenticate_request)):
-
-        """Returns active user role and Cloudflare/ngrok Public Tunnel connectivity status."""
-
-        cf_info = get_cloudflare_info()
-
-        cf_url = cf_info.get("public_url", "")
-
+        """Returns active user role and identity (Host-only tunnel details omitted for non-hosts)."""
         email = auth.get("email", "")
-
-        role = auth.get("role", "guest")
-
+        role = str(auth.get("role", "guest")).lower()
+        is_host = (role == "host")
         dname = auth.get("label") or auth.get("display_name") or (email.split("@")[0] if email else "User")
 
-        return {
-
+        payload: Dict[str, Any] = {
             "status": "authenticated",
-
+            "authenticated": True,
             "role": role,
-
+            "is_host": is_host,
             "email": email,
-
+            "name": dname,
             "label": dname,
-
             "display_name": dname,
-
-            "tunnel_url": cf_url,
-
-            "tunnel_status": cf_info.get("status", "offline")
-
         }
-
-    @app.post("/api/auth/clear-chats")
-
-    async def post_clear_chats(auth: Dict[str, Any] = Depends(authenticate_request)):
-
-        """Host action: Clears all chat history across host and testers for a completely fresh start."""
-
-        if auth.get("role") != "host":
-
-            raise HTTPException(status_code=403, detail="Forbidden: Only host can wipe all chat sessions.")
-
-        memory = getattr(supervisor.llm, "memory", None)
-
-        if not memory or not hasattr(memory, "clear_all_chats"):
-
-            raise HTTPException(status_code=500, detail="MemoryCore chat manager unavailable.")
-
-        res = memory.clear_all_chats()
+        if is_host:
+            cf_info = get_cloudflare_info()
+            payload["tunnel_url"] = cf_info.get("public_url", "")
+            payload["tunnel_status"] = cf_info.get("status", "offline")
+            payload["allow_guest_trial"] = bool(getattr(app.state, "allow_guest_trial", True))
+        return payload
 
     @app.post("/api/auth/logout")
-
     @app.get("/auth/logout")
-
     async def post_logout(response: Response):
-
         """Instantly clears authentication cookies and returns logged out status."""
-
         response.delete_cookie(key="libra_auth", path="/")
-
+        response.delete_cookie(key="libra_token", path="/")
+        response.delete_cookie(key="libra_oauth_state", path="/")
         return {"status": "success", "message": "Logged out successfully."}
 
     @app.post("/api/auth/clear-chats")
-
     async def post_clear_chats(auth: Dict[str, Any] = Depends(authenticate_request)):
-
         """Host action: Clears all chat history across host and testers for a completely fresh start."""
-
         if auth.get("role") != "host":
-
             raise HTTPException(status_code=403, detail="Forbidden: Only host can wipe all chat sessions.")
-
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory or not hasattr(memory, "clear_all_chats"):
-
             raise HTTPException(status_code=500, detail="MemoryCore chat manager unavailable.")
-
         res = memory.clear_all_chats()
-
         return res
+
+    # -----------------------------------------------------------------------
+    # GUEST INVITE TOKEN MANAGEMENT (HOST ONLY)
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/tokens/guests")
+    async def list_guest_tokens_api(auth: Dict[str, Any] = Depends(authenticate_request)):
+        """Host only: Lists active guest invite tokens."""
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Only host can view guest tokens.")
+        memory = getattr(supervisor.llm, "memory", None)
+        if not memory or not hasattr(memory, "list_guest_tokens"):
+            return {"status": "success", "tokens": []}
+        tokens = memory.list_guest_tokens()
+        return {"status": "success", "tokens": tokens}
+
+    @app.post("/api/tokens/guests", dependencies=[Depends(require_host)])
+    async def create_guest_token_api(
+        request: Request,
+        req: Optional[GuestTokenCreateRequest] = Body(default=None),
+        auth: Dict[str, Any] = Depends(require_host),
+    ):
+        """Host only: Generates a new sandboxed guest access token and shareable link."""
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Only host can create guest tokens.")
+        memory = getattr(supervisor.llm, "memory", None)
+        if not memory or not hasattr(memory, "create_guest_token"):
+            raise HTTPException(status_code=500, detail="Memory subsystem guest token manager unavailable.")
+        label = (req.label if req and req.label else "Guest").strip() or "Guest"
+        expires_days = req.expires_in_days if (req and req.expires_in_days is not None) else 7
+        created = memory.create_guest_token(label=label, expires_in_days=expires_days)
+        if not created or not created.get("token"):
+            raise HTTPException(status_code=500, detail="Failed to create guest invite token.")
+        cf_info = get_cloudflare_info()
+        host_header = request.headers.get("host", f"localhost:{cfg.get('port', 8765)}")
+        proto = "https" if (
+            request.headers.get("x-forwarded-proto") == "https"
+            or "trycloudflare" in host_header
+            or "ngrok" in host_header
+        ) else "http"
+        base_url = (cf_info.get("public_url") or f"{proto}://{host_header}").rstrip("/")
+        invite_url = f"{base_url}/?token={created['token']}"
+        return {
+            "status": "success",
+            "token": created["token"],
+            "label": created.get("label", label),
+            "expires_at": created.get("expires_at"),
+            "invite_url": invite_url,
+            "cloudflare_invite_url": invite_url,
+        }
+
+    @app.delete("/api/tokens/guests/{token}")
+    async def revoke_guest_token_api(
+        token: str = Path(...),
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        """Host only: Revokes an active guest invite token."""
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Only host can revoke guest tokens.")
+        memory = getattr(supervisor.llm, "memory", None)
+        if not memory or not hasattr(memory, "revoke_guest_token"):
+            raise HTTPException(status_code=500, detail="Memory subsystem guest token manager unavailable.")
+        ok = memory.revoke_guest_token(token)
+        return {"status": "success" if ok else "not_found"}
 
     # -----------------------------------------------------------------------
 
@@ -1603,9 +1695,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         return {"status": "success", "users": users}
 
-    @app.post("/api/users/role")
+    @app.post("/api/users/role", dependencies=[Depends(require_host)])
 
-    async def post_update_user_role(req: UpdateUserRoleRequest, auth: Dict[str, Any] = Depends(authenticate_request)):
+    async def post_update_user_role(req: UpdateUserRoleRequest, auth: Dict[str, Any] = Depends(require_host)):
 
         """Host only: Updates a user's role to 'host' or 'tester'."""
 
@@ -1627,9 +1719,9 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         return {"status": "success", "message": msg}
 
-    @app.post("/api/users/invite")
+    @app.post("/api/users/invite", dependencies=[Depends(require_host)])
 
-    async def post_invite_user(req: InviteUserRequest, auth: Dict[str, Any] = Depends(authenticate_request)):
+    async def post_invite_user(req: InviteUserRequest, auth: Dict[str, Any] = Depends(require_host)):
 
         """Host only: Pre-configures a user profile with an assigned role ('tester' or 'host')."""
 
@@ -1682,722 +1774,568 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         return {"status": "success", "message": msg}
 
     # -----------------------------------------------------------------------
-
-    # GOOGLE OAUTH 2.0 (ACCOUNTS.GOOGLE.COM ACCOUNT CHOOSER REDIRECT)
-
+    # GOOGLE OAUTH 2.0 & AUTH PROVIDERS DISCOVERY
     # -----------------------------------------------------------------------
 
     class GoogleOAuthSaveConfigRequest(BaseModel):
-
         client_id: str
-
         client_secret: Optional[str] = ""
 
     def _get_google_oauth_credentials() -> Dict[str, str]:
+        """
+        Loads Google OAuth Client ID & Secret from (lowest -> highest priority):
+        1. Downloaded Google OAuth client_secret*.json ("web" credentials ONLY)
+        2. OS keyring (libra_google_oauth)
+        3. Environment variables (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET)
+        4. Unified config (`config.json` -> `config.local.json`) ignoring YOUR_ placeholders
+        """
+        import glob as _glob
 
-        """Loads Google OAuth Client ID & Secret from config.json or environment."""
+        cid = ""
+        csec = ""
+        source = ""
 
-        cfg_file = os.path.join(PROJECT_ROOT, config_path)
+        # 1. Auto-detect Google Cloud downloaded "web" client_secret*.json files ONLY
+        candidate_files = []
+        for pattern in (
+            os.path.join(PROJECT_ROOT, "client_secret*.json"),
+            os.path.join(PROJECT_ROOT, "assets", "*client_secret*.json"),
+        ):
+            candidate_files.extend(sorted(_glob.glob(pattern)))
+        for gf in candidate_files:
+            try:
+                with open(gf, "r", encoding="utf-8-sig") as rf:
+                    gdata = json.load(rf)
+                if not isinstance(gdata, dict) or not isinstance(gdata.get("web"), dict):
+                    continue
+                block = gdata["web"]
+                raw_cid = str(block.get("client_id", "")).strip()
+                raw_csec = str(block.get("client_secret", "")).strip()
+                if raw_cid and not raw_cid.startswith("YOUR_"):
+                    cid = raw_cid
+                    source = os.path.basename(gf)
+                if raw_csec and not raw_csec.startswith("YOUR_"):
+                    csec = raw_csec
+                if cid:
+                    break
+            except Exception:
+                pass
 
-        local_file = os.path.join(PROJECT_ROOT, "config.local.json")
+        # 2. Best-effort OS keyring fallback
+        kr_cid = (_cm_get_secret("libra_google_oauth", "client_id") or "").strip()
+        kr_csec = (_cm_get_secret("libra_google_oauth", "client_secret") or "").strip()
+        if kr_cid and not kr_cid.startswith("YOUR_"):
+            cid = kr_cid
+            source = "keyring"
+        if kr_csec and not kr_csec.startswith("YOUR_"):
+            csec = kr_csec
 
-        cid = os.environ.get("GOOGLE_CLIENT_ID", "")
+        # 3. Environment variables
+        env_cid = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+        env_csec = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+        if env_cid and not env_cid.startswith("YOUR_"):
+            cid = env_cid
+            source = "env"
+        if env_csec and not env_csec.startswith("YOUR_"):
+            csec = env_csec
 
-        csec = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+        # 4. Unified config (config.json -> config.local.json)
+        merged = _cm_load_merged_config(config_path=config_path)
+        goauth = merged.get("google_oauth", {})
+        if isinstance(goauth, dict):
+            raw_cid = str(goauth.get("client_id", "")).strip()
+            raw_csec = str(goauth.get("client_secret", "")).strip()
+            if raw_cid and not raw_cid.startswith("YOUR_"):
+                cid = raw_cid
+                source = "config"
+            if raw_csec and not raw_csec.startswith("YOUR_"):
+                csec = raw_csec
 
-        for p in (cfg_file, local_file):
+        return {"client_id": cid.strip(), "client_secret": csec.strip(), "source": source}
 
-            if os.path.isfile(p):
+    @app.get("/api/auth/providers")
+    async def get_auth_providers(request: Request):
+        """Public capability check so the Sign In UI only shows configured OAuth providers."""
+        g_creds = _get_google_oauth_credentials()
+        gh_creds = _get_github_oauth_credentials()
+        google_ready = bool(g_creds.get("client_id"))
+        github_ready = bool(gh_creds.get("client_id"))
+        is_localhost = _is_direct_localhost(request)
+        guest_trial = bool(getattr(app.state, "allow_guest_trial", True))
+        return {
+            "google": google_ready,
+            "github": github_ready,
+            "email_otp": True,
+            "localhost_auto": is_localhost,
+            "guest_trial": guest_trial,
+            # Backward-compatible aliases
+            "google_oauth_ready": google_ready,
+            "github_oauth_ready": github_ready,
+            "email_otp_enabled": True,
+            "is_localhost": is_localhost,
+        }
 
-                try:
+    @app.get("/api/auth/google-config")
+    async def get_google_oauth_config_status(
+        request: Request,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        """Host only: Returns Google OAuth setup status without revealing the client secret."""
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Only host can inspect Google OAuth config.")
+        creds = _get_google_oauth_credentials()
+        cid = creds.get("client_id", "")
+        csec = creds.get("client_secret", "")
+        host_header = request.headers.get("host", "localhost:8765")
+        proto = "https" if _is_https_request(request) else "http"
+        redirect_uri = f"{proto}://{host_header.rstrip('/')}/auth/google/callback"
+        preview = (cid[:14] + "..." + cid[-18:]) if len(cid) > 36 else cid
+        return {
+            "status": "success",
+            "configured": bool(cid),
+            "client_id": cid,
+            "client_id_preview": preview,
+            "has_secret": bool(csec),
+            "source": creds.get("source", ""),
+            "redirect_uri": redirect_uri,
+        }
 
-                    with open(p, "r", encoding="utf-8") as rf:
-
-                        cdata = json.load(rf)
-
-                    goauth = cdata.get("google_oauth", {})
-
-                    raw_cid = goauth.get("client_id", "")
-
-                    raw_csec = goauth.get("client_secret", "")
-
-                    if raw_cid and not raw_cid.startswith("YOUR_"):
-
-                        cid = raw_cid
-
-                    if raw_csec and not raw_csec.startswith("YOUR_"):
-
-                        csec = raw_csec
-
-                except Exception:
-
-                    pass
-
-        return {"client_id": cid.strip(), "client_secret": csec.strip()}
-
-    @app.post("/api/auth/google-config")
+    @app.post("/api/auth/google-config", dependencies=[Depends(require_host)])
     async def post_save_google_oauth_config(
         req: GoogleOAuthSaveConfigRequest,
-        auth: Dict[str, Any] = Depends(authenticate_request)
+        auth: Dict[str, Any] = Depends(require_host),
     ):
+        """Host only: Atomically saves Google OAuth Client ID & Secret to config.local.json + keyring."""
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Only host can configure Google OAuth.")
 
-        """Saves Google OAuth Client ID and Secret to config.json."""
+        clean_cid = req.client_id.strip()
+        if not clean_cid:
+            raise HTTPException(status_code=400, detail="Google Client ID is required.")
 
-        target_file = os.path.join(PROJECT_ROOT, "config.local.json")
+        existing = _get_google_oauth_credentials()
+        clean_csec = (
+            req.client_secret.strip()
+            if req.client_secret and req.client_secret.strip()
+            else existing.get("client_secret", "")
+        )
 
-        cdata = {}
+        try:
+            _cm_save_local_config_section(
+                "google_oauth",
+                {
+                    "enabled": True,
+                    "client_id": clean_cid,
+                    "client_secret": clean_csec,
+                },
+                config_path=config_path,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
 
-        if os.path.isfile(target_file):
+        _cm_set_secret("libra_google_oauth", "client_id", clean_cid)
+        if clean_csec:
+            _cm_set_secret("libra_google_oauth", "client_secret", clean_csec)
 
-            try:
-
-                with open(target_file, "r", encoding="utf-8") as rf:
-
-                    cdata = json.load(rf)
-
-            except Exception:
-
-                pass
-
-        cdata["google_oauth"] = {
-
-            "enabled": True,
-
-            "client_id": req.client_id.strip(),
-
-            "client_secret": req.client_secret.strip() if req.client_secret else ""
-
+        return {
+            "status": "success",
+            "configured": True,
+            "has_secret": bool(clean_csec),
+            "message": "Google Sign-In saved permanently. You won't be asked again.",
         }
 
-        with open(target_file, "w", encoding="utf-8") as wf:
-
-            json.dump(cdata, wf, indent=2)
-
-        return {"status": "success", "message": "Google OAuth configuration saved."}
-
     @app.get("/auth/google/login")
-
     async def get_google_oauth_login(request: Request):
-
-        """
-
-        Directs user's browser to the official Google Account Chooser:
-
-        https://accounts.google.com/o/oauth2/v2/auth?...
-
-        """
-
+        """Directs user's browser to Google Account Chooser with CSRF state protection."""
         creds = _get_google_oauth_credentials()
-
         client_id = creds.get("client_id")
-
         host_header = request.headers.get("host", "localhost:8765")
-
-        proto = "https" if (request.headers.get("x-forwarded-proto") == "https" or "trycloudflare" in host_header or "ngrok" in host_header) else "http"
-
+        proto = "https" if _is_https_request(request) else "http"
         base_url = f"{proto}://{host_header}"
-
         redirect_uri = f"{base_url.rstrip('/')}/auth/google/callback"
 
         if not client_id:
-
-            # Render a guided Google setup screen with the exact redirect URIs
-
-            html_content = f"""<!DOCTYPE html>
-
-<html lang="en">
-
-<head>
-
-  <meta charset="UTF-8">
-
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
-  <title>Sign in with Google - Project Libra</title>
-
-  <style>
-
-    body {{
-
-      margin: 0; padding: 0; background: #131314; color: #e3e3e3;
-
-      font-family: 'Google Sans', Roboto, Arial, sans-serif;
-
-      display: flex; align-items: center; justify-content: center; min-height: 100vh;
-
-    }}
-
-    .setup-card {{
-
-      background: #1e1f20; border: 1px solid #3c4043; border-radius: 28px;
-
-      max-width: 620px; width: 90vw; padding: 36px 40px; box-sizing: border-box;
-
-      box-shadow: 0 16px 48px rgba(0,0,0,0.6);
-
-    }}
-
-    .g-logo {{ display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }}
-
-    h1 {{ font-size: 26px; font-weight: 400; margin: 0 0 12px 0; color: #e3e3e3; }}
-
-    p {{ font-size: 14.5px; line-height: 1.5; color: #c4c7c5; margin: 0 0 16px 0; }}
-
-    .code-box {{
-
-      background: #131314; border: 1px solid #444746; border-radius: 8px;
-
-      padding: 10px 14px; font-family: monospace; font-size: 13px; color: #8ab4f8;
-
-      word-break: break-all; margin-bottom: 16px; user-select: all;
-
-    }}
-
-    .form-group {{ margin-bottom: 14px; text-align: left; }}
-
-    label {{ display: block; font-size: 12.5px; color: #9aa0a6; margin-bottom: 6px; }}
-
-    input {{
-
-      width: 100%; box-sizing: border-box; background: #131314; border: 1px solid #444746;
-
-      border-radius: 8px; padding: 12px 14px; color: #ffffff; font-size: 14px; outline: none;
-
-    }}
-
-    input:focus {{ border-color: #8ab4f8; }}
-
-    .btn {{
-
-      display: inline-block; width: 100%; box-sizing: border-box;
-
-      background: #8ab4f8; color: #040c1e; border: none; border-radius: 100px;
-
-      padding: 12px 24px; font-size: 14px; font-weight: 600; cursor: pointer;
-
-      text-align: center; text-decoration: none; margin-top: 10px;
-
-    }}
-
-    .btn:hover {{ background: #adc6ff; }}
-
-    .alt-link {{
-
-      display: block; text-align: center; margin-top: 16px; color: #8ab4f8;
-
-      font-size: 13px; text-decoration: none; cursor: pointer;
-
-    }}
-
-  </style>
-
-</head>
-
-<body>
-
-  <div class="setup-card">
-
-    <div class="g-logo">
-
-      <svg viewBox="0 0 24 24" width="26" height="26">
-
-        <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.8-2.4 3.66v3.04h3.88c2.28-2.09 3.66-5.17 3.66-9.14z"/>
-
-        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.04c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.13C3.26 21.36 7.33 24 12 24z"/>
-
-        <path fill="#FBBC05" d="M5.28 14.28c-.24-.72-.38-1.49-.38-2.28s.14-1.56.38-2.28V6.59H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.41l4.03-3.13z"/>
-
-        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.59l4.03 3.13c.95-2.83 3.6-4.97 6.72-4.97z"/>
-
-      </svg>
-
-      <span style="font-weight: 500;">Google OAuth Setup for Project Libra</span>
-
-    </div>
-
-    <h1>Connect Google Sign-In</h1>
-
-    <p>To let Google open the official <code>accounts.google.com</code> account chooser for Project Libra, Google requires an OAuth Client ID from Google Cloud Console.</p>
-
-    
-
-    <div style="text-align: left; margin-bottom: 16px;">
-
-      <p style="margin-bottom: 6px;">1. Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank" style="color:#8ab4f8;">Google Cloud Console &rarr; Credentials</a></p>
-
-      <p style="margin-bottom: 6px;">2. Click <strong>Create Credentials &rarr; OAuth client ID &rarr; Web Application</strong></p>
-
-      <p style="margin-bottom: 6px;">3. In <strong>Authorized redirect URIs</strong>, paste this URL:</p>
-
-      <div class="code-box">{redirect_uri}</div>
-
-      <p style="margin-bottom: 6px;">4. Paste your generated Client ID below:</p>
-
-    </div>
-
+            safe_uri = html.escape(redirect_uri)
+            body_html = f"""
+    <p>Google Sign-In is not configured on this server yet. Save your Web OAuth Client ID once as Host (stored safely in your local host settings), or return and continue as Guest.</p>
+    <label>Authorized Redirect URI (copy into Google Cloud Console)</label>
+    <div class="uri-box">{safe_uri}</div>
+    <div id="status-box" class="status"></div>
     <form id="oauth-form">
-
-      <div class="form-group">
-
-        <label>Google Client ID:</label>
-
+      <div class="field">
+        <label for="cid-input">Google Client ID</label>
         <input type="text" id="cid-input" placeholder="xxxx.apps.googleusercontent.com" required>
-
       </div>
-
-      <div class="form-group">
-
-        <label>Google Client Secret (Optional):</label>
-
-        <input type="password" id="csec-input" placeholder="Client secret (if web application)">
-
+      <div class="field">
+        <label for="csec-input">Google Client Secret</label>
+        <input type="password" id="csec-input" placeholder="GOCSPX-...">
       </div>
-
-      <button type="submit" class="btn" id="save-btn">Save & Proceed to Google Sign In</button>
-
+      <button type="submit" class="btn" id="save-btn">Save permanently &amp; sign in</button>
     </form>
-
-    <a href="/" class="alt-link">&larr; Return to Project Libra &amp; Use 1-Click Login</a>
-
-  </div>
-
-  <script>
-
-    document.getElementById('oauth-form').addEventListener('submit', async (e) => {{
-
+    <a href="/" class="back">&larr; Back to Libra</a>"""
+            script_js = """
+    document.getElementById('oauth-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-
       const btn = document.getElementById('save-btn');
-
+      const statusBox = document.getElementById('status-box');
+      statusBox.className = 'status';
+      btn.disabled = true;
       btn.textContent = 'Saving...';
-
       const cid = document.getElementById('cid-input').value.trim();
-
       const csec = document.getElementById('csec-input').value.trim();
-
-      const res = await fetch('/api/auth/google-config', {{
-
-        method: 'POST',
-
-        headers: {{ 'Content-Type': 'application/json' }},
-
-        body: JSON.stringify({{ client_id: cid, client_secret: csec }})
-
-      }});
-
-      if (res.ok) {{
-
-        window.location.href = '/auth/google/login';
-
-      }} else {{
-
-        alert('Failed to save Google configuration.');
-
-        btn.textContent = 'Save & Proceed';
-
-      }}
-
-    }});
-
-  </script>
-
-</body>
-
-</html>"""
-
-            return HTMLResponse(content=html_content)
-
-        # Redirect user to the REAL accounts.google.com Account Chooser!
-
-        params = {
-
-            "client_id": client_id,
-
-            "redirect_uri": redirect_uri,
-
-            "response_type": "code",
-
-            "scope": "openid email profile",
-
-            "access_type": "offline",
-
-            "prompt": "select_account"
-
+      const headers = { 'Content-Type': 'application/json' };
+      const savedTok = localStorage.getItem('libra_token');
+      if (savedTok) headers['Authorization'] = 'Bearer ' + savedTok;
+      try {
+        const res = await fetch('/api/auth/google-config', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ client_id: cid, client_secret: csec })
+        });
+        if (res.ok) {
+          window.location.href = '/auth/google/login';
+          return;
         }
+        const err = await res.json().catch(() => ({}));
+        statusBox.textContent = (res.status === 401 || res.status === 403)
+          ? 'Sign in as Host first, then save Google OAuth once in Settings.'
+          : (err.detail || 'Failed to save Google configuration.');
+        statusBox.className = 'status err';
+      } catch (ex) {
+        statusBox.textContent = 'Network error saving configuration.';
+        statusBox.className = 'status err';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save permanently & sign in';
+      }
+    });"""
+            return HTMLResponse(content=_render_auth_page("Google Sign-In Setup", "One-time Google Sign-In setup", body_html, script_js))
 
-        encoded_params = urllib.parse.urlencode(params)
-
-        google_auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{encoded_params}"
-
-        return RedirectResponse(url=google_auth_url, status_code=302)
+        oauth_state = secrets.token_urlsafe(24)
+        params = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "access_type": "offline",
+            "prompt": "select_account",
+            "state": oauth_state,
+        }
+        google_auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(params)}"
+        resp = RedirectResponse(url=google_auth_url, status_code=302)
+        resp.set_cookie(
+            key="libra_oauth_state",
+            value=oauth_state,
+            max_age=600,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+        return resp
 
     @app.get("/auth/google/callback")
-
     async def get_google_oauth_callback(
-
         request: Request,
-
-        response: Response,
-
         code: Optional[str] = Query(None),
-
-        error: Optional[str] = Query(None)
-
+        state: Optional[str] = Query(None),
+        error: Optional[str] = Query(None),
     ):
-
-        """
-
-        Handles the redirect return from accounts.google.com.
-
-        Exchanges code for user's Google profile and creates/loads their session.
-
-        """
-
+        """Handles Google OAuth redirect with strict CSRF state validation."""
         if error or not code:
+            err_text = html.escape(str(error or "No authorization code returned."))
+            return HTMLResponse(
+                _render_auth_page("Google Sign-In Error", "Google Sign-In Error", f"<p>{err_text}</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=400,
+            )
 
-            return HTMLResponse(f"<h3>Google Sign In Error: {error or 'No authorization code returned.'}</h3><p><a href='/'>Return to Libra</a></p>", status_code=400)
+        expected_state = (request.cookies.get("libra_oauth_state") or "").strip()
+        if not expected_state or not state or not hmac.compare_digest(expected_state.encode("utf-8"), state.strip().encode("utf-8")):
+            return HTMLResponse(
+                _render_auth_page("Invalid Session State", "Sign-In Session Expired", "<p>Your OAuth verification state could not be validated. Please try signing in again.</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=400,
+            )
 
         creds = _get_google_oauth_credentials()
-
         client_id = creds.get("client_id")
-
         client_secret = creds.get("client_secret", "")
-
         host_header = request.headers.get("host", "localhost:8765")
-
-        proto = "https" if (request.headers.get("x-forwarded-proto") == "https" or "trycloudflare" in host_header or "ngrok" in host_header) else "http"
-
-        base_url = f"{proto}://{host_header}"
-
-        redirect_uri = f"{base_url.rstrip('/')}/auth/google/callback"
+        proto = "https" if _is_https_request(request) else "http"
+        redirect_uri = f"{proto}://{host_header.rstrip('/')}/auth/google/callback"
 
         clean_email = ""
-
         display_name = ""
 
         try:
-
             token_data = {
-
                 "code": code,
-
                 "client_id": client_id,
-
                 "client_secret": client_secret,
-
                 "redirect_uri": redirect_uri,
-
-                "grant_type": "authorization_code"
-
+                "grant_type": "authorization_code",
             }
-
             async with httpx.AsyncClient(timeout=15.0) as http_client:
-
                 token_resp = await http_client.post("https://oauth2.googleapis.com/token", data=token_data)
-
                 token_json = token_resp.json()
-
-                access_token = token_json.get("access_token")
-
-                id_token = token_json.get("id_token")
-
-                if access_token:
-
+                g_access_token = token_json.get("access_token")
+                if g_access_token:
                     user_resp = await http_client.get(
-
                         "https://www.googleapis.com/oauth2/v3/userinfo",
-
-                        headers={"Authorization": f"Bearer {access_token}"}
-
+                        headers={"Authorization": f"Bearer {g_access_token}"},
                     )
-
                     user_json = user_resp.json()
-
-                    clean_email = (user_json.get("email") or "").strip().lower()
-
-                    display_name = user_json.get("name") or clean_email.split("@")[0]
-
-                if not clean_email and id_token:
-
-                    parts = id_token.split(".")
-
-                    if len(parts) >= 2:
-
-                        padded = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
-
-                        payload = json.loads(base64.urlsafe_b64decode(padded))
-
-                        clean_email = payload.get("email", "").strip().lower()
-
-                        display_name = payload.get("name") or clean_email.split("@")[0]
-
+                    if user_json.get("email_verified", True):
+                        clean_email = str(user_json.get("email") or "").strip().lower()
+                        display_name = str(user_json.get("name") or (clean_email.split("@")[0] if clean_email else "")).strip()
         except Exception as ex:
-
             logger.error(f"Google OAuth token exchange failed: {ex}")
-
-            return HTMLResponse(f"<h3>Google Authentication Error</h3><p>{ex}</p><p><a href='/'>Return to Libra</a></p>", status_code=500)
+            return HTMLResponse(
+                _render_auth_page("Authentication Error", "Google Sign-In Failed", f"<p>{html.escape(str(ex))}</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=500,
+            )
 
         if not clean_email or "@" not in clean_email:
-
-            return HTMLResponse("<h3>Could not retrieve verified email from Google.</h3><p><a href='/'>Return to Libra</a></p>", status_code=400)
+            return HTMLResponse(
+                _render_auth_page("Authentication Error", "Email Unavailable", "<p>Could not retrieve a verified email from Google.</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=400,
+            )
 
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory:
-
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        is_host = (
-
-            clean_email in ("REDACTED", "REDACTED", "REDACTED")
-
-            or clean_email.startswith("chenxuanchuah")
-
-            or clean_email.startswith("hugochuah")
-
-            or clean_email == admin_email
-
-        )
-
-        role = "host" if is_host else "guest"
-
+        role = "host" if _is_host_email(clean_email) else "tester"
         user = memory.get_or_create_registered_user(clean_email, default_role=role, display_name=display_name)
-
         tok = user.get("unique_token", "")
 
-        resp = HTMLResponse(f"""<!DOCTYPE html>
-
-<html>
-
-<head><title>Authenticated</title></head>
-
-<body style="background:#131314; color:#ffffff; font-family:sans-serif; text-align:center; padding-top:60px;">
-
-  <h2>Authenticated with Google</h2>
-
-  <p>Logging into Project Libra as <strong>{display_name} ({clean_email})</strong>...</p>
-
-  <script>
-
-    localStorage.setItem('libra_token', '{tok}');
-
-    document.cookie = 'libra_auth={tok}; path=/; max-age=2592000; SameSite=Lax';
-
-    window.location.href = '/';
-
-  </script>
-
-</body>
-
-</html>""")
-
-        resp.set_cookie(key="libra_auth", value=tok, max_age=2592000, httponly=False, samesite="lax")
-
+        safe_who = html.escape(f"{display_name} ({clean_email})")
+        resp = HTMLResponse(
+            _render_auth_page(
+                "Signed In",
+                "Signed in with Google",
+                f"<p>Entering Libra as <strong>{safe_who}</strong>...</p>",
+                f"localStorage.setItem('libra_token', {json.dumps(tok)}); window.location.href = '/';",
+            )
+        )
+        _set_auth_cookie(resp, tok, request=request)
+        resp.delete_cookie(key="libra_oauth_state", path="/")
         return resp
 
     # -----------------------------------------------------------------------
-    # GITHUB AUTHENTICATION & LOGIN (PHASE 13)
+    # GITHUB AUTHENTICATION & LOGIN (Hardened — OAuth or Verified PAT Only)
     # -----------------------------------------------------------------------
 
     def _get_github_oauth_credentials() -> Dict[str, str]:
-        """Loads GitHub OAuth Client ID & Secret from config or environment."""
-        cfg_file = os.path.join(PROJECT_ROOT, config_path)
-        local_file = os.path.join(PROJECT_ROOT, "config.local.json")
-        cid = os.environ.get("GITHUB_CLIENT_ID", "")
-        csec = os.environ.get("GITHUB_CLIENT_SECRET", "")
-        for p in (cfg_file, local_file):
-            if os.path.isfile(p):
-                try:
-                    with open(p, "r", encoding="utf-8") as rf:
-                        cdata = json.load(rf)
-                    gh_sec = cdata.get("github_oauth", {}) or cdata.get("github", {})
-                    raw_cid = gh_sec.get("client_id", "")
-                    raw_csec = gh_sec.get("client_secret", "")
-                    if raw_cid and not raw_cid.startswith("YOUR_"):
-                        cid = raw_cid
-                    if raw_csec and not raw_csec.startswith("YOUR_"):
-                        csec = raw_csec
-                except Exception:
-                    pass
+        """Loads GitHub OAuth Client ID & Secret via unified config_manager or environment."""
+        cid = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+        csec = os.environ.get("GITHUB_CLIENT_SECRET", "").strip()
+        merged = _cm_load_merged_config(config_path=config_path)
+        gh_sec = merged.get("github_oauth") or merged.get("github") or {}
+        if isinstance(gh_sec, dict):
+            raw_cid = str(gh_sec.get("client_id", "")).strip()
+            raw_csec = str(gh_sec.get("client_secret", "")).strip()
+            if raw_cid and not raw_cid.startswith("YOUR_"):
+                cid = raw_cid
+            if raw_csec and not raw_csec.startswith("YOUR_"):
+                csec = raw_csec
         return {"client_id": cid, "client_secret": csec}
 
     @app.get("/auth/github/login")
     async def get_github_oauth_login(request: Request):
-        """Directs user to GitHub OAuth authorize or guided Personal Access Token login."""
+        """Directs user to GitHub OAuth authorize (with CSRF state) or verified PAT login."""
         creds = _get_github_oauth_credentials()
         client_id = creds.get("client_id")
         host_header = request.headers.get("host", "localhost:8765")
-        proto = "https" if (request.headers.get("x-forwarded-proto") == "https" or "trycloudflare" in host_header or "ngrok" in host_header) else "http"
-        base_url = f"{proto}://{host_header}"
-        redirect_uri = f"{base_url.rstrip('/')}/auth/github/callback"
+        proto = "https" if _is_https_request(request) else "http"
+        redirect_uri = f"{proto}://{host_header.rstrip('/')}/auth/github/callback"
 
         if not client_id:
-            return HTMLResponse(f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sign in with GitHub - Project Libra</title>
-  <style>
-    body {{ margin: 0; padding: 20px; background: #09090b; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; }}
-    .setup-card {{ background: #18181b; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 14px; max-width: 480px; width: 100%; padding: 28px; box-sizing: border-box; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85); }}
-    h1 {{ font-size: 20px; font-weight: 700; margin: 0 0 8px 0; color: #f8fafc; display: flex; align-items: center; gap: 8px; }}
-    p {{ font-size: 13px; line-height: 1.5; color: #94a3b8; margin: 0 0 16px 0; }}
-    .info-box {{ background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.2); border-radius: 8px; padding: 12px; font-size: 12px; color: #cbd5e1; line-height: 1.5; margin-bottom: 16px; }}
-    .token-box {{ display: flex; flex-direction: column; gap: 10px; }}
-    input {{ height: 44px; background: #121215; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; padding: 0 14px; color: #fff; font-size: 13.5px; outline: none; }}
-    input:focus {{ border-color: #38bdf8; }}
-    button {{ height: 44px; background: #38bdf8; color: #09090b; font-weight: 600; border: none; border-radius: 8px; cursor: pointer; font-size: 13px; }}
-    button:hover {{ filter: brightness(1.1); }}
-    a {{ color: #38bdf8; text-decoration: none; }}
-  </style>
-</head>
-<body>
-  <div class="setup-card">
-    <h1><span>🐙</span> Sign in with GitHub</h1>
-    <p>Authenticate with your GitHub account so bug reports and tester feedback are attributed directly to you.</p>
-    <div class="info-box">
-      <strong>Instant Login:</strong> Enter your GitHub Personal Access Token (starts with <code>ghp_</code>) or your GitHub username below.
-    </div>
-    <form method="POST" action="/auth/github/pat-login" class="token-box">
-      <input type="password" name="token" placeholder="Paste GitHub Token (ghp_...) or GitHub Username" required autocomplete="off">
-      <button type="submit">Continue with GitHub</button>
+            body_html = """
+    <p>Sign in with a verified GitHub Personal Access Token (<code>ghp_...</code> or <code>github_pat_...</code>) so your feedback reports are attributed cleanly to your GitHub account.</p>
+    <form method="POST" action="/auth/github/pat-login">
+      <div class="field">
+        <label for="gh-pat-input">GitHub Personal Access Token</label>
+        <input id="gh-pat-input" type="password" name="token" placeholder="ghp_... or github_pat_..." required autocomplete="off">
+      </div>
+      <button type="submit" class="btn">Verify &amp; continue with GitHub</button>
     </form>
-    <p style="margin-top: 16px; font-size: 12px; text-align: center;"><a href="/">&larr; Return to Libra</a></p>
-  </div>
-</body>
-</html>""", status_code=200)
+    <a href="/" class="back">&larr; Return to Libra</a>"""
+            return HTMLResponse(_render_auth_page("Sign in with GitHub", "Sign in with GitHub", body_html), status_code=200)
 
-        gh_url = f"https://github.com/login/oauth/authorize?client_id={client_id}&redirect_uri={urllib.parse.quote(redirect_uri)}&scope=read:user,user:email"
-        return RedirectResponse(url=gh_url)
+        oauth_state = secrets.token_urlsafe(24)
+        params = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "scope": "read:user user:email",
+            "state": oauth_state,
+        }
+        gh_url = f"https://github.com/login/oauth/authorize?{urllib.parse.urlencode(params)}"
+        resp = RedirectResponse(url=gh_url, status_code=302)
+        resp.set_cookie(
+            key="libra_oauth_state",
+            value=oauth_state,
+            max_age=600,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+        return resp
 
     @app.post("/auth/github/pat-login")
-    async def post_github_pat_login(request: Request, response: Response):
-        """Authenticates user with a GitHub PAT or username and creates/loads their session."""
+    async def post_github_pat_login(request: Request):
+        """
+        Authenticates user strictly with a verified GitHub Personal Access Token.
+        Security hardening (F6): Plain usernames or unverified tokens are rejected with HTTP 401.
+        """
+        client_ip = _resolve_client_ip(request)
+        _enforce_rate_limit(f"github_pat_ip:{client_ip}", max_override=10, window_override=60.0)
+
         form_data = await request.form()
         raw_token = str(form_data.get("token", "")).strip()
-        if not raw_token:
-            return HTMLResponse("<h3>GitHub token or username required</h3>", status_code=400)
+        if not raw_token or not (raw_token.startswith("ghp_") or raw_token.startswith("github_pat_") or raw_token.startswith("gho_")):
+            return HTMLResponse(
+                _render_auth_page(
+                    "Invalid GitHub Token",
+                    "Verified Token Required",
+                    "<p>Please provide a valid GitHub Personal Access Token (<code>ghp_...</code> or <code>github_pat_...</code>). Plain usernames are not accepted.</p><a href='/auth/github/login' class='btn'>Try again</a><a href='/' class='back'>&larr; Return to Libra</a>",
+                ),
+                status_code=401,
+            )
 
         gh_user = None
         gh_email = None
         gh_name = None
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                gh_res = await client.get(
+                    "https://api.github.com/user",
+                    headers={"Authorization": f"Bearer {raw_token}", "User-Agent": "LibraAi"},
+                )
+                if gh_res.status_code == 200:
+                    u_data = gh_res.json()
+                    gh_user = u_data.get("login")
+                    gh_email = (u_data.get("email") or (f"{gh_user}@users.noreply.github.com" if gh_user else "")).strip().lower()
+                    gh_name = u_data.get("name") or gh_user
+        except Exception as ex:
+            logger.warning(f"Failed GitHub API token verify: {ex}")
 
-        if raw_token.startswith("ghp_") or raw_token.startswith("github_pat_"):
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    gh_res = await client.get(
-                        "https://api.github.com/user",
-                        headers={"Authorization": f"Bearer {raw_token}", "User-Agent": "LibraAi"}
-                    )
-                    if gh_res.status_code == 200:
-                        u_data = gh_res.json()
-                        gh_user = u_data.get("login")
-                        gh_email = u_data.get("email") or f"{gh_user}@users.noreply.github.com"
-                        gh_name = u_data.get("name") or gh_user
-            except Exception as ex:
-                logger.warning(f"Failed GitHub API token verify: {ex}")
-
-        if not gh_user:
-            clean_name = re.sub(r"[^a-zA-Z0-9_\-\.]", "", raw_token)
-            if clean_name:
-                gh_user = clean_name
-                gh_email = f"{clean_name.lower()}@github.com"
-                gh_name = clean_name
-            else:
-                return HTMLResponse("<h3>Invalid GitHub token or username</h3>", status_code=400)
+        if not gh_user or not gh_email:
+            return HTMLResponse(
+                _render_auth_page(
+                    "GitHub Verification Failed",
+                    "Token Could Not Be Verified",
+                    "<p>GitHub rejected the supplied token. Check that it has not expired and try again.</p><a href='/auth/github/login' class='btn'>Try again</a><a href='/' class='back'>&larr; Return to Libra</a>",
+                ),
+                status_code=401,
+            )
 
         memory = getattr(supervisor.llm, "memory", None)
         if not memory:
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        is_host = (gh_email == admin_email or gh_user.lower() == "REDACTED")
-        role = "host" if is_host else "tester"
+        role = "host" if _is_host_email(gh_email) else "tester"
         user = memory.get_or_create_registered_user(gh_email, default_role=role, display_name=gh_name)
         tok = user.get("unique_token", "")
 
-        resp = HTMLResponse(f"""<!DOCTYPE html>
-<html>
-<head><title>Authenticated</title></head>
-<body style="background:#09090b; color:#ffffff; font-family:-apple-system, sans-serif; text-align:center; padding-top:60px;">
-  <h2>Authenticated with GitHub</h2>
-  <p>Logging into Project Libra as <strong>@{gh_user}</strong>...</p>
-  <script>
-    localStorage.setItem('libra_token', '{tok}');
-    document.cookie = 'libra_auth={tok}; path=/; max-age=2592000; SameSite=Lax';
-    window.location.href = '/';
-  </script>
-</body>
-</html>""")
-        resp.set_cookie(key="libra_auth", value=tok, max_age=2592000, httponly=False, samesite="lax")
+        resp = HTMLResponse(
+            _render_auth_page(
+                "Signed In",
+                "Signed in with GitHub",
+                f"<p>Entering Libra as <strong>@{html.escape(str(gh_user))}</strong>...</p>",
+                f"localStorage.setItem('libra_token', {json.dumps(tok)}); window.location.href = '/';",
+            )
+        )
+        _set_auth_cookie(resp, tok, request=request)
         return resp
 
     @app.get("/auth/github/callback")
     async def get_github_oauth_callback(
         request: Request,
-        response: Response,
         code: Optional[str] = Query(None),
-        error: Optional[str] = Query(None)
+        state: Optional[str] = Query(None),
+        error: Optional[str] = Query(None),
     ):
-        """Handles the redirect return from github.com."""
+        """Handles GitHub OAuth redirect with strict CSRF state validation."""
         if error or not code:
-            return HTMLResponse(f"<h3>GitHub Sign In Error: {error or 'No code'}</h3><p><a href='/'>Return to Libra</a></p>", status_code=400)
+            err_text = html.escape(str(error or "No authorization code returned."))
+            return HTMLResponse(
+                _render_auth_page("GitHub Sign-In Error", "GitHub Sign-In Error", f"<p>{err_text}</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=400,
+            )
+
+        expected_state = (request.cookies.get("libra_oauth_state") or "").strip()
+        if not expected_state or not state or not hmac.compare_digest(expected_state.encode("utf-8"), state.strip().encode("utf-8")):
+            return HTMLResponse(
+                _render_auth_page("Invalid Session State", "Sign-In Session Expired", "<p>Your GitHub OAuth state could not be validated. Please try signing in again.</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=400,
+            )
 
         creds = _get_github_oauth_credentials()
         client_id = creds.get("client_id")
         client_secret = creds.get("client_secret", "")
         host_header = request.headers.get("host", "localhost:8765")
-        proto = "https" if (request.headers.get("x-forwarded-proto") == "https" or "trycloudflare" in host_header or "ngrok" in host_header) else "http"
-        base_url = f"{proto}://{host_header}"
-        redirect_uri = f"{base_url.rstrip('/')}/auth/github/callback"
+        proto = "https" if _is_https_request(request) else "http"
+        redirect_uri = f"{proto}://{host_header.rstrip('/')}/auth/github/callback"
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                t_res = await client.post("https://github.com/login/oauth/access_token", data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "code": code,
-                    "redirect_uri": redirect_uri
-                }, headers={"Accept": "application/json"})
+                t_res = await client.post(
+                    "https://github.com/login/oauth/access_token",
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "code": code,
+                        "redirect_uri": redirect_uri,
+                    },
+                    headers={"Accept": "application/json"},
+                )
                 t_data = t_res.json()
                 gh_token = t_data.get("access_token")
                 if not gh_token:
-                    return HTMLResponse("<h3>GitHub token exchange failed</h3>", status_code=400)
+                    return HTMLResponse(
+                        _render_auth_page("GitHub Sign-In Error", "Token Exchange Failed", "<p>GitHub did not return an access token.</p><a href='/' class='btn'>Return to Libra</a>"),
+                        status_code=400,
+                    )
 
-                u_res = await client.get("https://api.github.com/user", headers={"Authorization": f"Bearer {gh_token}", "User-Agent": "LibraAi"})
+                u_res = await client.get(
+                    "https://api.github.com/user",
+                    headers={"Authorization": f"Bearer {gh_token}", "User-Agent": "LibraAi"},
+                )
                 u_data = u_res.json()
                 gh_user = u_data.get("login")
-                gh_email = u_data.get("email") or f"{gh_user}@users.noreply.github.com"
+                if not gh_user:
+                    return HTMLResponse(
+                        _render_auth_page("GitHub Sign-In Error", "Profile Unavailable", "<p>Could not read your GitHub username.</p><a href='/' class='btn'>Return to Libra</a>"),
+                        status_code=400,
+                    )
+                gh_email = (u_data.get("email") or f"{gh_user}@users.noreply.github.com").strip().lower()
                 gh_name = u_data.get("name") or gh_user
 
                 memory = getattr(supervisor.llm, "memory", None)
                 if not memory:
                     raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-                is_host = (gh_email == admin_email or (gh_user and gh_user.lower() == "REDACTED"))
-                role = "host" if is_host else "tester"
+                role = "host" if _is_host_email(gh_email) else "tester"
                 user = memory.get_or_create_registered_user(gh_email, default_role=role, display_name=gh_name)
                 tok = user.get("unique_token", "")
 
-                resp = HTMLResponse(f"""<!DOCTYPE html>
-<html>
-<head><title>Authenticated</title></head>
-<body style="background:#09090b; color:#ffffff; font-family:-apple-system, sans-serif; text-align:center; padding-top:60px;">
-  <h2>Authenticated with GitHub</h2>
-  <p>Logging into Project Libra as <strong>@{gh_user}</strong>...</p>
-  <script>
-    localStorage.setItem('libra_token', '{tok}');
-    document.cookie = 'libra_auth={tok}; path=/; max-age=2592000; SameSite=Lax';
-    window.location.href = '/';
-  </script>
-</body>
-</html>""")
-                resp.set_cookie(key="libra_auth", value=tok, max_age=2592000, httponly=False, samesite="lax")
+                resp = HTMLResponse(
+                    _render_auth_page(
+                        "Signed In",
+                        "Signed in with GitHub",
+                        f"<p>Entering Libra as <strong>@{html.escape(str(gh_user))}</strong>...</p>",
+                        f"localStorage.setItem('libra_token', {json.dumps(tok)}); window.location.href = '/';",
+                    )
+                )
+                _set_auth_cookie(resp, tok, request=request)
+                resp.delete_cookie(key="libra_oauth_state", path="/")
                 return resp
         except Exception as ex:
-            return HTMLResponse(f"<h3>GitHub Authentication Error</h3><p>{ex}</p><p><a href='/'>Return to Libra</a></p>", status_code=500)
+            return HTMLResponse(
+                _render_auth_page("GitHub Sign-In Error", "Authentication Error", f"<p>{html.escape(str(ex))}</p><a href='/' class='btn'>Return to Libra</a>"),
+                status_code=500,
+            )
 
     # -----------------------------------------------------------------------
 
@@ -2478,128 +2416,85 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         return {"status": "success", "session_id": fallback_sid, "title": stitle}
 
     @app.get("/api/sessions/{session_id}")
-
     async def get_chat_session(
-
         session_id: str = Path(...),
-
         auth: Dict[str, Any] = Depends(authenticate_request)
-
     ):
-
-        """Loads messages, Markovian context, and token totals for a given thread."""
-
+        """Loads messages, Markovian context, and token totals for a given thread (owner isolated)."""
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory:
-
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        role = auth.get("role", "guest")
-        if role != "host" and session_id == "default":
-            raise HTTPException(status_code=403, detail="Forbidden: Host default session is protected.")
-        user_email = auth.get("email", "")
+        _assert_session_access(session_id, auth, allow_nonexistent=True)
+        user_email = str(auth.get("email") or "").strip().lower()
         sess_meta = memory.get_session(session_id, user_email=user_email)
 
         if not sess_meta:
-
-            # Auto-create if not yet persisted
-
-            memory.create_session(session_id=session_id, title="New Chat", user_email=user_email)
-
+            try:
+                memory.create_session(session_id=session_id, title="New Chat", user_email=user_email)
+            except PermissionError:
+                raise HTTPException(status_code=403, detail="Forbidden: You do not have access to this session.")
             sess_meta = memory.get_session(session_id, user_email=user_email) or {"session_id": session_id, "title": "New Chat"}
 
         messages = memory.get_session_messages(session_id, limit=100) if hasattr(memory, "get_session_messages") else []
-
-        m_state = memory.get_markov_state() if hasattr(memory, "get_markov_state") else {}
+        m_state = memory.get_markov_state() if (auth.get("role") == "host" and hasattr(memory, "get_markov_state")) else {}
 
         return {
-
             "status": "success",
-
             "session": sess_meta,
-
             "messages": messages,
-
             "markov_state": m_state
-
         }
 
     @app.patch("/api/sessions/{session_id}")
-
     async def rename_chat_session(
-
         session_id: str = Path(...),
-
         req: RenameSessionRequest = Body(...),
-
         auth: Dict[str, Any] = Depends(authenticate_request)
-
     ):
-
-        """Renames a conversation thread."""
-
+        """Renames a conversation thread (owner isolated)."""
         memory = getattr(supervisor.llm, "memory", None)
-
-        user_email = auth.get("email", "")
+        _assert_session_access(session_id, auth, allow_nonexistent=False)
+        user_email = str(auth.get("email") or "").strip().lower()
 
         if memory and hasattr(memory, "update_session_title"):
-
             ok = memory.update_session_title(session_id, req.title, user_email=user_email)
-
             return {"status": "success" if ok else "not_found", "session_id": session_id, "title": req.title}
-
         return {"status": "error", "message": "Memory subsystem offline"}
 
     @app.delete("/api/sessions/{session_id}")
-
     async def delete_chat_session(
-
         session_id: str = Path(...),
-
         auth: Dict[str, Any] = Depends(authenticate_request)
-
     ):
-
-        """Deletes a conversation thread and its associated message history."""
-
+        """Deletes a conversation thread and its associated message history (owner isolated)."""
         memory = getattr(supervisor.llm, "memory", None)
-
-        user_email = auth.get("email", "")
-
         if session_id == "default":
             raise HTTPException(status_code=400, detail="Cannot delete default primary session.")
+        _assert_session_access(session_id, auth, allow_nonexistent=False)
+        user_email = str(auth.get("email") or "").strip().lower()
+
         if memory and hasattr(memory, "delete_session"):
             ok = memory.delete_session(session_id, user_email=user_email)
-
             return {"status": "success" if ok else "not_found", "session_id": session_id}
-
         return {"status": "error", "message": "Memory subsystem offline"}
 
     @app.get("/api/tokens/summary")
-
     async def get_tokens_summary(
-
         session_id: Optional[str] = Query(None),
-
         auth: Dict[str, Any] = Depends(authenticate_request)
-
     ):
-
         """
-
-        Returns real-time GPU token telemetry (last turn speed, active thread, today total, saved tokens).
-
+        Host only: Returns real-time GPU token telemetry (last turn speed, active thread,
+        today total, saved tokens). Restricted to Host to avoid leaking host usage metrics.
         """
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: Token telemetry is restricted to Host.")
 
         memory = getattr(supervisor.llm, "memory", None)
-
         if memory and hasattr(memory, "get_token_summary"):
-
             data = memory.get_token_summary(session_id=session_id)
-
             return {"status": "success", "data": data}
-
         return {"status": "success", "data": {}}
 
     @app.get("/api/user/profile")
@@ -2767,54 +2662,44 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         # Derive client_scope strictly server-side from auth role
         scope = "remote_host" if role == "host" else "remote_web"
-        if hasattr(supervisor, "llm") and supervisor.llm is not None:
-            supervisor.llm.active_user_email = (auth.get("email") or "").strip().lower()
-            supervisor.llm.active_user_role = role
-
+        user_email = str(auth.get("email") or "").strip().lower()
         memory = getattr(supervisor.llm, "memory", None)
+
+        # Enforce strict session ownership upfront BEFORE streaming or processing
+        if req.session_id:
+            _assert_session_access(str(req.session_id), auth, allow_nonexistent=True)
+
+        if hasattr(supervisor, "llm") and supervisor.llm is not None:
+            with app.state.llm_request_lock:
+                supervisor.llm.active_user_email = user_email
+                supervisor.llm.active_user_role = role
 
         should_stream = (stream is True) or (req.stream is True)
 
         # -------------------------------------------------------------------
-
         # BRANCH A: SSE TOKEN STREAMING + KOKORO SENTENCE AUDIO QUEUE
-
         # -------------------------------------------------------------------
 
         if should_stream and not req.attached_file_path:
 
             async def event_generator():
-
                 t0_stream = time.perf_counter()
 
-                # 1. Ensure or auto-create session thread
-
+                # 1. Ensure or auto-create session thread owned by caller
                 sid = req.session_id
-
                 if not sid:
-
                     if memory and hasattr(memory, "create_session"):
-
-                        raw_sid = memory.create_session(title="New Chat", client_scope=scope)
-
-                        sid = str(raw_sid) if (raw_sid and not hasattr(raw_sid, "_mock_return_value")) else "default"
-
+                        raw_sid = memory.create_session(title="New Chat", client_scope=scope, user_email=user_email)
+                        sid = str(raw_sid) if (raw_sid and not hasattr(raw_sid, "_mock_return_value")) else ("default" if role == "host" else f"sess_{secrets.token_hex(5)}")
                     else:
-
-                        sid = "default"
-
+                        sid = "default" if role == "host" else f"sess_{secrets.token_hex(5)}"
                 else:
-
                     sid = str(sid)
 
                 sess_title = "New Chat"
-
                 if memory and hasattr(memory, "get_session"):
-
-                    sm = memory.get_session(sid)
-
+                    sm = memory.get_session(sid, user_email=user_email)
                     if isinstance(sm, dict):
-
                         sess_title = str(sm.get("title", "New Chat"))
 
                 # 1.1 Emit Meta Event immediately (<20ms)
@@ -3026,15 +2911,15 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                 raw_email = auth.get("email") or ""
                 if auth.get("role") == "host":
-                    user_email = (raw_email or admin_email).strip().lower()
+                    profile_email = (raw_email or admin_email).strip().lower()
                 else:
-                    user_email = (raw_email or "guest@libra.local").strip().lower()
+                    profile_email = (raw_email or "guest@libra.local").strip().lower()
 
                 user_prof = {}
 
                 if memory and hasattr(memory, "get_user_profile"):
 
-                    user_prof = memory.get_user_profile(user_email)
+                    user_prof = memory.get_user_profile(profile_email)
 
                 disp_name = user_prof.get("display_name") or ("Commander" if role == "host" else "User")
 
@@ -3048,7 +2933,7 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                 # Core Deep Memory Guard: Prevent any non-creator user from claiming creator status in options
 
-                is_creator_admin = user_email in ("REDACTED", "REDACTED")
+                is_creator_admin = (role == "host")
 
                 if not is_creator_admin:
 
@@ -3131,32 +3016,19 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
                 messages.append({"role": "user", "content": req.prompt.strip()})
 
-                # Check AirDrop PC -> Phone hook
-
+                # Check AirDrop PC -> Phone hook (Host Only)
                 airdrop_markdown = ""
-
-                if re.search(r"\b(?:send\s+me|airdrop|download|transfer\s+to\s+(?:my\s+)?phone)\b", req.prompt, re.IGNORECASE):
-
+                if role == "host" and re.search(r"\b(?:send\s+me|airdrop|download|transfer\s+to\s+(?:my\s+)?phone)\b", req.prompt, re.IGNORECASE):
                     try:
-
                         fm = getattr(supervisor.llm, "file_mgr", None) or FileManager()
-
                         q_clean = re.sub(r"^(?:please\s+)?(?:send\s+me|airdrop|download|transfer\s+to\s+(?:my\s+)?phone)\s+(?:the\s+)?", "", req.prompt, flags=re.IGNORECASE).strip()
-
-                        t_path = fm.search_path(q_clean, folders_only=False)
-
+                        t_path = await asyncio.to_thread(fm.search_path, q_clean, False)
                         if t_path and os.path.isfile(t_path):
-
                             enc_p = urllib.parse.quote(t_path)
-
                             s_mb = round(os.path.getsize(t_path) / (1024 * 1024), 2)
-
                             fn = os.path.basename(t_path)
-
-                            airdrop_markdown = f"\n\n[⬇️ **AirDrop to Phone**: {fn} ({s_mb} MB)](/api/bridge/download?path={enc_p})"
-
+                            airdrop_markdown = f"\n\n[AirDrop to Phone: {fn} ({s_mb} MB)](/api/bridge/download?path={enc_p})"
                     except Exception as e:
-
                         logger.warning(f"AirDrop search warning: {e}")
 
                 # 3. Audio & Token Queues Setup
@@ -3244,57 +3116,38 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
                 # Single Cognitive Router (Round 4 Item 4):
                 # Web path uses the exact same router as the desktop (SupervisorHub / LocalLLM.plan)
                 # Removing duplicate realtime_search_patterns regex list
-                planned_route = supervisor.plan_or_execute(
-                    req.prompt.strip(),
-                    dry_run=True,
-                    client_scope=scope,
-                    session_id=sid
-                )
+                if hasattr(supervisor, "plan_or_execute"):
+                    planned_route = supervisor.plan_or_execute(
+                        req.prompt.strip(),
+                        dry_run=True,
+                        client_scope=scope,
+                        session_id=sid
+                    )
+                else:
+                    planned_route = {"action": "chat"}
                 planned_action = planned_route.get("action", "chat")
                 is_tool_or_search_query = (planned_action != "chat")
 
                 async def _run_supervisor_self_correction(reason_note: str = ""):
-
                     nonlocal full_text, thought_steps, sentence_buffer, sentence_idx, in_tok, out_tok, tok_sec
 
                     eff_scope = scope
 
-                    # Autonomous Computer-Use ReAct & Loop Execution (local_desktop, or localhost host with isolated remote executor)
-                    is_localhost_host = (role == "host" and auth.get("method") == "localhost_direct")
-                    remote_exec_active = bool(getattr(getattr(supervisor.llm, "gui_control", None), "is_remote", False))
-                    if AutonomousComputerUseAgent.is_computer_use_prompt(req.prompt.strip()) and (
-                        eff_scope == "local_desktop" or (is_localhost_host and remote_exec_active)
-                    ):
-                        agent = AutonomousComputerUseAgent(
-                            gui_control=getattr(supervisor.llm, "gui_control", None),
-                            spatial=getattr(supervisor.llm, "spatial", None),
-                            model_mgr=getattr(supervisor.llm, "model_manager", None),
-                            chrome_mgr=getattr(supervisor.llm, "chrome_mgr", None),
-                            memory=getattr(supervisor.llm, "memory", None)
-                        )
-                        loop_curr = asyncio.get_running_loop()
-                        def on_step(s_entry):
-                            try:
-                                loop_curr.call_soon_threadsafe(event_queue.put_nowait, {"type": "thought_step", "step": s_entry})
-                            except Exception:
-                                pass
-
-                        is_dry = (eff_scope == "remote_web" and not auth.get("is_host") and auth.get("role") != "Host")
-                        res_proc = await asyncio.to_thread(agent.execute_task, req.prompt.strip(), is_dry, on_step)
-                        thought_steps = list(res_proc.get("thought_steps") or [])
-                    else:
-                        res_proc = await asyncio.to_thread(
-                            supervisor.process_command,
-                            req.prompt.strip(),
-                            eff_scope,
-                            False,
-                            sid
-                        )
-                        thought_steps = list(res_proc.get("thought_steps") or [])
-                    if res_proc.get("action") == "show_ui":
-                        send_local_ipc_command("show")
-                    elif res_proc.get("action") == "hide_ui":
-                        send_local_ipc_command("hide")
+                    # Security Boundary (F5): Remote Ubuntu execution & computer-use are strictly
+                    # exclusive to the Owner's Main PC Desktop GUI, never runnable via the Web Companion.
+                    res_proc = await asyncio.to_thread(
+                        supervisor.process_command,
+                        req.prompt.strip(),
+                        client_scope=eff_scope,
+                        dry_run=False,
+                        session_id=sid,
+                    )
+                    thought_steps = list(res_proc.get("thought_steps") or [])
+                    if role == "host" and auth.get("method") == "localhost_direct":
+                        if res_proc.get("action") == "show_ui":
+                            send_local_ipc_command("show")
+                        elif res_proc.get("action") == "hide_ui":
+                            send_local_ipc_command("hide")
 
                     if reason_note and not any(s.get("status") == "corrected" for s in thought_steps):
 
@@ -3872,24 +3725,16 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         effective_scope = "local_desktop" if (role == "host" and auth.get("method") == "localhost_direct" and req_scope == "local_desktop") else ("remote_host" if role == "host" else "remote_web")
 
-        # 1. Ensure or auto-create session thread
-
+        # 1. Ensure or auto-create session thread owned by caller
         sid = req.session_id
-
         if not sid:
-
             if memory and hasattr(memory, "create_session"):
-
-                sid = memory.create_session(title="New Chat", client_scope=effective_scope)
-
+                sid = memory.create_session(title="New Chat", client_scope=effective_scope, user_email=user_email)
             else:
-
-                sid = "default"
+                sid = "default" if role == "host" else f"sess_{secrets.token_hex(5)}"
 
         # 2. Check for multimodal attachment (Image or Document)
-
         attached_file_info = None
-
         gen_image_url = None
 
         if req.attached_file_path:
@@ -3897,226 +3742,150 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
                 raise HTTPException(status_code=403, detail="Forbidden: Path traversal in attached_file_path is not allowed.")
             if effective_scope != "local_desktop":
                 user_ns = re.sub(r"[^a-z0-9._@-]", "_", (auth.get("email") or auth.get("role") or "anonymous").strip().lower()) or "anonymous"
-                allowed_up_dir = os.path.abspath(os.path.join(upload_dir, user_ns))
-                abs_attach = os.path.abspath(req.attached_file_path)
+                allowed_up_dir = os.path.realpath(os.path.join(upload_dir, user_ns))
+                abs_attach = os.path.realpath(req.attached_file_path)
                 try:
                     common_up = os.path.commonpath([abs_attach, allowed_up_dir])
                 except ValueError:
                     common_up = ""
                 if common_up.lower() != allowed_up_dir.lower():
                     raise HTTPException(status_code=403, detail="Forbidden: Remote users can only attach files uploaded by their own account.")
+
         if req.attached_file_path and os.path.isfile(req.attached_file_path):
-
             file_ext = os.path.splitext(req.attached_file_path)[1].lower()
-
-            image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".svg"}
-
-            is_image = (req.attached_file_type == "image") or (file_ext in image_exts)
+            image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+            is_image = (req.attached_file_type == "image" and file_ext in image_exts) or (file_ext in image_exts)
 
             attached_file_info = {
-
                 "filename": req.attached_file_name or os.path.basename(req.attached_file_path),
-
                 "file_type": "image" if is_image else "document",
-
                 "preview_url": f"/api/files/{os.path.basename(req.attached_file_path)}"
-
             }
 
             if is_image:
-
-                # Multimodal Vision Analysis via qwen2.5vl:7b
-
+                # Multimodal Vision Analysis via qwen2.5vl:7b (offloaded to async httpx)
                 try:
-
                     with open(req.attached_file_path, "rb") as img_f:
-
                         b64_img = base64.b64encode(img_f.read()).decode("utf-8")
 
                     vision_prompt = req.prompt.strip() if req.prompt.strip() else "Analyze this image in detail. Describe what you see, highlight any key visual details, diagrams, or text, and answer how you can assist the user with it."
-
-                    ollama_base = cfg.get("ollama_base_url", "http://localhost:11434")
-
+                    ollama_base = cfg.get("ollama_base_url", "http://localhost:11434").rstrip("/")
                     v_payload = {
-
                         "model": "qwen2.5vl:7b",
-
                         "messages": [
-
                             {
-
                                 "role": "user",
-
                                 "content": vision_prompt,
-
                                 "images": [b64_img]
-
                             }
-
                         ],
-
                         "stream": False,
                         "keep_alive": "15m",
                         "options": {"num_ctx": 8192, "temperature": 0.7}
-
                     }
 
-                    import urllib.request
-
-                    req_v = urllib.request.Request(
-
-                        f"{ollama_base}/api/chat",
-
-                        data=json.dumps(v_payload).encode("utf-8"),
-
-                        headers={"Content-Type": "application/json"}
-
-                    )
-
-                    with urllib.request.urlopen(req_v, timeout=60) as resp:
-
-                        v_data = json.loads(resp.read().decode("utf-8"))
+                    async with httpx.AsyncClient(timeout=60.0) as http_client:
+                        v_resp = await http_client.post(f"{ollama_base}/api/chat", json=v_payload)
+                        v_resp.raise_for_status()
+                        v_data = v_resp.json()
 
                     v_reply = v_data.get("message", {}).get("content", "").strip() or "I examined the image."
-
                     in_tok = int(v_data.get("prompt_eval_count", 0))
-
                     out_tok = int(v_data.get("eval_count", 0))
-
                     eval_dur = float(v_data.get("eval_duration", 1) / 1e9)
-
                     tok_sec = round(out_tok / max(eval_dur, 0.001), 2)
 
                     result = {
-
                         "status": "success",
-
                         "voice_response": v_reply,
-
                         "action": "vision_analysis",
-
                         "token_metrics": {
-
                             "input_tokens": in_tok,
-
                             "output_tokens": out_tok,
-
                             "total_tokens": in_tok + out_tok,
-
                             "tokens_per_sec": tok_sec,
-
                             "model": "qwen2.5vl:7b",
-
                             "saved_tokens": 0
-
                         }
-
                     }
 
-                    if memory and hasattr(memory, "add_message"):
-
-                        memory.add_message(
-
+                    if memory and hasattr(memory, "add_session_message"):
+                        memory.add_session_message(
                             session_id=sid,
-
                             role="user",
-
                             content=f"[Attached Image: {attached_file_info['filename']}] {req.prompt.strip()}",
-
-                            model_used="qwen2.5vl:7b"
-
+                            model_used="qwen2.5vl:7b",
+                            user_email=user_email,
                         )
-
-                        memory.add_message(
-
+                        memory.add_session_message(
                             session_id=sid,
-
                             role="assistant",
-
                             content=v_reply,
-
                             output_tokens=out_tok,
-
-                            model_used="qwen2.5vl:7b"
-
+                            model_used="qwen2.5vl:7b",
+                            user_email=user_email,
                         )
-
                 except Exception as img_err:
-
                     logger.error(f"Image vision analysis error: {img_err}")
-
-                    result = supervisor.process_command(f"[Attached Image: {attached_file_info['filename']}] {req.prompt}", client_scope=scope, dry_run=False, session_id=sid)
-
+                    result = await asyncio.to_thread(
+                        supervisor.process_command,
+                        f"[Attached Image: {attached_file_info['filename']}] {req.prompt}",
+                        client_scope=scope,
+                        dry_run=False,
+                        session_id=sid,
+                    )
             else:
-
                 # Document Extraction & Analysis (PDF, Word, Code, Text, CSV)
+                def _extract_document_text(path: str, ext: str) -> str:
+                    try:
+                        if ext == ".pdf":
+                            try:
+                                import fitz
+                                doc = fitz.open(path)
+                                return "\n".join([page.get_text() for page in doc])
+                            except Exception:
+                                from pypdf import PdfReader
+                                reader = PdfReader(path)
+                                return "\n".join([p.extract_text() or "" for p in reader.pages])
+                        elif ext in (".docx", ".doc"):
+                            import docx
+                            doc = docx.Document(path)
+                            return "\n".join([p.text for p in doc.paragraphs])
+                        else:
+                            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                                return f.read()
+                    except Exception as doc_err:
+                        logger.error(f"Document extraction error: {doc_err}")
+                        return ""
 
-                extracted_text = ""
-
-                try:
-
-                    if file_ext == ".pdf":
-
-                        try:
-
-                            import fitz
-
-                            doc = fitz.open(req.attached_file_path)
-
-                            extracted_text = "\n".join([page.get_text() for page in doc])
-
-                        except Exception:
-
-                            from pypdf import PdfReader
-
-                            reader = PdfReader(req.attached_file_path)
-
-                            extracted_text = "\n".join([p.extract_text() or "" for p in reader.pages])
-
-                    elif file_ext in [".docx", ".doc"]:
-
-                        import docx
-
-                        doc = docx.Document(req.attached_file_path)
-
-                        extracted_text = "\n".join([p.text for p in doc.paragraphs])
-
-                    else:
-
-                        with open(req.attached_file_path, "r", encoding="utf-8", errors="ignore") as f:
-
-                            extracted_text = f.read()
-
-                except Exception as doc_err:
-
-                    logger.error(f"Document extraction error: {doc_err}")
-
+                extracted_text = await asyncio.to_thread(_extract_document_text, req.attached_file_path, file_ext)
                 if len(extracted_text) > 12000:
-
                     extracted_text = extracted_text[:12000] + f"\n\n[... Truncated for token safety. Document has {len(extracted_text)} total characters ...]"
 
                 doc_prompt = (
-
                     f"The user has uploaded the document '{attached_file_info['filename']}'.\n"
-
                     f"=== DOCUMENT CONTENT ===\n{extracted_text}\n=== END DOCUMENT ===\n\n"
-
                     f"User instruction: {req.prompt.strip() or 'Please analyze this document, summarize the key findings, and explain how it helps me.'}"
-
                 )
-
-                result = supervisor.process_command(doc_prompt, client_scope=effective_scope, dry_run=False, session_id=sid)
-
+                result = await asyncio.to_thread(
+                    supervisor.process_command,
+                    doc_prompt,
+                    client_scope=effective_scope,
+                    dry_run=False,
+                    session_id=sid,
+                )
         else:
-
-            # Standard Text Execution
-
-            result = supervisor.process_command(req.prompt, client_scope=effective_scope, dry_run=False, session_id=sid)
+            # Standard Text Execution (non-blocking)
+            result = await asyncio.to_thread(
+                supervisor.process_command,
+                req.prompt,
+                client_scope=effective_scope,
+                dry_run=False,
+                session_id=sid,
+            )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-        reply_text = result.get("voice_response") or "Command processed."
-
+        reply_text = str(result.get("voice_response") or result.get("reply_text") or "").strip() or "Command processed."
         action = result.get("action")
 
         # Format and append source citations for non-streaming web chat if present
@@ -4127,271 +3896,134 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
                 if isinstance(s, dict) and s.get("url") and s.get("name"):
                     src_links.append(f"[{s['name']}]({s['url']})")
             if src_links:
-                reply_text += f"\n\n*Sources: {' • '.join(src_links[:3])}*" 
-        if action == "show_ui":
-            send_local_ipc_command("show")
-        elif action == "hide_ui":
-            send_local_ipc_command("hide")
+                reply_text += f"\n\n*Sources: {' • '.join(src_links[:3])}*"
+
+        if role == "host" and auth.get("method") == "localhost_direct":
+            if action == "show_ui":
+                send_local_ipc_command("show")
+            elif action == "hide_ui":
+                send_local_ipc_command("hide")
 
         raw_tm = result.get("token_metrics") or getattr(supervisor.llm, "last_token_metrics", {}) or {}
 
         if result.get("plot_path") and os.path.isfile(result["plot_path"]):
-
             gen_image_url = f"/api/assets/plots/{os.path.basename(result['plot_path'])}"
-
         elif result.get("image_path") and os.path.isfile(result["image_path"]):
-
             gen_image_url = f"/api/assets/plots/{os.path.basename(result['image_path'])}"
 
-        # Phase 11 AirDrop PC -> Phone hook
-
-        if re.search(r"\b(?:send\s+me|airdrop|download|transfer\s+to\s+(?:my\s+)?phone)\b", req.prompt, re.IGNORECASE):
-
+        # Phase 11 AirDrop PC -> Phone hook (Host Only)
+        if role == "host" and re.search(r"\b(?:send\s+me|airdrop|download|transfer\s+to\s+(?:my\s+)?phone)\b", req.prompt, re.IGNORECASE):
             try:
-
                 fm = getattr(supervisor.llm, "file_mgr", None) or FileManager()
-
                 q_clean = re.sub(r"^(?:please\s+)?(?:send\s+me|airdrop|download|transfer\s+to\s+(?:my\s+)?phone)\s+(?:the\s+)?", "", req.prompt, flags=re.IGNORECASE).strip()
-
-                t_path = fm.search_path(q_clean, folders_only=False)
-
+                t_path = await asyncio.to_thread(fm.search_path, q_clean, False)
                 if t_path and os.path.isfile(t_path):
-
                     enc_p = urllib.parse.quote(t_path)
-
                     s_mb = round(os.path.getsize(t_path) / (1024 * 1024), 2)
-
                     fn = os.path.basename(t_path)
-
-                    reply_text += f"\n\n[⬇️ **AirDrop to Phone**: {fn} ({s_mb} MB)](/api/bridge/download?path={enc_p})"
-
+                    reply_text += f"\n\n[AirDrop to Phone: {fn} ({s_mb} MB)](/api/bridge/download?path={enc_p})"
             except Exception as e:
-
                 logger.warning(f"AirDrop search warning: {e}")
 
-        # Phase 11 First Daily Access Briefing Check
-
-        try:
-
-            b_eng = getattr(supervisor.llm, "briefing_engine", None)
-
-            if b_eng and hasattr(b_eng, "check_and_trigger_daily_briefing"):
-
-                b_eng.check_and_trigger_daily_briefing(deliver_audio=False)
-
-        except Exception:
-
-            pass
-
         turn_in = int(raw_tm.get("input_tokens", 0) or 0)
-
         turn_out = int(raw_tm.get("output_tokens", 0) or 0)
-
         tok_speed = float(raw_tm.get("tokens_per_sec", 0.0) or 0.0)
-
         saved_tok = int(raw_tm.get("saved_tokens", 0) or 0)
 
+        # Ensure Branch B turns are persisted in the session if process_command did not already record them
+        if memory and hasattr(memory, "add_session_message") and sid:
+            try:
+                existing_msgs = memory.get_session_messages(sid, limit=20) if hasattr(memory, "get_session_messages") else []
+                clean_u = (req.prompt or "").strip()
+                already_saved = bool(
+                    existing_msgs
+                    and any(m.get("role") == "user" and (m.get("content") or "").strip() == clean_u for m in existing_msgs[-4:])
+                )
+                if not already_saved and clean_u:
+                    memory.add_session_message(
+                        session_id=sid,
+                        role="user",
+                        content=clean_u,
+                        input_tokens=turn_in,
+                        user_email=user_email,
+                    )
+                    memory.add_session_message(
+                        session_id=sid,
+                        role="assistant",
+                        content=reply_text,
+                        input_tokens=turn_in,
+                        output_tokens=turn_out,
+                        tokens_per_sec=tok_speed,
+                        model_used=str(raw_tm.get("model", "qwen3:8b")),
+                        user_email=user_email,
+                    )
+            except Exception as save_err:
+                logger.warning(f"Branch B session persistence warning: {save_err}")
+
         # 3. Fetch updated session title and token totals
-
         sess_title = "New Chat"
-
         sess_total = turn_in + turn_out
-
         life_total = sess_total
 
         if memory and hasattr(memory, "get_session"):
-
-            sm = memory.get_session(sid)
-
+            sm = memory.get_session(sid, user_email=user_email)
             if sm:
-
                 sess_title = sm.get("title", "New Chat")
-
                 sess_total = sm.get("total_tokens", sess_total)
+            if role == "host" and hasattr(memory, "get_token_summary"):
+                ts = memory.get_token_summary(session_id=sid)
+                life_total = ts.get("lifetime", {}).get("total_tokens", sess_total)
 
-            ts = memory.get_token_summary(session_id=sid)
-
-            life_total = ts.get("lifetime", {}).get("total_tokens", sess_total)
-
-        # 4. Synthesize audio with Kokoro-82M if requested
-
+        # 4. Synthesize audio with Kokoro-82M if requested (non-blocking)
         audio_b64 = None
-
         if req.synthesize_audio and reply_text:
-
-            try:
-
-                tts = getattr(supervisor.llm, "tts", None)
-
-                if tts and hasattr(tts, "synthesize_stream"):
-
-                    pcm_chunks = list(tts.synthesize_stream(reply_text))
-
-                    if pcm_chunks:
-
-                        wav_bytes = pcm_to_wav_bytes(b"".join(pcm_chunks), sample_rate=24000)
-
-                        audio_b64 = base64.b64encode(wav_bytes).decode("utf-8")
-
-            except Exception as e:
-
-                logger.warning(f"Audio synthesis warning: {e}")
+            audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
 
         return {
-
             "status": result.get("status", "success"),
-
             "reply_text": reply_text,
-
             "action": action,
-
             "session_id": sid,
-
             "session_title": sess_title,
-
             "client_scope": effective_scope,
-
             "latency_ms": elapsed_ms,
-
             "token_metrics": {
-
                 "turn_in": turn_in,
-
                 "turn_out": turn_out,
-
                 "turn_total": turn_in + turn_out,
-
                 "tok_per_sec": tok_speed,
-
                 "session_total": sess_total,
-
                 "lifetime_total": life_total,
-
                 "saved_tokens": saved_tok,
-
                 "model": raw_tm.get("model", "qwen3:8b"),
-
                 "fast_path": raw_tm.get("fast_path", False)
-
             },
-
             "audio_base64": audio_b64,
-
             "hud_card": result.get("hud_card"),
-
             "scratchpad": result.get("scratchpad"),
-
             "sources": result.get("sources", []),
-
             "thought_steps": result.get("thought_steps", []),
-
             "attached_file": attached_file_info,
-
             "generated_image_url": gen_image_url
-
         }
 
     @app.post("/api/voice")
-
     async def post_voice(
-
         request: Request,
-
         audio: UploadFile = File(...),
-
         session_id: Optional[str] = Form(None),
-
         client_scope: str = Form("remote_web"),
-
         auth: Dict[str, Any] = Depends(authenticate_request)
-
     ):
-
         """
-
-        Transcribes uploaded mic audio on GPU via faster-whisper,
-
-        routes through sandboxed SupervisorHub inside session_id,
-
+        Transcribes uploaded mic audio via faster-whisper (offloaded to thread pool),
+        routes through sandboxed SupervisorHub inside owned session_id,
         synthesizes response with Kokoro-82M, and returns exact token metrics.
-
         """
-
         t0 = time.perf_counter()
 
-        audio_bytes = await audio.read()
-
-        if not audio_bytes:
-
-            raise HTTPException(status_code=400, detail="Empty audio payload")
-
-        audio_np = convert_to_16k_mono_pcm(audio_bytes)
-
-        if len(audio_np) == 0:
-
-            return JSONResponse({
-
-                "status": "empty_audio",
-
-                "transcribed_text": "",
-
-                "reply_text": "I didn't receive any clear audio.",
-
-                "action": "none",
-
-                "latency_ms": 0.0
-
-            })
-
-        stt = getattr(supervisor.llm, "stt", None)
-
-        if not stt:
-
-            try:
-
-                from core.stt import SpeechToText
-
-                stt = SpeechToText()
-
-                supervisor.llm.stt = stt
-
-            except Exception as e:
-
-                logger.warning(f"Could not lazy-load SpeechToText: {e}")
-
-        transcribed_text = ""
-
-        if stt and hasattr(stt, "transcribe"):
-
-            try:
-
-                transcribed_text = stt.transcribe(audio_np).strip()
-
-            except Exception as e:
-
-                logger.error(f"Whisper transcription failed: {e}")
-
-        if not transcribed_text:
-
-            return JSONResponse({
-
-                "status": "unrecognized",
-
-                "transcribed_text": "",
-
-                "reply_text": "I couldn't hear any distinct speech. Please try again.",
-
-                "action": "none",
-
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2)
-
-            })
-
-        memory = getattr(supervisor.llm, "memory", None)
-
-        sid = session_id or request.query_params.get("session_id")
-
         role_audio = str(auth.get("role", "guest")).lower()
+        user_email = str(auth.get("email") or "").strip().lower()
         req_audio_scope = (client_scope or request.query_params.get("client_scope", "")).strip().lower()
         if role_audio != "host" and req_audio_scope and req_audio_scope != "remote_web":
             raise HTTPException(
@@ -4405,130 +4037,121 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             )
         scope = "remote_host" if role_audio == "host" else "remote_web"
 
+        client_ip = _resolve_client_ip(request)
+        _enforce_rate_limit(f"voice_ip:{client_ip}")
+
+        sid = session_id or request.query_params.get("session_id")
+        if sid:
+            _assert_session_access(str(sid), auth, allow_nonexistent=True)
+
+        audio_bytes = await audio.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio payload")
+        if len(audio_bytes) > 25 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Audio payload exceeds 25MB limit.")
+
+        audio_np = await asyncio.to_thread(convert_to_16k_mono_pcm, audio_bytes)
+        if len(audio_np) == 0:
+            return JSONResponse({
+                "status": "empty_audio",
+                "transcribed_text": "",
+                "reply_text": "I didn't receive any clear audio.",
+                "action": "none",
+                "latency_ms": 0.0
+            })
+
+        def _transcribe_sync():
+            stt = getattr(supervisor.llm, "stt", None)
+            if not stt:
+                try:
+                    from core.stt import SpeechToText
+                    stt = SpeechToText()
+                    supervisor.llm.stt = stt
+                except Exception as e:
+                    logger.warning(f"Could not lazy-load SpeechToText: {e}")
+                    return ""
+            if stt and hasattr(stt, "transcribe"):
+                try:
+                    return stt.transcribe(audio_np).strip()
+                except Exception as e:
+                    logger.error(f"Whisper transcription failed: {e}")
+            return ""
+
+        transcribed_text = await asyncio.to_thread(_transcribe_sync)
+        if not transcribed_text:
+            return JSONResponse({
+                "status": "unrecognized",
+                "transcribed_text": "",
+                "reply_text": "I couldn't hear any distinct speech. Please try again.",
+                "action": "none",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2)
+            })
+
+        memory = getattr(supervisor.llm, "memory", None)
         if not sid:
-
             if memory and hasattr(memory, "create_session"):
-
-                sid = memory.create_session(title="New Chat", client_scope=scope)
-
+                sid = memory.create_session(title="New Chat", client_scope=scope, user_email=user_email)
             else:
+                sid = "default" if role_audio == "host" else f"sess_{secrets.token_hex(5)}"
 
-                sid = "default"
+        if hasattr(supervisor, "llm") and supervisor.llm is not None:
+            with app.state.llm_request_lock:
+                supervisor.llm.active_user_email = user_email
+                supervisor.llm.active_user_role = role_audio
 
-        res = supervisor.process_command(transcribed_text, client_scope=scope, dry_run=False, session_id=sid)
-
-        reply_text = res.get("voice_response") or "Understood."
-
+        res = await asyncio.to_thread(
+            supervisor.process_command,
+            transcribed_text,
+            client_scope=scope,
+            dry_run=False,
+            session_id=sid,
+        )
+        reply_text = str(res.get("voice_response") or res.get("reply_text") or "").strip() or "Understood."
         action = res.get("action")
 
         raw_tm = res.get("token_metrics") or getattr(supervisor.llm, "last_token_metrics", {}) or {}
-
         turn_in = int(raw_tm.get("input_tokens", 0) or 0)
-
         turn_out = int(raw_tm.get("output_tokens", 0) or 0)
-
         tok_speed = float(raw_tm.get("tokens_per_sec", 0.0) or 0.0)
-
         saved_tok = int(raw_tm.get("saved_tokens", 0) or 0)
 
         sess_title = "New Chat"
-
         sess_total = turn_in + turn_out
-
         life_total = sess_total
 
         if memory and hasattr(memory, "get_session"):
-
-            sm = memory.get_session(sid)
-
+            sm = memory.get_session(sid, user_email=user_email)
             if sm:
-
                 sess_title = sm.get("title", "New Chat")
-
                 sess_total = sm.get("total_tokens", sess_total)
+            if role_audio == "host" and hasattr(memory, "get_token_summary"):
+                ts = memory.get_token_summary(session_id=sid)
+                life_total = ts.get("lifetime", {}).get("total_tokens", sess_total)
 
-            ts = memory.get_token_summary(session_id=sid)
-
-            life_total = ts.get("lifetime", {}).get("total_tokens", sess_total)
-
-        audio_b64 = None
-
-        try:
-
-            tts = getattr(supervisor.llm, "tts", None)
-
-            if not tts:
-
-                try:
-
-                    from core.kokoro_tts import KokoroTTS
-
-                    tts = KokoroTTS(voice="af_heart", device="cuda")
-
-                    supervisor.llm.tts = tts
-
-                except Exception as e:
-
-                    logger.warning(f"Could not lazy-load KokoroTTS: {e}")
-
-            if tts and hasattr(tts, "synthesize_stream") and reply_text:
-
-                pcm_chunks = list(tts.synthesize_stream(reply_text))
-
-                if pcm_chunks:
-
-                    wav_bytes = pcm_to_wav_bytes(b"".join(pcm_chunks), sample_rate=24000)
-
-                    audio_b64 = base64.b64encode(wav_bytes).decode("utf-8")
-
-        except Exception as e:
-
-            logger.warning(f"Voice synthesis error: {e}")
-
+        audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         return JSONResponse({
-
             "status": "success",
-
             "transcribed_text": transcribed_text,
-
             "reply_text": reply_text,
-
             "action": action,
-
             "session_id": sid,
-
             "session_title": sess_title,
-
             "latency_ms": elapsed_ms,
-
             "client_scope": scope,
-
             "token_metrics": {
-
                 "turn_in": turn_in,
-
                 "turn_out": turn_out,
-
                 "turn_total": turn_in + turn_out,
-
                 "tok_per_sec": tok_speed,
-
                 "session_total": sess_total,
-
                 "lifetime_total": life_total,
-
                 "saved_tokens": saved_tok,
-
                 "model": raw_tm.get("model", "qwen3:8b"),
-
                 "fast_path": raw_tm.get("fast_path", False)
-
             },
-
             "audio_base64": audio_b64
-
         })
 
     # -----------------------------------------------------------------------
@@ -4625,8 +4248,8 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             "audio_sessions": audio_sessions
         }
 
-    @app.post("/api/gaming/mode")
-    async def set_gaming_mode_override(payload: Dict[str, Any], auth: Dict[str, Any] = Depends(authenticate_request)):
+    @app.post("/api/gaming/mode", dependencies=[Depends(require_host)])
+    async def set_gaming_mode_override(payload: Dict[str, Any], auth: Dict[str, Any] = Depends(require_host)):
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Gaming mode control is restricted to Host.")
         requested = str(payload.get("mode", "auto")).lower().strip()
@@ -4720,317 +4343,226 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         }
 
     # -----------------------------------------------------------------------
-    # REMOTE UBUNTU EXECUTOR STATUS & LIVE WATCH WINDOW (HOST ONLY — PART B)
+    # NOTE (F5 Security Boundary):
+    # Remote Ubuntu Executor routes (/api/remote-executor/*) are intentionally
+    # removed from the public/friend-facing web server (return 404).
+    # Ubuntu Live lives exclusively inside the Owner's Main PC Desktop GUI.
     # -----------------------------------------------------------------------
 
-    @app.get("/api/remote-executor/status")
-    async def get_remote_executor_status(auth: Dict[str, Any] = Depends(authenticate_request)):
-        if auth.get("role") != "host":
-            raise HTTPException(
-                status_code=403,
-                detail="Forbidden: Remote Ubuntu executor status and live view are restricted to Host.",
-            )
-
-        from tools.remote_gui_control import (
-            RemoteGUIControlAgent,
-            build_novnc_url,
-            is_remote_token_configured,
-            load_remote_executor_config,
-        )
-
-        cfg = load_remote_executor_config(PROJECT_ROOT)
-        active_gui = getattr(supervisor.llm, "gui_control", None)
-        active_on_runtime = bool(getattr(active_gui, "is_remote", False))
-
-        if not cfg.get("enabled"):
-            return {
-                "enabled": False,
-                "active_on_runtime": active_on_runtime,
-                "label": cfg.get("label", "Ubuntu Executor"),
-                "host": cfg.get("host", ""),
-                "port": cfg.get("port", 8790),
-                "novnc_port": cfg.get("novnc_port", 6080),
-                "cdp_port": cfg.get("cdp_port", 9222),
-                "novnc_url": build_novnc_url(cfg),
-                "token_configured": is_remote_token_configured(cfg.get("token")),
-                "healthy": False,
-                "screen_size": [],
-                "display": "",
-                "browser_running": False,
-                "error": "Remote executor is disabled in config.local.json.",
-            }
-
-        client = active_gui if active_on_runtime else RemoteGUIControlAgent(config=cfg)
-        status = await asyncio.to_thread(client.get_public_status, True, 2.0)
-        status["active_on_runtime"] = active_on_runtime
-        return status
-
-    @app.post("/api/remote-executor/launch-browser")
-    async def launch_remote_executor_browser(
-        payload: Optional[Dict[str, Any]] = None,
-        auth: Dict[str, Any] = Depends(authenticate_request),
-    ):
-        if auth.get("role") != "host":
-            raise HTTPException(
-                status_code=403,
-                detail="Forbidden: Remote Ubuntu executor control is restricted to Host.",
-            )
-
-        from tools.remote_gui_control import RemoteGUIControlAgent, load_remote_executor_config
-
-        cfg = load_remote_executor_config(PROJECT_ROOT)
-        if not cfg.get("enabled"):
-            raise HTTPException(status_code=400, detail="Remote executor is not enabled in config.local.json.")
-
-        active_gui = getattr(supervisor.llm, "gui_control", None)
-        client = active_gui if getattr(active_gui, "is_remote", False) else RemoteGUIControlAgent(config=cfg)
-        req_url = (payload or {}).get("url") if isinstance(payload, dict) else None
-        res = await asyncio.to_thread(client.launch_remote_browser, req_url)
-        if res.get("status") != "success":
-            raise HTTPException(status_code=502, detail=res.get("message") or "Failed to launch remote browser.")
-        return res
-
     @app.get("/api/sessions/{session_id}/export")
-
     async def export_session_markdown(session_id: str, auth: Dict[str, Any] = Depends(authenticate_request)):
-
-        """Exports a conversation session as a clean Markdown (.md) document."""
-
+        """Exports an owned conversation session as a clean Markdown (.md) document."""
         memory = getattr(supervisor.llm, "memory", None)
-
         if not memory or not hasattr(memory, "get_session_messages"):
-
             raise HTTPException(status_code=404, detail="Session memory unavailable")
 
-        sess = memory.get_session(session_id) if hasattr(memory, "get_session") else None
+        _assert_session_access(session_id, auth, allow_nonexistent=False)
+        user_email = str(auth.get("email") or "").strip().lower()
+        sess = memory.get_session(session_id, user_email=user_email) if hasattr(memory, "get_session") else None
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found")
 
-        title = (sess or {}).get("title") or f"Session {session_id}"
-
+        title = sess.get("title") or f"Session {session_id}"
         msgs = memory.get_session_messages(session_id) or []
 
         md_lines = [
-
             f"# Project Libra // {title}",
-
             f"- **Session ID:** `{session_id}`",
-
             f"- **Exported At:** `{time.strftime('%Y-%m-%d %H:%M:%S')}`",
-
             f"- **Version:** `{get_full_version_string()}`",
-
             "",
-
             "---",
-
             ""
-
         ]
 
         for m in msgs:
-
-            role_label = "🧑 **USER**" if m.get("role") == "user" else "🤖 **LIBRA AI**"
-
+            role_label = "**USER**" if m.get("role") == "user" else "**LIBRA**"
             ts = m.get("created_at") or ""
-
             tool = f" `[Tool: {m.get('tool_used')}]`" if m.get("tool_used") else ""
-
             md_lines.append(f"### {role_label} {ts}{tool}")
-
             md_lines.append("")
-
             md_lines.append(m.get("content") or "")
-
             md_lines.append("")
-
             md_lines.append("---")
-
             md_lines.append("")
 
         md_content = "\n".join(md_lines)
-
         safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_") or "libra_chat"
-
         return Response(
-
             content=md_content,
-
             media_type="text/markdown; charset=utf-8",
-
             headers={"Content-Disposition": f'attachment; filename="{safe_title}.md"'}
-
         )
 
     @app.get("/api/vitals")
-
     async def get_vitals(auth: Dict[str, Any] = Depends(authenticate_request)):
-
-        """Returns live PC telemetry: RTX 5060 Ti VRAM, CPU, RAM, and version info (Host only; hidden from remote_web Tester/Guest)."""
+        """Returns real live PC hardware telemetry (Host only; zero fabricated GPU fallbacks)."""
         if auth.get("role") != "host":
             raise HTTPException(status_code=403, detail="Forbidden: Hardware vitals are restricted to Host.")
 
-        sys_metrics = monitor.get_system_metrics()
+        sys_metrics = await asyncio.to_thread(monitor.get_system_metrics)
 
-        gpu_info = {
-
-            "name": "NVIDIA GeForce RTX 5060 Ti",
-
-            "vram_total_mb": sys_metrics.get("gpu_vram_total_mb") or 16311,
-
-            "vram_used_mb": sys_metrics.get("gpu_vram_used_mb") or 11695,
-
-            "load_percent": sys_metrics.get("gpu_util_percent") or 9.0,
-
-            "temperature_c": sys_metrics.get("gpu_temp_c") or 48.0
-
-        }
+        gpu_name = sys_metrics.get("gpu_name") or None
+        vram_total_mb = sys_metrics.get("gpu_vram_total_mb")
+        vram_used_mb = sys_metrics.get("gpu_vram_used_mb")
+        gpu_load = sys_metrics.get("gpu_util_percent")
+        gpu_temp = sys_metrics.get("gpu_temp_c")
 
         try:
-
             import torch
-
             if torch.cuda.is_available():
-
-                gpu_info["name"] = torch.cuda.get_device_name(0)
-
-                mem_res = torch.cuda.memory_reserved(0) // (1024 * 1024)
-
+                gpu_name = torch.cuda.get_device_name(0)
+                props = torch.cuda.get_device_properties(0)
+                if vram_total_mb is None:
+                    vram_total_mb = int(props.total_memory // (1024 * 1024))
+                mem_res = int(torch.cuda.memory_reserved(0) // (1024 * 1024))
                 if mem_res > 0:
-
-                    gpu_info["vram_used_mb"] = max(gpu_info["vram_used_mb"], mem_res)
-
+                    vram_used_mb = max(int(vram_used_mb or 0), mem_res)
         except Exception:
-
             pass
 
+        gpu_available = any(v is not None for v in (gpu_name, vram_total_mb, vram_used_mb, gpu_temp))
+        gpu_info = {
+            "available": gpu_available,
+            "name": gpu_name or "Unavailable",
+            "vram_total_mb": vram_total_mb,
+            "vram_used_mb": vram_used_mb,
+            "load_percent": gpu_load,
+            "temperature_c": gpu_temp,
+        }
+
         return {
-
             "status": "online",
-
             "version": LIBRA_VERSION,
-
             "full_version": get_full_version_string(),
-
-            "cpu_percent": sys_metrics.get("cpu_percent", 0.0),
-
-            "ram_used_gb": sys_metrics.get("ram_used_gb", 0.0),
-
-            "ram_total_gb": sys_metrics.get("ram_total_gb", 0.0),
-
-            "ram_percent": sys_metrics.get("ram_percent", 0.0),
-
-            "vram_used_mb": gpu_info["vram_used_mb"],
-
-            "vram_total_mb": gpu_info["vram_total_mb"],
-
+            "cpu_percent": sys_metrics.get("cpu_percent"),
+            "ram_used_gb": sys_metrics.get("ram_used_gb"),
+            "ram_total_gb": sys_metrics.get("ram_total_gb"),
+            "ram_percent": sys_metrics.get("ram_percent"),
+            "vram_used_mb": vram_used_mb,
+            "vram_total_mb": vram_total_mb,
             "gpu": gpu_info,
-
             "active_models": [
-
                 "faster-whisper (large-v3-turbo)",
-
                 "kokoro-82m (af_heart)",
-
                 "ollama (qwen3:8b)",
-
                 "ollama (qwen2.5-coder:7b)"
-
             ],
-
             "client_scope_policy": "sandboxed_desktop_control"
-
         }
 
     # -----------------------------------------------------------------------
-
-    # WEBSOCKET STREAMING ENDPOINT
-
+    # WEBSOCKET STREAMING ENDPOINT (Authenticated — Close 1008 on Unauth)
     # -----------------------------------------------------------------------
 
     @app.websocket("/api/ws")
-
     @app.websocket("/ws")
-
     async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(None)):
+        ws_token = (
+            (token or "").strip()
+            or (websocket.cookies.get("libra_token") or "").strip()
+            or (websocket.cookies.get("libra_auth") or "").strip()
+        )
+        ws_auth: Optional[Dict[str, Any]] = _resolve_token_identity(ws_token) if ws_token else None
+
+        # Allow direct non-proxied localhost host only when no invalid token was supplied
+        if ws_auth is None and not ws_token:
+            ws_host = websocket.client.host if getattr(websocket, "client", None) else ""
+            is_proxied = bool(websocket.headers.get("cf-connecting-ip") or websocket.headers.get("x-forwarded-for"))
+            if not is_proxied and ws_host in ("127.0.0.1", "::1", "localhost"):
+                ws_auth = {
+                    "authenticated": True,
+                    "role": "host",
+                    "is_host": True,
+                    "method": "localhost_direct",
+                    "email": admin_email,
+                }
 
         await websocket.accept()
-
-        if token and token != access_token:
-
-            await websocket.send_json({"type": "error", "message": "Unauthorized token"})
-
-            await websocket.close(code=1008)
-
+        if not ws_auth:
+            await websocket.close(code=1008, reason="Unauthorized")
             return
 
+        ws_role = str(ws_auth.get("role", "guest")).lower()
+        ws_email = str(ws_auth.get("email") or "").strip().lower()
+        is_ws_host = (ws_role == "host")
+
         await websocket.send_json({
-
             "type": "welcome",
-
             "version": LIBRA_VERSION,
-
-            "message": "Connected to Project Libra Remote Web Agent."
-
+            "role": ws_role,
+            "message": "Connected to Project Libra Companion."
         })
 
         try:
-
             while True:
-
                 data = await websocket.receive_json()
-
                 msg_type = data.get("type", "chat")
 
                 if msg_type == "ping":
-
                     await websocket.send_json({"type": "pong", "time": time.time()})
 
                 elif msg_type == "vitals":
-                    is_ws_host = bool(token and token == access_token)
                     if not is_ws_host:
                         await websocket.send_json({"type": "error", "message": "Forbidden: Hardware vitals are restricted to Host."})
                     else:
-                        sys_metrics = monitor.get_system_metrics()
+                        sys_metrics = await asyncio.to_thread(monitor.get_system_metrics)
                         await websocket.send_json({"type": "vitals", "data": sys_metrics})
 
                 elif msg_type == "chat":
-                    prompt = data.get("prompt", "")
-                    is_ws_host = bool(token and token == access_token)
+                    prompt = str(data.get("prompt") or "").strip()
+                    if not prompt:
+                        await websocket.send_json({"type": "error", "message": "Empty prompt."})
+                        continue
                     scope = "remote_host" if is_ws_host else "remote_web"
-                    sid = data.get("session_id") or ("default" if is_ws_host else "guest_session")
-                    if not is_ws_host and sid == "default":
-                        sid = "guest_session" 
+                    memory = getattr(supervisor.llm, "memory", None)
+                    sid = str(data.get("session_id") or "").strip()
+                    if sid:
+                        try:
+                            _assert_session_access(sid, ws_auth, allow_nonexistent=True)
+                        except HTTPException as exc:
+                            await websocket.send_json({"type": "error", "message": exc.detail})
+                            continue
+                    else:
+                        if memory and hasattr(memory, "create_session"):
+                            sid = memory.create_session(title="New Chat", client_scope=scope, user_email=ws_email)
+                        else:
+                            sid = "default" if is_ws_host else f"sess_{secrets.token_hex(5)}"
 
-                    res = supervisor.process_command(prompt, client_scope=scope, dry_run=False, session_id=sid)
+                    if hasattr(supervisor, "llm") and supervisor.llm is not None:
+                        with app.state.llm_request_lock:
+                            supervisor.llm.active_user_email = ws_email
+                            supervisor.llm.active_user_role = ws_role
 
+                    res = await asyncio.to_thread(
+                        supervisor.process_command,
+                        prompt,
+                        client_scope=scope,
+                        dry_run=False,
+                        session_id=sid,
+                    )
                     await websocket.send_json({
-
                         "type": "chat_reply",
-
                         "status": res.get("status", "success"),
-
-                        "reply_text": res.get("voice_response", "Understood."),
-
+                        "reply_text": res.get("voice_response") or res.get("reply_text") or "Understood.",
                         "action": res.get("action"),
-
                         "session_id": sid,
-
                         "token_metrics": res.get("token_metrics", {})
-
                     })
 
         except WebSocketDisconnect:
-
             pass
-
         except Exception as e:
-
             logger.warning(f"WebSocket session closed: {e}")
 
     # -----------------------------------------------------------------------
-    # GITHUB ISSUE INTEGRATION & TESTER BUG TRACKER (PHASE 12.6)
+    # GITHUB ISSUE INTEGRATION & TESTER BUG TRACKER
     # -----------------------------------------------------------------------
+
     @app.get("/api/github/config")
     async def get_github_config(auth: Dict[str, Any] = Depends(authenticate_request)):
+        if auth.get("role") != "host":
+            raise HTTPException(status_code=403, detail="Forbidden: GitHub configuration is restricted to Host.")
         gh_cfg = load_github_config(config_path)
         token = gh_cfg.get("token", "")
         has_token = bool(token and token not in ["YOUR_GITHUB_TOKEN", "", None])
@@ -5069,40 +4601,25 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             raise HTTPException(status_code=400, detail=f"Failed to verify GitHub token: {e}")
 
         try:
-            local_cfg_path = os.path.join(PROJECT_ROOT, "config.local.json")
-            local_cfg = {}
-            if os.path.exists(local_cfg_path):
-                try:
-                    with open(local_cfg_path, "r", encoding="utf-8") as rf:
-                        local_cfg = json.load(rf)
-                except Exception:
-                    pass
-            local_cfg["github"] = {
-                "enabled": True,
-                "repo": repo,
-                "token": token
-            }
-            with open(local_cfg_path, "w", encoding="utf-8") as wf:
-                json.dump(local_cfg, wf, indent=2)
-
-            full_cfg_path = os.path.join(PROJECT_ROOT, config_path)
-            if os.path.exists(full_cfg_path):
-                try:
-                    with open(full_cfg_path, "r", encoding="utf-8") as rf:
-                        full_cfg = json.load(rf)
-                    full_cfg["github"] = {
-                        "enabled": True,
-                        "repo": repo,
-                        "token": "YOUR_GITHUB_TOKEN"
-                    }
-                    with open(full_cfg_path, "w", encoding="utf-8") as wf:
-                        json.dump(full_cfg, wf, indent=2)
-                except Exception:
-                    pass
+            # Atomic local-only persistence: NEVER mutates git-tracked config.json
+            _cm_save_local_config_section(
+                "github",
+                {"enabled": True, "repo": repo, "token": token},
+                config_path=config_path,
+            )
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to persist config: {e}")
 
         return {"status": "success", "repo": repo, "has_token": True}
+
+    def _bug_belongs_to_user(bug_entry: Dict[str, Any], user_email: str) -> bool:
+        if not user_email:
+            return False
+        rep_email = str(bug_entry.get("reporter_email") or "").strip().lower()
+        if rep_email:
+            return rep_email == user_email
+        rep_name = str(bug_entry.get("reporter") or "").strip().lower()
+        return rep_name == user_email
 
     @app.get("/api/bugs")
     async def get_bugs(auth: Dict[str, Any] = Depends(authenticate_request)):
@@ -5122,6 +4639,13 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
                     resolved = json.load(f)
             except Exception:
                 resolved = []
+
+        # Host sees all reports; non-host sees ONLY their own submitted reports
+        if auth.get("role") != "host":
+            user_email = str(auth.get("email") or "").strip().lower()
+            active = [r for r in active if _bug_belongs_to_user(r, user_email)]
+            resolved = [r for r in resolved if _bug_belongs_to_user(r, user_email)]
+
         total = len(active) + len(resolved)
         since = "2026-10-28"
         if active or resolved:
@@ -5139,39 +4663,54 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
     @app.post("/api/bugs")
     async def post_bug(req: Request, auth: Dict[str, Any] = Depends(authenticate_request)):
+        client_ip = _resolve_client_ip(req)
+        _enforce_rate_limit(f"bugs_ip:{client_ip}", max_override=15, window_override=60.0)
+
         data = await req.json()
         desc = str(data.get("description", "")).strip()
         if not desc:
             raise HTTPException(status_code=400, detail="Bug description is required.")
-        reporter = str(data.get("reporter_name", "")).strip() or auth.get("email", "Tester")
+        if len(desc) > 10000:
+            raise HTTPException(status_code=413, detail="Bug description exceeds 10,000 character limit.")
+
+        user_email = str(auth.get("email") or "").strip().lower()
+        reporter = str(data.get("reporter_name", "")).strip()[:120] or user_email or "Tester"
         gh_user = auth.get("github_login")
         if gh_user:
             if not reporter or reporter == "Tester" or "@" not in reporter:
                 reporter = f"@{gh_user}"
             elif f"@{gh_user}" not in reporter:
                 reporter = f"@{gh_user} ({reporter})"
-        category = str(data.get("category", "General")).strip()
-        device_info = str(data.get("device_info", "")).strip()
-        session_id = str(data.get("session_id", "")).strip()
+        category = str(data.get("category", "General")).strip()[:64] or "General"
+        device_info = str(data.get("device_info", "")).strip()[:240]
+        session_id = str(data.get("session_id", "")).strip()[:100]
         screenshot_b64 = data.get("screenshot", "")
         role = auth.get("role", "tester")
 
-        bug_id = f"bug_{int(time.time() * 1000)}"
+        bug_id = f"bug_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         has_screenshot = False
-        if screenshot_b64 and isinstance(screenshot_b64, str) and screenshot_b64.startswith("data:image/"):
-            try:
-                header, b64_data = screenshot_b64.split(",", 1)
-                img_bytes = base64.b64decode(b64_data)
-                assets_dir = os.path.join(PROJECT_ROOT, "assets", "bug_screenshots")
-                os.makedirs(assets_dir, exist_ok=True)
-                shot_path = os.path.join(assets_dir, f"{bug_id}.png")
-                with open(shot_path, "wb") as bf:
-                    bf.write(img_bytes)
-                has_screenshot = True
-            except Exception as e:
-                logger.warning(f"Failed to save bug screenshot: {e}")
+        if screenshot_b64 and isinstance(screenshot_b64, str):
+            allowed_prefixes = ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,")
+            if screenshot_b64.startswith(allowed_prefixes):
+                _, b64_data = screenshot_b64.split(",", 1)
+                if len(b64_data) > 7 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Bug screenshot exceeds 5MB limit.")
+                try:
+                    img_bytes = base64.b64decode(b64_data, validate=True)
+                    if len(img_bytes) > 5 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="Bug screenshot exceeds 5MB limit.")
+                    assets_dir = os.path.join(PROJECT_ROOT, "assets", "bug_screenshots")
+                    os.makedirs(assets_dir, exist_ok=True)
+                    shot_path = os.path.join(assets_dir, f"{bug_id}.png")
+                    with open(shot_path, "wb") as bf:
+                        bf.write(img_bytes)
+                    has_screenshot = True
+                except HTTPException:
+                    raise
+                except Exception as e:
+                    logger.warning(f"Failed to save bug screenshot: {e}")
 
         # Post to GitHub Issues if token available
         gh_cfg = load_github_config(config_path)
@@ -5184,7 +4723,7 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
             try:
                 issue_title = f"[Bug] [{category}] {desc[:60]}"
                 issue_body = (
-                    f"### 🐞 Bug Report from Project Libra\n"
+                    f"### Bug Report from Project Libra\n"
                     f"- **Reporter**: {reporter} (`{role}`)\n"
                     f"- **Category**: {category}\n"
                     f"- **Timestamp**: {now_str}\n"
@@ -5223,6 +4762,7 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         new_bug = {
             "id": bug_id,
             "reporter": reporter,
+            "reporter_email": user_email,
             "role": role,
             "category": category,
             "description": desc,
@@ -5260,12 +4800,37 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
         }
 
     @app.get("/api/bugs/screenshot/{bug_id}")
-    async def get_bug_screenshot(bug_id: str):
+    async def get_bug_screenshot(
+        bug_id: str,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
         safe_id = re.sub(r"[^a-zA-Z0-9_]", "", bug_id)
-        path = os.path.join(PROJECT_ROOT, "assets", "bug_screenshots", f"{safe_id}.png")
-        if not os.path.exists(path):
+        if not safe_id:
+            raise HTTPException(status_code=400, detail="Invalid bug ID.")
+
+        if auth.get("role") != "host":
+            user_email = str(auth.get("email") or "").strip().lower()
+            allowed = False
+            for fname in ("bug_reports.json", "bug_history.json"):
+                fpath = os.path.join(PROJECT_ROOT, "logs", fname)
+                if os.path.isfile(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            items = json.load(f)
+                        match = next((r for r in items if r.get("id") == safe_id), None)
+                        if match and _bug_belongs_to_user(match, user_email):
+                            allowed = True
+                            break
+                    except Exception:
+                        pass
+            if not allowed:
+                raise HTTPException(status_code=403, detail="Forbidden: You can only view screenshots for your own reports.")
+
+        shots_root = os.path.realpath(os.path.join(PROJECT_ROOT, "assets", "bug_screenshots"))
+        path = os.path.realpath(os.path.join(shots_root, f"{safe_id}.png"))
+        if not path.startswith(shots_root + os.sep) or not os.path.isfile(path):
             raise HTTPException(status_code=404, detail="Screenshot not found.")
-        return FileResponse(path, media_type="image/png")
+        return FileResponse(path, media_type="image/png", headers={"X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/bugs/{bug_id}/sync-github")
     async def post_sync_bug_github(bug_id: str, auth: Dict[str, Any] = Depends(authenticate_request)):
@@ -5288,7 +4853,7 @@ def create_app(hub: Optional[SupervisorHub] = None, config_path: str = "config.j
 
         issue_title = f"[Bug] [{target.get('category', 'Bug')}] {target.get('description', '')[:60]}"
         issue_body = (
-            f"### 🐞 Bug Report from Project Libra\n"
+            f"### Bug Report from Project Libra\n"
             f"- **Reporter**: {target.get('reporter')} (`{target.get('role')}`)\n"
             f"- **Category**: {target.get('category')}\n"
             f"- **Timestamp**: {target.get('created_at')}\n"
@@ -5631,9 +5196,75 @@ def ensure_cloudflare_tunnel(port: int = 8765, force_restart: bool = False) -> D
 
     return _CLOUDFLARE_INFO
 
+def activate_public_tunnel(
+    port: int = 8765,
+    config_path: str = "config.json",
+    force_cloudflare: bool = False,
+) -> tuple[str, Dict[str, Any]]:
+    """
+    Activates the configured public tunnel (ngrok permanent domain if configured,
+    else Cloudflare Quick Tunnel when enabled via config or `force_cloudflare=True`).
+    Returns `(provider_name, info_dict)`.
+    """
+    cfg = load_web_config(config_path)
+    ng_info = ensure_ngrok_tunnel(port)
+    if ng_info and ng_info.get("public_url"):
+        return "ngrok", ng_info
+
+    fallback_enabled = force_cloudflare or bool(
+        cfg.get("cloudflare_quick_tunnel_fallback", False)
+        or cfg.get("cloudflare_tunnel", {}).get("fallback_enabled", False)
+    )
+    if fallback_enabled:
+        logger.info("Activating Cloudflare Quick Tunnel for Web Companion...")
+        cf_info = ensure_cloudflare_tunnel(port)
+        if cf_info and cf_info.get("public_url"):
+            return "cloudflare", cf_info
+        return "cloudflare", cf_info or {"status": "offline", "public_url": ""}
+
+    logger.warning(
+        "ngrok tunnel is not active and Cloudflare Quick Tunnel fallback is off by default (opt-in via config). "
+        "Project Libra web server will NOT be exposed publicly."
+    )
+    return "none", {"status": "disabled", "public_url": "", "error": "Quick tunnel fallback disabled"}
+
+
+def stop_public_tunnel() -> Dict[str, Any]:
+    """Terminates any active Cloudflare Quick Tunnel or ngrok session and resets state."""
+    global _NGROK_SESSION, _CLOUDFLARE_INFO
+    try:
+        import psutil
+        for p in psutil.process_iter(["pid", "name"]):
+            try:
+                if (p.info.get("name") or "").lower().startswith("cloudflared"):
+                    p.terminate()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if _NGROK_SESSION is not None:
+        try:
+            import asyncio
+            asyncio.run(_NGROK_SESSION.close())
+        except Exception:
+            pass
+        _NGROK_SESSION = None
+
+    _CLOUDFLARE_INFO.update({"public_url": "", "pid": None, "status": "offline"})
+    cf_state_file = os.path.join(PROJECT_ROOT, "logs", "cloudflare_tunnel.json")
+    try:
+        if os.path.isfile(cf_state_file):
+            with open(cf_state_file, "w", encoding="utf-8") as sf:
+                json.dump(_CLOUDFLARE_INFO, sf, indent=2)
+    except Exception:
+        pass
+    return dict(_CLOUDFLARE_INFO)
+
+
 def start_web_server_thread(
 
-    hub: Optional[SupervisorHub] = None,
+    hub: Optional[Any] = None,
 
     host: Optional[str] = None,
 
@@ -5659,33 +5290,8 @@ def start_web_server_thread(
 
     server_port = port or cfg.get("port", 8765)
 
-    # 1. Activate Cloudflare Public Tunnel
-
     # 1. Activate Public Tunnel (ngrok permanent domain if configured, else Cloudflare)
-
-    ng_info = ensure_ngrok_tunnel(server_port)
-    active_tunnel_name = "none"
-
-    if ng_info and ng_info.get("public_url"):
-        cf_info = ng_info
-        active_tunnel_name = "ngrok"
-    else:
-        # Round 3 Item 3: Make Cloudflare Quick Tunnel fallback opt-in via config (default off)
-        fallback_enabled = bool(
-            cfg.get("cloudflare_quick_tunnel_fallback", False)
-            or cfg.get("cloudflare_tunnel", {}).get("fallback_enabled", False)
-        )
-        if fallback_enabled:
-            logger.info("ngrok tunnel not active; Cloudflare Quick Tunnel fallback enabled in config.")
-            cf_info = ensure_cloudflare_tunnel(server_port)
-            if cf_info and cf_info.get("public_url"):
-                active_tunnel_name = "cloudflare"
-        else:
-            logger.warning(
-                "ngrok tunnel is not active and Cloudflare Quick Tunnel fallback is off by default (opt-in via config). "
-                "Project Libra web server will NOT be exposed publicly."
-            )
-            cf_info = {"status": "disabled", "public_url": "", "error": "Quick tunnel fallback disabled"}
+    active_tunnel_name, cf_info = activate_public_tunnel(server_port, config_path=config_path)
 
     # 2. Initialize FastAPI app attached to SupervisorHub
 
@@ -5756,9 +5362,16 @@ if __name__ == "__main__":
     import uvicorn
 
     cfg = load_web_config("config.json")
+    server_port = int(cfg.get("port", 8765))
+    active_tunnel_name, cf_info = activate_public_tunnel(server_port, config_path="config.json")
 
-    print(f"[Project Libra] Starting Remote Web Agent standalone on {cfg['host']}:{cfg['port']}...")
+    print(f"[Project Libra] Starting Remote Web Agent standalone on {cfg['host']}:{server_port}...")
+    if cf_info and cf_info.get("public_url"):
+        print(f"[Project Libra] Public Web Companion URL ({active_tunnel_name}): {cf_info['public_url']}")
+    else:
+        print("[Project Libra] Public tunnel offline (local only). Enable it in Desktop -> Web Portal or config.local.json.")
 
     app = create_app()
+    app.state.active_tunnel = active_tunnel_name
 
-    uvicorn.run(app, host=cfg["host"], port=cfg["port"], log_config=None)
+    uvicorn.run(app, host=cfg["host"], port=server_port, log_config=None)

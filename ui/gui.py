@@ -1,21 +1,57 @@
+"""
+Project Libra — Primary Main PC Desktop Workstation GUI (v12.0.0)
+Identity: Obsidian Linen & Warm Brass (Dark) · Alabaster Folio & Deep Ink (Light)
+
+Architecture:
+  - Left Navigation Rail + 6 Modular Editorial Views:
+      1. Assistant      (Multi-session Markdown chat, Thinking Trace, WebGL / Native Brass Orb)
+      2. Ubuntu Live    (EXCLUSIVE Owner-Only Desktop viewer + Guided Setup + AI Offload Queue)
+      3. Daily Briefing (Single unified daily briefing card — non-blocking, cached daily)
+      4. Memory Vault   (Host-only personal notes & preferences, excluding guest namespaces)
+      5. Web Portal     (Manage optional friend-facing Web Companion, invites & feedback)
+      6. Settings       (Appearance, Profile/City, Gaming Shield, One-Time Google OAuth, GitHub)
+  - All 13 F13 runtime stability fixes applied while preserving 100% of Contract #6 symbols.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import html
+import json
 import os
+import queue
+import re
+import subprocess
 import sys
+import threading
+import time
+import warnings
+import wave
+from typing import Any, Dict, Optional
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-os.chdir(PROJECT_ROOT)
+try:
+    os.chdir(PROJECT_ROOT)
+except Exception:
+    pass
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from ui.tokens import get_shared_qss, STATUS_THEMES
+from core.config_manager import load_section, save_local_config_section
+from core.version import LIBRA_VERSION, get_full_version_string
+from ui.tokens import FONT_DISPLAY, STATUS_THEMES, get_palette, get_shared_qss
 
 log_dir = os.path.join(PROJECT_ROOT, "logs")
 os.makedirs(log_dir, exist_ok=True)
 _runtime_log = open(os.path.join(log_dir, "libra_runtime.log"), "a", encoding="utf-8", buffering=1)
 
+
 class StreamTee:
     def __init__(self, primary, file_stream):
         self.primary = primary
         self.file_stream = file_stream
+
     def write(self, data):
         try:
             if self.primary:
@@ -28,6 +64,7 @@ class StreamTee:
             self.file_stream.flush()
         except Exception:
             pass
+
     def flush(self):
         try:
             if self.primary:
@@ -39,13 +76,15 @@ class StreamTee:
         except Exception:
             pass
 
-sys.stdout = StreamTee(sys.stdout, _runtime_log)
-sys.stderr = StreamTee(sys.stderr, _runtime_log)
 
-import time
+if not ("pytest" in sys.modules or os.environ.get("LIBRA_TEST_MODE") == "1"):
+    sys.stdout = StreamTee(sys.stdout, _runtime_log)
+    sys.stderr = StreamTee(sys.stderr, _runtime_log)
+
 
 def _handle_uncaught_exception(exc_type, exc_value, exc_traceback):
     import traceback
+
     err_text = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
     print(f"\n[CRITICAL UNCAUGHT EXCEPTION {time.strftime('%Y-%m-%d %H:%M:%S')}]:\n{err_text}", file=sys.stderr)
     try:
@@ -54,157 +93,106 @@ def _handle_uncaught_exception(exc_type, exc_value, exc_traceback):
         pass
     sys.__excepthook__(exc_type, exc_value, exc_traceback)
 
+
 sys.excepthook = _handle_uncaught_exception
 
-# GPU Angle / D3D11 Context Reset Resilience for QtWebEngine / WebGL Orb
-os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
-    "--disable-gpu-watchdog "
-    "--enable-webgl "
-    "--ignore-gpu-blocklist "
-    "--enable-gpu-rasterization "
-    "--disable-direct-composition "
-    "--use-angle=d3d11"
+# GPU Angle / D3D11 Context Reset Resilience for QtWebEngine / WebGL Orb (Windows)
+if sys.platform == "win32":
+    os.environ.setdefault(
+        "QTWEBENGINE_CHROMIUM_FLAGS",
+        "--disable-gpu-watchdog --enable-webgl --ignore-gpu-blocklist "
+        "--enable-gpu-rasterization --disable-direct-composition --use-angle=d3d11",
+    )
+
+# =====================================================================
+# ATOMIC WINDOWS SINGLE-INSTANCE GUARD (STRICTLY WIN32-GUARDED)
+# =====================================================================
+_is_reload = (
+    any(arg.startswith("--reload-") or arg.startswith("--reloaded-") for arg in sys.argv)
+    or "pytest" in sys.modules
+    or os.environ.get("LIBRA_TEST_MODE") == "1"
 )
-
-# =====================================================================
-# ATOMIC WINDOWS SINGLE-INSTANCE GUARD (ZERO IMPORT LATENCY)
-# =====================================================================
-import ctypes
-from ctypes import wintypes
-
-_is_reload = any(arg.startswith("--reload-") or arg.startswith("--reloaded-") for arg in sys.argv) or "pytest" in sys.modules or os.environ.get("LIBRA_TEST_MODE") == "1"
 _libra_mutex_handle = None
 
-if not _is_reload:
+if sys.platform == "win32" and not _is_reload:
     ERROR_ALREADY_EXISTS = 183
     MUTEX_NAME = "Local\\ProjectLibra_MasterInstance_Mutex_chenx"
+    try:
+        _kernel32 = ctypes.windll.kernel32
+        _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        _kernel32.CreateMutexW.restype = wintypes.HANDLE
 
-    _kernel32 = ctypes.windll.kernel32
-    _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+        _libra_mutex_handle = _kernel32.CreateMutexW(None, True, MUTEX_NAME)
+        _last_err = _kernel32.GetLastError()
 
-    _libra_mutex_handle = _kernel32.CreateMutexW(None, True, MUTEX_NAME)
-    _last_err = _kernel32.GetLastError()
+        if _last_err == ERROR_ALREADY_EXISTS or _libra_mutex_handle == 0:
+            print(
+                f"[{time.strftime('%H:%M:%S')}] [SingleInstanceGuard] Duplicate instance detected. "
+                "Signaling primary instance and terminating immediately."
+            )
+            try:
+                from PyQt6.QtCore import QCoreApplication
+                from PyQt6.QtNetwork import QLocalSocket
 
-    if _last_err == ERROR_ALREADY_EXISTS or _libra_mutex_handle == 0:
-        # A primary instance is already initializing or active!
-        print(f"[{time.strftime('%H:%M:%S')}] [SingleInstanceGuard] Duplicate instance detected. Signaling primary instance and terminating immediately.")
-        try:
-            from PyQt6.QtCore import QCoreApplication
-            from PyQt6.QtNetwork import QLocalSocket
-            _temp_app = QCoreApplication(sys.argv)
-            _sock = QLocalSocket()
-            for _ in range(15):
-                _sock.connectToServer("libra_instance_ipc")
-                if _sock.waitForConnected(500):
-                    _sock.write(b"show\n")
-                    _sock.waitForBytesWritten(1000)
-                    _sock.waitForReadyRead(500)
-                    _sock.disconnectFromServer()
-                    break
-                time.sleep(0.2)
-        except Exception:
-            pass
-        sys.exit(0)
-import math
-import random
-import threading
-import warnings
-import re
-import json
-import html
-import numpy as np
-import pyaudio
-import torch
-import queue
-import wave
-import subprocess
+                _temp_app = QCoreApplication(sys.argv)
+                _sock = QLocalSocket()
+                for _ in range(15):
+                    _sock.connectToServer("libra_instance_ipc")
+                    if _sock.waitForConnected(500):
+                        _sock.write(b"show\n")
+                        _sock.waitForBytesWritten(1000)
+                        _sock.waitForReadyRead(500)
+                        _sock.disconnectFromServer()
+                        break
+                    time.sleep(0.2)
+            except Exception:
+                pass
+            sys.exit(0)
+    except Exception:
+        pass
 
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QRadialGradient
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QTextEdit, QFrame, QLineEdit, QPushButton, QFileDialog,
-    QSystemTrayIcon, QMenu
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QPushButton,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, QRectF, QUrl
-from PyQt6.QtGui import (
-    QFont, QColor, QPainter, QBrush, QLinearGradient,
-    QAction, QIcon, QPixmap, QPen, QRadialGradient
-)
+
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
 except ImportError:
     QWebEngineView = QWidget
 
-from openwakeword.model import Model
-from core.vad import SileroVADDetector
-from core.wakeword_booster import WakeWordBooster
-from core.kokoro_tts import KokoroTTS
-from core.tts import AdaptiveTTS
-from core.stt import SpeechToText
-from core.llm import LocalLLM
-from core.orchestrator import SupervisorHub
+from core.audio_capture import AudioDucker, get_dynamic_chime_pcm
+from core.code_reloader import CodeReloader
+from core.dictation import get_dictation_controller
+from core.memory import SemanticMemory
 from core.telemetry import profiler
 from core.text_cleaner import normalize_for_tts
-from core.audio_capture import scale_pcm_amplitude, get_windows_master_volume, get_dynamic_chime_pcm, AudioDucker
 from tools.security_scanner import SecurityScanner
-from core.code_reloader import CodeReloader
-from core.version import LIBRA_VERSION, get_full_version_string
+from ui.memory_vault_widget import MemoryVaultPanel, MemoryVaultWidget
+from ui.services.remote_node_controller import RemoteNodeController
 from ui.spotlight_bar import SpotlightBar
-from ui.memory_vault_widget import MemoryVaultWidget
-from core.dictation import get_dictation_controller
+from ui.views.assistant_view import AssistantView, WarmBrassAudioVisualizer
+from ui.views.briefing_view import DailyBriefingView
+from ui.views.settings_view import SettingsView
+from ui.views.ubuntu_live_view import UbuntuLiveView
+from ui.views.web_portal_view import WebPortalView
 
 warnings.filterwarnings("ignore")
 
-
-class CyberAudioVisualizer(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(50)
-        self.num_bars = 36
-        self.bar_heights = [0.1] * self.num_bars
-        self.target_heights = [0.1] * self.num_bars
-        self.is_active = False
-
-        self.anim_timer = QTimer(self)
-        self.anim_timer.timeout.connect(self._animate_bars)
-        self.anim_timer.start(30)
-
-    def set_active(self, active: bool):
-        self.is_active = active
-
-    def _animate_bars(self):
-        for i in range(self.num_bars):
-            if self.is_active:
-                center_dist = abs(i - self.num_bars / 2) / (self.num_bars / 2)
-                boost = max(0.2, 1.0 - (center_dist * 0.6))
-                self.target_heights[i] = random.uniform(0.15, 0.95) * boost
-            else:
-                self.target_heights[i] = 0.08 + 0.04 * math.sin(time.time() * 3 + i * 0.3)
-            self.bar_heights[i] += (self.target_heights[i] - self.bar_heights[i]) * 0.35
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        bar_width = (w - (self.num_bars * 3)) / self.num_bars
-
-        for i in range(self.num_bars):
-            x = i * (bar_width + 3)
-            bar_h = self.bar_heights[i] * (h - 8)
-            y = (h - bar_h) / 2
-
-            gradient = QLinearGradient(x, y, x, y + bar_h)
-            if self.is_active:
-                gradient.setColorAt(0.0, QColor(56, 189, 248, 255))
-                gradient.setColorAt(1.0, QColor(129, 140, 248, 200))
-            else:
-                gradient.setColorAt(0.0, QColor(148, 163, 184, 80))
-                gradient.setColorAt(1.0, QColor(39, 39, 42, 120))
-
-            painter.setBrush(QBrush(gradient))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(x, y, bar_width, bar_h), 2, 2)
+# Backward-compatible alias
+CyberAudioVisualizer = WarmBrassAudioVisualizer
 
 
 class VoiceAssistantWorker(QThread):
@@ -219,22 +207,27 @@ class VoiceAssistantWorker(QThread):
     notification_signal = pyqtSignal(str, str)
     game_state_changed = pyqtSignal(bool)
     ui_visibility_signal = pyqtSignal(str)  # 'show', 'hide', 'toggle'
+    web_url_ready = pyqtSignal(str)
+    llm_ready = pyqtSignal()
     STARTUP_WAKE_GRACE_SEC = 2.0
 
     def __init__(self, raw_chime_pcm: bytes = b""):
         super().__init__()
         self.running = True
         self.interrupted = threading.Event()
-        self.input_stream = None  # Holds the PyAudio input handle to clear Pylance closure warning
+        self.input_stream = None
         self.pa = None
-        self.text_input_queue = queue.Queue()
-        self.proactive_speech_queue = queue.Queue()
+        self.text_input_queue: "queue.Queue[str]" = queue.Queue()
+        self.proactive_speech_queue: "queue.Queue[str]" = queue.Queue()
         self.mute_tts = False
         self.llm = None
-        self.attached_file_path = None
+        self.stt = None
+        self.web_thread = None
+        self.attached_file_path: Optional[str] = None
         self.raw_chime_pcm = raw_chime_pcm
         self.chime_pcm = raw_chime_pcm
         self.audio_ducker = AudioDucker()
+        self.is_game_active = False
 
     def stop(self):
         self.running = False
@@ -252,7 +245,7 @@ class VoiceAssistantWorker(QThread):
                     self.llm.folder_watchdog.stop()
             except Exception:
                 pass
-        if hasattr(self, "web_thread") and self.web_thread and hasattr(self.web_thread, "server"):
+        if self.web_thread and hasattr(self.web_thread, "server"):
             try:
                 self.web_thread.server.should_exit = True
             except Exception:
@@ -263,7 +256,37 @@ class VoiceAssistantWorker(QThread):
         self.text_input_queue.put(text)
         self.interrupted.set()
 
+    def enqueue_speech(self, text: str):
+        if text and text.strip():
+            self.proactive_speech_queue.put(text.strip())
+
+    def get_public_web_url(self) -> str:
+        if not self.web_thread:
+            return "http://127.0.0.1:8765"
+        cf_info = getattr(self.web_thread, "cloudflare_info", {}) or {}
+        if cf_info.get("public_url"):
+            return str(cf_info["public_url"])
+        ts_info = getattr(self.web_thread, "tailscale_info", {}) or {}
+        if ts_info.get("magicdns_domain"):
+            return f"http://{ts_info['magicdns_domain']}:8765"
+        if ts_info.get("tailscale_ip"):
+            return f"http://{ts_info['tailscale_ip']}:8765"
+        return "http://127.0.0.1:8765"
+
     def run(self):
+        # Lazy-import heavy ML/audio packages inside the worker thread so desktop GUI
+        # startup and headless testing stay fast and resilient across environments.
+        import numpy as np
+        import pyaudio
+        from openwakeword.model import Model
+        from core.kokoro_tts import KokoroTTS
+        from core.llm import LocalLLM
+        from core.orchestrator import SupervisorHub
+        from core.stt import SpeechToText
+        from core.tts import AdaptiveTTS
+        from core.vad import SileroVADDetector
+        from core.wakeword_booster import WakeWordBooster
+
         print("\n--- [WORKER THREAD INITIALIZING] ---")
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         wakewords_dir = os.path.join(project_root, "assets", "wakewords")
@@ -277,7 +300,9 @@ class VoiceAssistantWorker(QThread):
             active_models.append(stop_model)
 
         oww_model = Model(wakeword_models=active_models)
-        self.telemetry_update.emit("WAKEWORD", "HEY LIBRA + STOP [BARGE-IN ONLINE]")
+        # F13 Bug #1 fix: Initialize WakeWordBooster BEFORE speak_interruptible / missed_reminders!
+        ww_booster = WakeWordBooster(default_threshold=0.58, vad_assisted_threshold=0.46, gaming_threshold=0.78)
+        self.telemetry_update.emit("WAKEWORD", "HEY LIBRA + STOP [ONLINE]")
 
         kokoro_engine = KokoroTTS(voice="af_heart", device="cuda")
         tts = AdaptiveTTS(kokoro_tts=kokoro_engine)
@@ -286,20 +311,20 @@ class VoiceAssistantWorker(QThread):
         stt = SpeechToText()
         self.telemetry_update.emit("STT_ENGINE", f"WHISPER [{stt.device.upper()}]")
 
-        # Guarantee Ollama daemon is active before initializing LocalLLM
+        # Ensure Ollama daemon is active on Windows before initializing LocalLLM
         try:
             import httpx
+
             _ollama_ok = False
             try:
-                _ollama_ok = (httpx.get("http://localhost:11434/api/tags", timeout=1.5).status_code == 200)
+                _ollama_ok = httpx.get("http://localhost:11434/api/tags", timeout=1.5).status_code == 200
             except Exception:
                 pass
-            if not _ollama_ok:
+            if not _ollama_ok and sys.platform == "win32":
                 _local_app = os.environ.get("LOCALAPPDATA", "")
                 _ollama_exe = os.path.join(_local_app, "Programs", "Ollama", "ollama.exe")
                 if os.path.exists(_ollama_exe):
-                    import subprocess
-                    _cflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+                    _cflags = 0x08000000 | 0x00000008
                     subprocess.Popen([_ollama_exe, "serve"], creationflags=_cflags, close_fds=True)
                     print("[Ollama] Auto-launched Ollama daemon into background.")
                     for _ in range(10):
@@ -320,10 +345,10 @@ class VoiceAssistantWorker(QThread):
         supervisor = SupervisorHub(llm=llm)
         self.telemetry_update.emit("LLM_CORE", "QWEN3-INSTRUCT [SUPERVISOR]")
 
-        # Attach hardware engines to llm so remote web agent can access GPU Whisper and Kokoro
         llm.tts = tts
         llm.stt = stt
         self.stt = stt
+        self.llm_ready.emit()
 
         # Wire VRAMAutoGovernor transitions to automatically offload/restore STT & TTS
         def _on_vram_mode_transition(event: str, payload: dict):
@@ -331,6 +356,7 @@ class VoiceAssistantWorker(QThread):
             if event == "enter_gaming":
                 self.is_game_active = True
                 self.game_state_changed.emit(True)
+
                 def _enter_light():
                     try:
                         stt.set_light_mode(
@@ -346,14 +372,18 @@ class VoiceAssistantWorker(QThread):
                         self.telemetry_update.emit("TTS_ENGINE", f"{t_res.get('backend', 'cpu').upper()} [0 VRAM]")
                     except Exception as tts_err:
                         print(f"[TTS Light Mode Transition Warning]: {tts_err}")
-                    self.telemetry_update.emit("LLM_CORE", f"GAMING LIGHT [{getattr(gov, 'cpu_model', 'qwen3:1.7b')} CPU]")
+                    self.telemetry_update.emit(
+                        "LLM_CORE", f"GAMING LIGHT [{getattr(gov, 'cpu_model', 'qwen3:1.7b')} CPU]"
+                    )
                     if gov:
                         snap = gov.get_status_snapshot(query_gpu=True)
                         self.log_received.emit("SYSTEM", snap.get("status_line", "Gaming Light Mode active."))
+
                 threading.Thread(target=_enter_light, daemon=True, name="GamingLightEnter").start()
             elif event == "exit_gaming":
                 self.is_game_active = False
                 self.game_state_changed.emit(False)
+
                 def _exit_light():
                     try:
                         stt.set_light_mode(False)
@@ -369,32 +399,42 @@ class VoiceAssistantWorker(QThread):
                     if gov:
                         snap = gov.get_status_snapshot(query_gpu=True)
                         self.log_received.emit("SYSTEM", snap.get("status_line", "Normal Mode restored."))
+
                 threading.Thread(target=_exit_light, daemon=True, name="GamingLightExit").start()
 
         if hasattr(llm, "vram_governor") and llm.vram_governor:
             llm.vram_governor.register_listener(_on_vram_mode_transition)
             if llm.vram_governor.is_gaming_lite_mode():
                 _on_vram_mode_transition("enter_gaming", {"reason": "startup"})
+
         try:
-            from core.dictation import get_dictation_controller
             get_dictation_controller(stt_engine=stt)
         except Exception:
             pass
 
-        # Launch Remote Web Agent & Mobile PWA server in daemon thread (Phase 10)
+        # Launch Embedded Friend-Facing Web Companion Server in daemon thread (F13: cloudflare_info lookup)
         try:
             from web.server import start_web_server_thread
+
             self.web_thread = start_web_server_thread(hub=supervisor)
-            ts_info = getattr(self.web_thread, "tailscale_info", {})
-            pwa_label = ts_info.get("magicdns_domain") or ts_info.get("tailscale_ip") or "127.0.0.1:8765"
-            self.telemetry_update.emit("WEB_AGENT", f"ONLINE [{pwa_label}]")
+            cf_info = getattr(self.web_thread, "cloudflare_info", {}) or {}
+            ts_info = getattr(self.web_thread, "tailscale_info", {}) or {}
+            live_url = (
+                cf_info.get("public_url")
+                or (f"http://{ts_info['magicdns_domain']}:8765" if ts_info.get("magicdns_domain") else "")
+                or (f"http://{ts_info['tailscale_ip']}:8765" if ts_info.get("tailscale_ip") else "")
+                or "http://127.0.0.1:8765"
+            )
+            short_label = live_url.replace("https://", "").replace("http://", "")
+            self.telemetry_update.emit("WEB_AGENT", f"ONLINE [{short_label}]")
+            self.web_url_ready.emit(live_url)
         except Exception as web_err:
             print(f"[Web Agent Startup Warning]: {web_err}")
 
         vad_detector = SileroVADDetector(sample_rate=16000, silence_cutoff_sec=0.8)
-        self.telemetry_update.emit("VAD_DETECTOR", "SILERO ONNX [0.8s CUTOFF]")
+        self.telemetry_update.emit("VAD_DETECTOR", "SILERO ONNX [0.8s]")
 
-        # 1. Initialize persistent PyAudio input stream with retry for Windows audio boot
+        # Initialize persistent PyAudio input stream with retry
         self.pa = None
         self.input_stream = None
         for attempt in range(5):
@@ -405,7 +445,7 @@ class VoiceAssistantWorker(QThread):
                     channels=1,
                     rate=16000,
                     input=True,
-                    frames_per_buffer=512
+                    frames_per_buffer=512,
                 )
                 self.telemetry_update.emit("AUDIO_STATUS", "MICROPHONE ACTIVE")
                 break
@@ -418,10 +458,14 @@ class VoiceAssistantWorker(QThread):
                         pass
                     self.pa = None
                 time.sleep(1.5)
+
         if not self.input_stream:
             print("[Audio Notice]: No default microphone input device ready. Falling back to Text/GUI mode.")
-            self.telemetry_update.emit("AUDIO_STATUS", "NO MIC DETECTED [TEXT MODE ACTIVE]")
-            self.log_received.emit("SYSTEM", "Notice: No microphone input device detected. Libra is running in Text Mode in the background. Plug in a microphone anytime to enable wake word.")
+            self.telemetry_update.emit("AUDIO_STATUS", "TEXT MODE")
+            self.log_received.emit(
+                "SYSTEM",
+                "No microphone input device detected. Libra is active in Text Mode; plug in a microphone anytime.",
+            )
 
         if not self.raw_chime_pcm:
             chime_path = os.path.join(project_root, "assets", "sounds", "chime.wav")
@@ -436,36 +480,30 @@ class VoiceAssistantWorker(QThread):
         def play_chime_async(chime_bytes: bytes):
             if not chime_bytes or self.mute_tts:
                 return
+
             def _stream_worker():
                 try:
                     pa_chime = pyaudio.PyAudio()
-                    stream = pa_chime.open(
-                        format=pyaudio.paInt16,
-                        channels=1,
-                        rate=24000,
-                        output=True
-                    )
+                    stream = pa_chime.open(format=pyaudio.paInt16, channels=1, rate=24000, output=True)
                     stream.write(chime_bytes)
                     stream.stop_stream()
                     stream.close()
                     pa_chime.terminate()
                 except Exception as ex:
                     print(f"[Chime Playback Error]: {ex}")
+
             threading.Thread(target=_stream_worker, daemon=True).start()
 
         self.status_changed.emit("Ready")
         if self.raw_chime_pcm:
             scaled = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=0.25)
             play_chime_async(scaled)
-        self.notification_signal.emit("Libra Online", "Voice assistant ready. Say 'Hey Libra' anytime.")
+        self.notification_signal.emit("Libra Online", "Desktop workstation ready. Say 'Hey Libra' anytime.")
 
         def speak_interruptible(text_or_stream):
             if self.mute_tts:
                 return
-            if isinstance(text_or_stream, str):
-                sentences = [text_or_stream]
-            else:
-                sentences = text_or_stream
+            sentences = [text_or_stream] if isinstance(text_or_stream, str) else text_or_stream
 
             self.interrupted.clear()
             self.status_changed.emit("SPEAKING... [CTRL+SPACE TO STOP]")
@@ -476,21 +514,18 @@ class VoiceAssistantWorker(QThread):
             except Exception:
                 pass
 
-            audio_queue = queue.Queue()
-            INTERRUPT_HOTKEY = "ctrl+space"
+            audio_queue: "queue.Queue[Optional[bytes]]" = queue.Queue()
             out_stream_holder = [None]
             synthesis_done = threading.Event()
             playback_finished = threading.Event()
 
             def trigger_barge_in():
-                print(f"\n[Barge-In]: '{INTERRUPT_HOTKEY}' triggered! Cutting speech.")
                 self.interrupted.set()
                 try:
                     if hasattr(self, "audio_ducker"):
                         self.audio_ducker.restore_background_audio()
                 except Exception:
                     pass
-                # Flush pending audio queue
                 while not audio_queue.empty():
                     try:
                         audio_queue.get_nowait()
@@ -502,8 +537,6 @@ class VoiceAssistantWorker(QThread):
                     except Exception:
                         pass
 
-
-            # CONSUMER THREAD: Stays alive until synthesis completes AND queue drains
             def playback_worker():
                 pa_out = pyaudio.PyAudio()
                 try:
@@ -512,7 +545,7 @@ class VoiceAssistantWorker(QThread):
                         channels=1,
                         rate=24000,
                         output=True,
-                        frames_per_buffer=1200
+                        frames_per_buffer=1200,
                     )
                     out_stream_holder[0] = out_stream
 
@@ -534,7 +567,6 @@ class VoiceAssistantWorker(QThread):
                             except Exception:
                                 pass
                         try:
-                            # Short block wait so thread remains responsive to barge-in
                             chunk = audio_queue.get(timeout=0.05)
                         except queue.Empty:
                             if synthesis_done.is_set():
@@ -548,7 +580,7 @@ class VoiceAssistantWorker(QThread):
                         for i in range(0, len(chunk), chunk_size):
                             if self.interrupted.is_set():
                                 break
-                            out_stream.write(chunk[i:i + chunk_size])
+                            out_stream.write(chunk[i : i + chunk_size])
 
                     out_stream.stop_stream()
                     out_stream.close()
@@ -561,7 +593,6 @@ class VoiceAssistantWorker(QThread):
             consumer_thread = threading.Thread(target=playback_worker, daemon=True)
             consumer_thread.start()
 
-            # PRODUCER: Synthesizes via Kokoro sentence-by-sentence and pushes into queue
             try:
                 for sentence in sentences:
                     if self.interrupted.is_set():
@@ -580,7 +611,6 @@ class VoiceAssistantWorker(QThread):
                 synthesis_done.set()
                 audio_queue.put(None)
 
-            # Flush input stream and reset wakeword detectors so the user's prior "Hey Libra" doesn't linger
             try:
                 if self.input_stream:
                     while self.input_stream.get_read_available() > 0:
@@ -591,14 +621,11 @@ class VoiceAssistantWorker(QThread):
             ww_booster.reset()
 
             playback_start_time = time.time()
-
-            # Wait until playback naturally ends or user interrupts
             while not playback_finished.is_set() and not self.interrupted.is_set():
                 if not self.text_input_queue.empty():
                     trigger_barge_in()
                     break
 
-                # 600ms grace period after starting playback: don't false-trigger on startup audio
                 if time.time() - playback_start_time < 0.6:
                     try:
                         if self.input_stream and self.input_stream.get_read_available() >= 512:
@@ -628,46 +655,38 @@ class VoiceAssistantWorker(QThread):
                                     stop_score = max(stop_score, score)
                                 elif "libra" in m_lower:
                                     libra_score = max(libra_score, score)
-
-                            # Voice barge-in during active TTS playback:
-                            # Triggers on explicit "STOP" or "HEY LIBRA" with lowered adaptive threshold
                             if stop_score >= 0.40 or libra_score >= 0.45:
-                                trig_label = "STOP command" if stop_score >= 0.40 else "HEY LIBRA wake word"
-                                print(f"\n[Voice Barge-In]: Detected {trig_label} during playback! (stop={stop_score:.2f}, libra={libra_score:.2f}, rms={rms:.3f}). Cutting speech.")
                                 trigger_barge_in()
                                 break
                 except Exception:
                     pass
                 time.sleep(0.01)
 
-
             consumer_thread.join(timeout=0.5)
             self.visualizer_state.emit(False)
 
-            # Flush mic buffer to prevent echo pickup
             try:
                 if self.input_stream:
                     while self.input_stream.get_read_available() > 0:
                         self.input_stream.read(self.input_stream.get_read_available(), exception_on_overflow=False)
             except Exception:
                 pass
-
             try:
                 if hasattr(self, "audio_ducker"):
                     self.audio_ducker.restore_background_audio()
             except Exception:
                 pass
 
-        # Start ReminderEngine background watchdog to announce due reminders
+        # Start ReminderEngine watchdog
         def on_reminder_due(reminder):
             task = reminder.get("task", "Reminder")
             is_timer = "timer" in str(task).lower()
             title = "Libra Timer Finished" if is_timer else "Libra Reminder"
-            if is_timer:
-                announcement = f"Hold up, your {task.lower()} went off right now!"
-            else:
-                announcement = f"Hold up, your reminder to {task} is due now!"
-            print(f"\n[Watchdog] Due reminder: {announcement}")
+            announcement = (
+                f"Hold up, your {task.lower()} went off right now!"
+                if is_timer
+                else f"Hold up, your reminder to {task} is due now!"
+            )
             self.log_received.emit("LIBRA", announcement)
             self.notification_signal.emit(title, announcement)
             self.proactive_speech_queue.put(announcement)
@@ -681,7 +700,6 @@ class VoiceAssistantWorker(QThread):
             self.log_received.emit("LIBRA", missed_summary)
             speak_interruptible(missed_summary)
 
-        ww_booster = WakeWordBooster(default_threshold=0.58, vad_assisted_threshold=0.46, gaming_threshold=0.78)
         in_followup_mode = False
         followup_turn_count = 0
 
@@ -699,7 +717,6 @@ class VoiceAssistantWorker(QThread):
         startup_grace_until = time.time() + startup_grace_sec
 
         while self.running:
-            # Drain any proactive background announcements (e.g. timers, alarms)
             while not self.proactive_speech_queue.empty():
                 try:
                     ann = self.proactive_speech_queue.get_nowait()
@@ -721,7 +738,6 @@ class VoiceAssistantWorker(QThread):
                     user_text = None
 
             if user_text is None:
-                # Context inspection: Check if foreground window is a game or game_mode active
                 is_game_active = False
                 if hasattr(llm, "vram_governor") and llm.vram_governor and llm.vram_governor.is_gaming_lite_mode():
                     is_game_active = True
@@ -737,7 +753,6 @@ class VoiceAssistantWorker(QThread):
                 ww_booster.set_game_mode(is_game_active)
 
                 if is_game_active:
-                    # In game context, strictly forbid follow-up listening to prevent eavesdropping
                     ww_booster.reset()
                     in_followup_mode = False
                     followup_turn_count = 0
@@ -777,7 +792,6 @@ class VoiceAssistantWorker(QThread):
                                 input_source = "text"
                                 break
 
-                        # Dynamic 1.0s game detection poll during standby listening
                         now_tick = time.time()
                         if now_tick - getattr(self, "_last_game_check", 0.0) > 1.0:
                             self._last_game_check = now_tick
@@ -804,7 +818,6 @@ class VoiceAssistantWorker(QThread):
                                             self.audio_ducker.restore_background_audio()
                                     except Exception:
                                         pass
-                                    print("[Gaming Shield] Game window active. Activated high-threshold shield (0.78), restored game volume to 100%, and disabled AGC.")
 
                         if self.input_stream is None:
                             time.sleep(0.1)
@@ -818,15 +831,14 @@ class VoiceAssistantWorker(QThread):
                                         channels=1,
                                         rate=16000,
                                         input=True,
-                                        frames_per_buffer=512
+                                        frames_per_buffer=512,
                                     )
                                     self.pa = test_pa
                                     self.input_stream = stream
                                     startup_grace_until = time.time() + 1.0
                                     self.status_changed.emit("Ready")
                                     self.telemetry_update.emit("AUDIO_STATUS", "MICROPHONE ACTIVE")
-                                    self.notification_signal.emit("Microphone Connected", "Libra voice listening is now online! Say 'Hey Libra' anytime.")
-                                    self.log_received.emit("SYSTEM", "Microphone connected successfully. Voice listening online.")
+                                    self.notification_signal.emit("Microphone Connected", "Voice listening is online.")
                                 except Exception:
                                     try:
                                         test_pa.terminate()
@@ -838,20 +850,16 @@ class VoiceAssistantWorker(QThread):
                             audio_data = self.input_stream.read(512, exception_on_overflow=False)
                         except Exception as read_err:
                             print(f"[Mic Read Error]: {read_err}")
-                            if self.input_stream:
-                                try:
-                                    self.input_stream.stop_stream()
-                                    self.input_stream.close()
-                                except Exception:
-                                    pass
+                            try:
+                                self.input_stream.stop_stream()
+                                self.input_stream.close()
+                            except Exception:
+                                pass
                             self.input_stream = None
                             self.status_changed.emit("Text mode (Microphone disconnected)")
-                            self.telemetry_update.emit("AUDIO_STATUS", "NO MIC DETECTED [TEXT MODE ACTIVE]")
-                            self.notification_signal.emit("Microphone Disconnected", "Microphone unplugged or lost. Switched to Text Mode.")
-                            self.log_received.emit("SYSTEM", "Microphone disconnected. Waiting for microphone reconnection...")
+                            self.telemetry_update.emit("AUDIO_STATUS", "TEXT MODE")
                             continue
 
-                        # Calculate live microphone RMS amplitude and emit for Three.js WebGL orb
                         audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(audio_np ** 2)))
                         self.mic_level.emit(min(1.0, rms * 10.0))
@@ -864,26 +872,19 @@ class VoiceAssistantWorker(QThread):
 
                         # 1280-sample frame alignment & AGC via WakeWordBooster
                         frames_1280 = ww_booster.process_chunk(audio_data, apply_agc=True)
-
                         triggered = False
                         for frame in frames_1280:
                             prediction = oww_model.predict(frame)
                             vad_prob = getattr(vad_detector, "last_prob", 0.0)
-
                             for model_name, score in prediction.items():
                                 if "libra" in str(model_name).lower():
                                     if ww_booster.is_wakeword_triggered(score, vad_prob=vad_prob, in_game=is_game_active):
-                                        thresh = ww_booster.get_threshold(vad_prob=vad_prob, in_game=is_game_active)
-                                        mode_tag = " [GAME SHIELD]" if is_game_active else ""
-                                        print(f"\n[Worker]{mode_tag} Wake word triggered! Score: {score:.3f} (thresh: {thresh:.2f}, vad: {vad_prob:.2f})")
-                                        # In gaming mode, preserve combat audio (no ducking)
                                         if not is_game_active:
                                             try:
                                                 if hasattr(self, "audio_ducker"):
                                                     self.audio_ducker.duck_background_audio(target_level=0.15)
                                             except Exception:
                                                 pass
-                                        # Auditory Acknowledgment: Subtle chime in gaming mode
                                         if self.raw_chime_pcm:
                                             chime_gain = 0.15 if is_game_active else 0.35
                                             scaled_chime = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=chime_gain)
@@ -893,7 +894,6 @@ class VoiceAssistantWorker(QThread):
                                         break
                             if triggered:
                                 break
-
                         if triggered:
                             break
 
@@ -901,14 +901,8 @@ class VoiceAssistantWorker(QThread):
                     break
 
                 if user_text is None:
-                    if in_followup_mode:
-                        self.status_changed.emit("Listening...")
-                    else:
-                        self.status_changed.emit("Listening...")
-
+                    self.status_changed.emit("Listening...")
                     vad_detector.reset()
-
-                    # Pre-populate with pre-roll buffer (1.0s preserved from WakeWordBooster ring buffer)
                     preroll_audio = ww_booster.get_preroll_audio()
                     if len(preroll_audio) > 0:
                         vad_detector.audio_buffer.append(preroll_audio)
@@ -939,34 +933,47 @@ class VoiceAssistantWorker(QThread):
                                 input_source = "text"
                                 break
 
-                        now = time.time()
+                        # F13 Bug #3 fix: Guard input_stream None & wrap read() in VAD loop!
+                        if self.input_stream is None:
+                            in_followup_mode = False
+                            self.status_changed.emit("Text mode (Microphone disconnected)")
+                            break
 
+                        now = time.time()
                         if not vad_detector.has_spoken and (now - listen_start_time) > followup_wait_timeout:
-                            print("[VAD] Timeout waiting for speech.")
                             ww_booster.clear_followup_window()
                             in_followup_mode = False
                             break
 
                         if vad_detector.has_spoken and speech_start_time and (now - speech_start_time) > max_recording_time:
-                            print("[VAD] Max recording duration reached.")
                             if vad_detector.audio_buffer:
                                 full_audio = np.concatenate(vad_detector.audio_buffer, axis=0)
                             break
 
-                        chunk = self.input_stream.read(512, exception_on_overflow=False)
-                        chunk_np = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                        try:
+                            chunk = self.input_stream.read(512, exception_on_overflow=False)
+                        except Exception as vad_read_err:
+                            print(f"[VAD Mic Read Guard]: {vad_read_err}")
+                            try:
+                                self.input_stream.stop_stream()
+                                self.input_stream.close()
+                            except Exception:
+                                pass
+                            self.input_stream = None
+                            in_followup_mode = False
+                            self.status_changed.emit("Text mode (Microphone disconnected)")
+                            self.telemetry_update.emit("AUDIO_STATUS", "TEXT MODE")
+                            break
 
-                        # Live microphone RMS amplitude for Three.js WebGL orb
+                        chunk_np = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(chunk_np ** 2)))
                         self.mic_level.emit(min(1.0, rms * 10.0))
 
                         is_complete, audio_out = vad_detector.process_chunk(chunk)
                         if vad_detector.has_spoken and speech_start_time is None:
                             speech_start_time = now
-
                         if is_complete and audio_out is not None:
                             full_audio = audio_out
-                            print(f"[VAD] Speech boundary triggered (duration: {len(full_audio)/16000:.2f}s).")
                             break
 
                     if user_text is None:
@@ -984,7 +991,6 @@ class VoiceAssistantWorker(QThread):
                             stt_latency = profiler.current_turn.get("STT_LATENCY", 0.0)
                             self.telemetry_update.emit("STT_LATENCY", f"{stt_latency:.0f} ms")
                         except Exception as stt_err:
-                            print(f"[STT Worker Guard]: {stt_err}")
                             self.log_received.emit("ERROR", f"Speech-to-Text Transcription Error: {stt_err}")
                             user_text = None
                             stt_meta = None
@@ -995,27 +1001,20 @@ class VoiceAssistantWorker(QThread):
                 self.status_changed.emit("Ready")
                 continue
 
-            # Gaming Shield Post-STT Verification:
-            # When gaming, verify that the transcription actually addressed "Libra"
-            # to filter out ambient teammate/Discord callouts or conversational chatter.
             if is_game_active and not in_followup_mode:
                 text_lower = user_text.lower()
                 has_wake_address = bool(re.search(r"\b(?:hey\s+)?libra\b", text_lower)) or "libra" in text_lower
                 if not has_wake_address:
-                    print(f"[Gaming Shield] Discarded ambient in-game chatter: '{user_text}'. (Wake word 'Libra' not verified)")
                     self.log_received.emit("SYSTEM", f"Gaming Shield: Suppressed in-game chatter '{user_text}'.")
                     ww_booster.clear_followup_window()
                     in_followup_mode = False
                     self.status_changed.emit("Ready")
                     continue
 
-            print(f"[Captured Input]: {user_text}")
             self.log_received.emit("USER", user_text)
 
-            # Check if user spoke solely the wake word ("Hey Libra", "Libra")
             clean_phrase = re.sub(r"[^a-zA-Z]", " ", user_text).strip().lower()
-            if clean_phrase in ["hey libra", "libra", "hey", "hello libra"]:
-                print(f"[Worker] Standalone wake transcription: '{user_text}'. Playing cybernetic chime.")
+            if clean_phrase in ("hey libra", "libra", "hey", "hello libra"):
                 if self.raw_chime_pcm:
                     scaled = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=0.35)
                     play_chime_async(scaled)
@@ -1024,26 +1023,23 @@ class VoiceAssistantWorker(QThread):
                 followup_turn_count = 0
                 continue
 
-            # Direct Voice Window Commands (e.g. "show yourself", "come out", "hide yourself")
             clean_cmd = re.sub(r"[^a-zA-Z\s]", " ", user_text).strip().lower()
             clean_cmd_stripped = re.sub(r"^(?:hey\s+libra|libra|please)\s+", "", clean_cmd).strip().lower()
-
-            SHOW_PHRASES = {
+            show_phrases = {
                 "show yourself", "show interface", "open interface", "come out",
                 "open window", "show window", "open the window", "show the window",
                 "open up", "show ui", "open ui", "bring up the window",
-                "open libra", "show libra", "show desktop", "come back", "maximize"
+                "open libra", "show libra", "show desktop", "come back", "maximize",
             }
-            HIDE_PHRASES = {
+            hide_phrases = {
                 "hide yourself", "hide interface", "close interface", "hide window",
                 "hide ui", "close window", "close ui", "minimize", "go away",
-                "go to background", "hide in background", "disappear", "hide libra"
+                "go to background", "hide in background", "disappear", "hide libra",
             }
 
-            if clean_cmd_stripped in SHOW_PHRASES or clean_cmd in SHOW_PHRASES:
-                print(f"[Worker] Voice UI Command triggered: SHOW ({user_text})")
+            if clean_cmd_stripped in show_phrases or clean_cmd in show_phrases:
                 self.ui_visibility_signal.emit("show")
-                voice_msg = "Right here, Chen Xuan. Bringing up my interface now."
+                voice_msg = "Right here. Bringing up my interface now."
                 self.log_received.emit("LIBRA", voice_msg)
                 if not self.mute_tts:
                     self.orb_state_signal.emit("speaking")
@@ -1054,8 +1050,7 @@ class VoiceAssistantWorker(QThread):
                 self.status_changed.emit("Ready")
                 continue
 
-            if clean_cmd_stripped in HIDE_PHRASES or clean_cmd in HIDE_PHRASES:
-                print(f"[Worker] Voice UI Command triggered: HIDE ({user_text})")
+            if clean_cmd_stripped in hide_phrases or clean_cmd in hide_phrases:
                 self.ui_visibility_signal.emit("hide")
                 voice_msg = "Minimizing to background. I'll still be listening whenever you call."
                 self.log_received.emit("LIBRA", voice_msg)
@@ -1068,7 +1063,7 @@ class VoiceAssistantWorker(QThread):
                 self.status_changed.emit("Ready")
                 continue
 
-            # STATE 4: REASON & EXECUTE VIA LLM CORE
+            # REASON & EXECUTE
             self.status_changed.emit("Thinking...")
             self.orb_state_signal.emit("reasoning")
             if hasattr(llm, "idle_daemon") and llm.idle_daemon:
@@ -1087,43 +1082,29 @@ class VoiceAssistantWorker(QThread):
                 profiler.flush(transcript=user_text, route=route_label)
             except Exception as exec_err:
                 err_detail = f"{type(exec_err).__name__}: {exec_err}"
-                print(f"[Supervisor Worker Guard]: {err_detail}")
                 response_data = {
                     "action": "error_recovery",
                     "error": f"Execution Exception ({err_detail})",
-                    "voice_response": "I encountered an error while processing that request, but my systems remain online."
+                    "voice_response": "I encountered an error while processing that request, but my systems remain online.",
                 }
-            print(f"[Libra Core]: {response_data}")
+
             self.core_response_signal.emit(response_data)
 
-            # Surface any internal tool or execution error messages in the chatbox terminal
             err_code = response_data.get("error_code") or response_data.get("code")
             err_msg = response_data.get("error") or response_data.get("error_message")
             if err_msg or err_code:
                 prefix = f"Error [{err_code}]: " if err_code else "Error: "
                 self.log_received.emit("ERROR", f"{prefix}{err_msg}")
-            elif response_data.get("status") in ["error", "failed"] and response_data.get("issues"):
+            elif response_data.get("status") in ("error", "failed") and response_data.get("issues"):
                 issues_str = "; ".join(str(i) for i in response_data["issues"])
                 self.log_received.emit("ERROR", f"Execution Failed: {issues_str}")
 
-            if response_data.get("compound") and response_data.get("step_results"):
-                for s_res in response_data["step_results"]:
-                    s_err = s_res.get("error") or s_res.get("error_message")
-                    s_code = s_res.get("error_code") or s_res.get("code")
-                    if s_err or s_code:
-                        prefix = f"Step Error [{s_code}]: " if s_code else "Step Error: "
-                        self.log_received.emit("ERROR", f"{prefix}{s_err}")
-
-            # Emit HUD card and Orb state updates if present
             try:
                 if response_data.get("action") == "data_science" or response_data.get("hud_card"):
                     self.orb_state_signal.emit("data_science")
                     hud_card = response_data.get("hud_card")
                     if hud_card:
-                        self.hud_update_signal.emit(
-                            hud_card.get("type", "plot"),
-                            json.dumps(hud_card)
-                        )
+                        self.hud_update_signal.emit(hud_card.get("type", "plot"), json.dumps(hud_card))
                 if response_data.get("scratchpad"):
                     self.hud_update_signal.emit("scratchpad", json.dumps(response_data["scratchpad"]))
                 if response_data.get("artifacts"):
@@ -1132,10 +1113,7 @@ class VoiceAssistantWorker(QThread):
             except Exception as hud_err:
                 print(f"[HUD Emit Guard]: {hud_err}")
 
-            # Grab final voice response formulated and executed by LocalLLM
             voice_msg = response_data.get("voice_response", "Understood.")
-
-            # Emit live desktop step-by-step thought process and Computer-Use action trace
             agent_trace = response_data.get("agent_trace") or []
             t_steps = response_data.get("thought_steps") or []
             if agent_trace:
@@ -1151,11 +1129,9 @@ class VoiceAssistantWorker(QThread):
                     self.orb_state_signal.emit("speaking")
                     speak_interruptible(voice_msg)
                 except Exception as tts_err:
-                    print(f"[TTS Worker Guard]: {tts_err}")
                     self.log_received.emit("ERROR", f"Text-to-Speech Error: {tts_err}")
             self.orb_state_signal.emit("idle")
 
-            # Check if active window is a game or in game_mode
             is_game_active = False
             if hasattr(llm, "vram_governor") and llm.vram_governor and llm.vram_governor.is_gaming_lite_mode():
                 is_game_active = True
@@ -1171,30 +1147,26 @@ class VoiceAssistantWorker(QThread):
             ww_booster.set_game_mode(is_game_active)
 
             if is_game_active:
-                # Strictly suppress follow-up listening in games to protect gamer voice chat / Discord
                 in_followup_mode = False
                 ww_booster.reset()
                 followup_turn_count = 0
             else:
                 u_text_low = (user_text or "").lower().strip()
                 v_msg_low = (voice_msg or "").lower().strip()
-
                 is_terminal_politeness = any(
                     phrase in u_text_low
-                    for phrase in [
+                    for phrase in (
                         "thank you", "thanks", "thank u", "bye", "goodbye", "good bye",
                         "good night", "see you", "that's all", "thats all", "that will be all",
-                        "never mind", "nevermind", "cancel", "dismiss", "stop listening", "go to sleep"
-                    ]
+                        "never mind", "nevermind", "cancel", "dismiss", "stop listening", "go to sleep",
+                    )
                 ) or any(
                     v_msg_low.startswith(p)
-                    for p in ["you're welcome", "anytime", "goodbye", "have a great", "good night"]
+                    for p in ("you're welcome", "anytime", "goodbye", "have a great", "good night")
                 )
-
-                is_oneshot_action = response_data.get("action") in [
+                is_oneshot_action = response_data.get("action") in (
                     "close_app", "schedule_timer", "system_control", "media_control"
-                ]
-
+                )
                 is_question = (
                     voice_msg.strip().endswith("?")
                     or response_data.get("status") in ("clarification_needed", "confirmation_required")
@@ -1203,7 +1175,6 @@ class VoiceAssistantWorker(QThread):
                     or getattr(llm, "pending_chrome_profile", None) is not None
                     or getattr(llm, "pending_clarification", None) is not None
                 )
-
                 if is_terminal_politeness or is_oneshot_action:
                     in_followup_mode = False
                     ww_booster.reset()
@@ -1212,7 +1183,7 @@ class VoiceAssistantWorker(QThread):
                     ww_booster.set_followup_window(5.0)
                     in_followup_mode = True
                     followup_turn_count += 1
-                elif followup_turn_count == 0 and response_data.get("action") in ["chat", "analyze_screen", "web_research"]:
+                elif followup_turn_count == 0 and response_data.get("action") in ("chat", "analyze_screen", "web_research"):
                     ww_booster.set_followup_window(3.5)
                     in_followup_mode = True
                     followup_turn_count = 1
@@ -1234,12 +1205,13 @@ class VoiceAssistantWorker(QThread):
                 pass
 
 
-
 # -----------------------------------------------------------------------------
 # MAIN WINDOW GLOBAL HOTKEY THREAD (ALT + ENTER TOGGLE)
 # -----------------------------------------------------------------------------
 HOTKEY_ID_MAIN_WINDOW = 9015
 VK_RETURN = 0x0D
+WM_QUIT = 0x0012
+
 
 class MainWindowHotkeyThread(QThread):
     hotkey_triggered = pyqtSignal()
@@ -1248,6 +1220,7 @@ class MainWindowHotkeyThread(QThread):
         super().__init__(parent)
         self._running = True
         self._last_trigger_time = 0.0
+        self._win32_thread_id: Optional[int] = None
 
     def _safe_trigger(self):
         now = time.time()
@@ -1260,60 +1233,78 @@ class MainWindowHotkeyThread(QThread):
         if sys.platform != "win32":
             return
         try:
-            import ctypes
-            from ctypes import wintypes
-            user32 = ctypes.windll.user32
+            u32 = ctypes.windll.user32
+            try:
+                self._win32_thread_id = int(ctypes.windll.kernel32.GetCurrentThreadId())
+            except Exception:
+                self._win32_thread_id = None
+
             MOD_ALT = 0x0001
             MOD_NOREPEAT = 0x4000
-            VK_RETURN = 0x0D
-
-            # 1. Win32 RegisterHotKey: Alt + Enter
-            success = user32.RegisterHotKey(
-                None,
-                HOTKEY_ID_MAIN_WINDOW,
-                MOD_ALT | MOD_NOREPEAT,
-                VK_RETURN
-            )
+            success = u32.RegisterHotKey(None, HOTKEY_ID_MAIN_WINDOW, MOD_ALT | MOD_NOREPEAT, VK_RETURN)
             if success:
                 print("[GUI] Global hotkey registered: [Alt + Enter] -> Toggle Libra UI.")
-            else:
-                print("[GUI Info] Alt + Enter hotkey registered via low-level keyboard hook.")
-
-
 
             msg = wintypes.MSG()
             while self._running:
-                res = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                res = u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if not isinstance(res, int) or res <= 0:
                     break
                 if msg.message == 0x0312 and msg.wParam == HOTKEY_ID_MAIN_WINDOW:
                     self._safe_trigger()
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
+                u32.TranslateMessage(ctypes.byref(msg))
+                u32.DispatchMessageW(ctypes.byref(msg))
 
-            user32.UnregisterHotKey(None, HOTKEY_ID_MAIN_WINDOW)
+            u32.UnregisterHotKey(None, HOTKEY_ID_MAIN_WINDOW)
+            self._win32_thread_id = None
         except Exception as e:
             print(f"[MainWindowHotkeyThread Error]: {e}")
 
     def stop(self):
         self._running = False
-
         if sys.platform == "win32":
             try:
-                import ctypes
-                ctypes.windll.user32.PostQuitMessage(0)
+                u32 = ctypes.windll.user32
+                if self._win32_thread_id:
+                    u32.PostThreadMessageW(self._win32_thread_id, WM_QUIT, 0, 0)
+                else:
+                    u32.PostQuitMessage(0)
             except Exception:
                 pass
+        if self.isRunning():
+            self.wait(800)
+
 
 class FuturisticVoiceAssistantUI(QMainWindow):
+    """Primary Main PC Desktop Workstation Window for Project Libra."""
+
     reload_requested = pyqtSignal(str)
+    code_status_signal = pyqtSignal(str)
+    file_scan_ready = pyqtSignal(str, dict)
+    hud_update_signal = pyqtSignal(str, str)
+    orb_state_signal = pyqtSignal(str)
+    tunnel_url_signal = pyqtSignal(str, str)
+
+    NAV_ITEMS = [
+        ("assistant", "Assistant"),
+        ("ubuntu_live", "Ubuntu Live"),
+        ("briefing", "Daily Briefing"),
+        ("vault", "Memory Vault"),
+        ("web_portal", "Web Portal"),
+        ("settings", "Settings"),
+    ]
 
     def __init__(self, start_worker: bool = True):
         super().__init__()
         self.security_scanner = SecurityScanner()
-        self.attached_file_path = None
-        self.worker = None
-        self.tray_icon = None
+        self.attached_file_path: Optional[str] = None
+        self.worker: Optional[VoiceAssistantWorker] = None
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+        self._shared_memory: Optional[SemanticMemory] = None
+
+        ui_cfg = load_section("desktop_ui", defaults={"theme": "dark"}, project_root=PROJECT_ROOT)
+        self.theme: str = "light" if str(ui_cfg.get("theme", "dark")).lower() == "light" else "dark"
+
         self.chime_pcm = b""
         self.raw_chime_pcm = b""
         chime_file = os.path.join(PROJECT_ROOT, "assets", "sounds", "chime.wav")
@@ -1324,10 +1315,13 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                     self.chime_pcm = self.raw_chime_pcm
             except Exception:
                 pass
+
         self.setAcceptDrops(True)
-        self.code_reloader = None
+        self.code_reloader: Optional[CodeReloader] = None
         self.ipc_server = None
         self.reload_requested.connect(self.restart_application)
+        self.code_status_signal.connect(lambda status: self.update_version_display(status_override=status))
+        self.file_scan_ready.connect(self._apply_file_scan_result)
 
         self.reload_count = 0
         self.reloaded_from = ""
@@ -1356,16 +1350,21 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                 except Exception:
                     pass
 
-        self.memory_vault_dialog = None
-        self.spotlight_bar = None
+        self.memory_vault_dialog: Optional[MemoryVaultWidget] = None
+        self.spotlight_bar: Optional[SpotlightBar] = None
         self.dictation_controller = None
-        # Dynamically check if a protected game is actually running
-        from core.vram_governor import get_vram_governor
-        gov = get_vram_governor()
-        self.anti_cheat_safe_mode = bool(gov and gov.is_gaming_lite_mode())
+
+        try:
+            from core.vram_governor import get_vram_governor
+
+            gov = get_vram_governor()
+            self.anti_cheat_safe_mode = bool(gov and gov.is_gaming_lite_mode())
+        except Exception:
+            self.anti_cheat_safe_mode = False
+
         if start_worker:
             try:
-                self.spotlight_bar = SpotlightBar(parent=None)
+                self.spotlight_bar = SpotlightBar(theme=self.theme, parent=None)
                 if self.anti_cheat_safe_mode:
                     self.spotlight_bar.pause_hotkeys()
             except Exception as e:
@@ -1379,13 +1378,19 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             except Exception as e:
                 print(f"[GUI Warning] DictationController init: {e}")
                 self.dictation_controller = None
-            if self.anti_cheat_safe_mode:
-                print("[Anti-Cheat Safe Mode] Game active at startup. Hotkeys paused until game closes.")
+
+        self.remote_controller = RemoteNodeController(
+            project_root=PROJECT_ROOT,
+            llm_provider=self._get_llm,
+            auto_poll=False,
+            parent=self,
+        )
 
         self.init_ui()
         _ = self.winId()
         self.init_tray_icon()
-        self.main_hotkey_thread = None
+
+        self.main_hotkey_thread: Optional[MainWindowHotkeyThread] = None
         if start_worker:
             try:
                 self.main_hotkey_thread = MainWindowHotkeyThread(self)
@@ -1396,213 +1401,212 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             self.init_code_reloader()
             self.init_worker()
 
+    # ------------------------------------------------------------------
+    # Shared Core Providers
+    # ------------------------------------------------------------------
+
+    def _get_llm(self):
+        if getattr(self, "llm", None) is not None:
+            return self.llm
+        return getattr(self.worker, "llm", None) if self.worker is not None else None
+
+    def _get_memory(self) -> SemanticMemory:
+        if getattr(self, "memory", None) is not None:
+            return self.memory
+        llm = self._get_llm()
+        if llm is not None and getattr(llm, "memory", None) is not None:
+            return llm.memory
+        if self._shared_memory is None:
+            self._shared_memory = SemanticMemory()
+        return self._shared_memory
+
+    def _get_briefing_engine(self):
+        llm = self._get_llm()
+        if llm is not None:
+            return getattr(llm, "briefing_engine", None) or getattr(llm, "briefing_and_workspaces", None)
+        return None
+
+    def _get_public_web_url(self) -> str:
+        if self.worker is not None:
+            return self.worker.get_public_web_url()
+        return "http://127.0.0.1:8765"
+
+    # ------------------------------------------------------------------
+    # Main Shell Construction (Left Nav Rail + 6 Editorial Views)
+    # ------------------------------------------------------------------
+
     def init_ui(self):
         self.setWindowTitle("Project Libra")
-        self.resize(1180, 780)
-        self.setStyleSheet(get_shared_qss())
+        self.resize(1280, 820)
+        self.setMinimumSize(960, 640)
+        self.setStyleSheet(get_shared_qss(self.theme))
 
         central = QWidget(self)
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(20, 16, 20, 16)
-        main_layout.setSpacing(12)
+        shell_layout = QHBoxLayout(central)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
 
-        # 1. Header (High-Class Minimalist)
-        header = QHBoxLayout()
-        header.setSpacing(12)
+        # 1. Left Navigation Rail
+        self.nav_rail = QFrame()
+        self.nav_rail.setObjectName("NavRail")
+        self.nav_rail.setFixedWidth(220)
+        rail_layout = QVBoxLayout(self.nav_rail)
+        rail_layout.setContentsMargins(14, 18, 14, 14)
+        rail_layout.setSpacing(6)
 
-        title_box = QVBoxLayout()
-        title_box.setSpacing(1)
-        title_label = QLabel("✦ Libra")
-        title_label.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
-        title_label.setStyleSheet("color: #ffffff; letter-spacing: -0.3px;")
-        sub_label = QLabel(f"Local AI Companion · Architecture v{LIBRA_VERSION}")
-        sub_label.setFont(QFont("Segoe UI", 9))
-        sub_label.setStyleSheet("color: #71717a;")
-        title_box.addWidget(title_label)
-        title_box.addWidget(sub_label)
-        header.addLayout(title_box)
+        # Brand Header with Libra App Icon + Editorial Serif Wordmark
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        emblem_lbl = QLabel()
+        emblem_path = os.path.join(PROJECT_ROOT, "web", "static", "icon.png")
+        if os.path.isfile(emblem_path):
+            pm = QPixmap(emblem_path).scaled(
+                34, 34, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            emblem_lbl.setPixmap(pm)
+        else:
+            emblem_lbl.setText("L")
+            emblem_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            emblem_lbl.setFixedSize(34, 34)
+        brand_row.addWidget(emblem_lbl)
 
-        header.addStretch()
+        brand_text = QVBoxLayout()
+        brand_text.setSpacing(0)
+        wordmark = QLabel("Libra")
+        wordmark.setStyleSheet(f"font-family: {FONT_DISPLAY}; font-size: 19px; font-weight: 600;")
+        sub_mark = QLabel(f"Workstation · v{LIBRA_VERSION}")
+        sub_mark.setProperty("role", "muted")
+        brand_text.addWidget(wordmark)
+        brand_text.addWidget(sub_mark)
+        brand_row.addLayout(brand_text, stretch=1)
+        rail_layout.addLayout(brand_row)
 
-        self.vault_btn = QPushButton("Memory")
-        self.vault_btn.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
-        self.vault_btn.setStyleSheet("""
-            QPushButton {
-                background: #18181b; color: #f4f4f5;
-                border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px; padding: 6px 14px;
-            }
-            QPushButton:hover { background: #27272a; border-color: rgba(255, 255, 255, 0.16); }
-        """)
-        self.vault_btn.setToolTip("Inspect and edit memory notes")
-        self.vault_btn.clicked.connect(self.open_memory_vault)
-        header.addWidget(self.vault_btn)
+        rail_div = QFrame()
+        rail_div.setProperty("divider", True)
+        rail_layout.addSpacing(8)
+        rail_layout.addWidget(rail_div)
+        rail_layout.addSpacing(6)
 
-        self.stat_box = QLabel("● Online · RTX 5060 Ti")
-        self.stat_box.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
-        self.stat_box.setStyleSheet(
-            "color: #34d399; background: rgba(52, 211, 153, 0.08); border: 1px solid rgba(52, 211, 153, 0.2); border-radius: 6px; padding: 6px 12px;"
+        sec_lbl = QLabel("WORKSPACES")
+        sec_lbl.setProperty("role", "eyebrow")
+        sec_lbl.setStyleSheet("padding-left: 6px;")
+        rail_layout.addWidget(sec_lbl)
+
+        self.nav_buttons: Dict[str, QPushButton] = {}
+        for key, label in self.NAV_ITEMS:
+            btn = QPushButton(label)
+            btn.setProperty("navItem", True)
+            btn.setProperty("active", key == "assistant")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=key: self.switch_view(k))
+            rail_layout.addWidget(btn)
+            self.nav_buttons[key] = btn
+
+        rail_layout.addStretch()
+
+        # Owner-only Ubuntu Node Quick Status Pill
+        self.rail_ubuntu_status = QLabel("Ubuntu Node: Setup needed")
+        self.rail_ubuntu_status.setProperty("role", "muted")
+        self.rail_ubuntu_status.setWordWrap(True)
+        self.rail_ubuntu_status.setStyleSheet("padding: 6px 8px; font-size: 11px;")
+        rail_layout.addWidget(self.rail_ubuntu_status)
+
+        self.theme_toggle_btn = QPushButton("Switch to Light" if self.theme == "dark" else "Switch to Dark")
+        self.theme_toggle_btn.clicked.connect(self.toggle_theme)
+        rail_layout.addWidget(self.theme_toggle_btn)
+
+        shell_layout.addWidget(self.nav_rail)
+
+        # 2. Right Content Area: Stacked Views + Compact Version/Reloader Footer
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+
+        self.view_stack = QStackedWidget()
+        orb_html_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "orb", "index.html"))
+
+        self.assistant_view = AssistantView(
+            web_engine_cls=QWebEngineView,
+            orb_html_path=orb_html_path,
+            theme=self.theme,
+            parent=self,
         )
-        header.addWidget(self.stat_box)
-
-        self.clock_label = QLabel()
-        self.clock_label.setFont(QFont("Segoe UI", 9))
-        self.clock_label.setStyleSheet("color: #71717a; margin-left: 6px;")
-        header.addWidget(self.clock_label)
-        main_layout.addLayout(header)
-
-        # 2. Status Banner
-        self.status_banner = QLabel("Ready")
-        self.status_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_banner.setFont(QFont("Segoe UI", 10, QFont.Weight.Medium))
-        self.status_banner.setStyleSheet("""
-            background: #18181b; color: #cbd5e1; border: 1px solid rgba(255, 255, 255, 0.08);
-            border-radius: 8px; padding: 8px;
-        """)
-        main_layout.addWidget(self.status_banner)
-
-        # 3. Main Workspace: 3D Orb Core (Left) + Terminal & Telemetry (Right)
-        workspace = QHBoxLayout()
-        workspace.setSpacing(14)
-
-        orb_container = QFrame()
-        orb_container.setStyleSheet("background-color: #121215; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px;")
-        orb_layout = QVBoxLayout(orb_container)
-        orb_layout.setContentsMargins(6, 6, 6, 6)
-
-        self.orb_view = QWebEngineView()
-        self.orb_view.setStyleSheet("background: transparent;")
-
-        orb_file_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "orb", "index.html"))
-        print(f"[GUI] Loading WebGL Core from: {orb_file_path}")
-        self.orb_view.setUrl(QUrl.fromLocalFile(orb_file_path))
-        orb_layout.addWidget(self.orb_view)
-
-        workspace.addWidget(orb_container, stretch=5)
-
-        right_container = QVBoxLayout()
-        right_container.setSpacing(10)
-
-        self.visualizer = CyberAudioVisualizer(self)
-        right_container.addWidget(self.visualizer)
-
-        chat_telemetry_row = QHBoxLayout()
-        chat_telemetry_row.setSpacing(10)
-
-        self.terminal = QTextEdit()
-        self.terminal.setReadOnly(True)
-        self.terminal.setFont(QFont("Segoe UI", 10))
-        self.terminal.setStyleSheet("""
-            background-color: #121215; color: #f1f5f9;
-            border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 12px;
-            padding: 14px; line-height: 1.6;
-        """)
-        chat_telemetry_row.addWidget(self.terminal, stretch=7)
-
-        sidebar = QVBoxLayout()
-        sidebar.setSpacing(6)
-        sidebar_title = QLabel("SYSTEM METRICS")
-        sidebar_title.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        sidebar_title.setStyleSheet("color: #71717a; border-bottom: 1px solid rgba(255, 255, 255, 0.08); padding-bottom: 4px; text-transform: uppercase;")
-        sidebar.addWidget(sidebar_title)
-
-        self.telemetry_labels = {}
-        for key in ["WAKEWORD", "STT_ENGINE", "STT_LATENCY", "LLM_CORE", "LLM_LATENCY", "TTS_ENGINE", "VAD_DETECTOR", "WEB_AGENT"]:
-            k_lbl = QLabel(key.replace("_", " "))
-            k_lbl.setFont(QFont("Segoe UI", 7))
-            k_lbl.setStyleSheet("color: #71717a;")
-            v_lbl = QLabel("--")
-            v_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-            v_lbl.setStyleSheet("color: #e2e8f0; margin-bottom: 3px;")
-            sidebar.addWidget(k_lbl)
-            sidebar.addWidget(v_lbl)
-            self.telemetry_labels[key] = v_lbl
-
-        sidebar.addStretch()
-        space_badge = QLabel("[CTRL + SPACE] INTERRUPT")
-        space_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        space_badge.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        space_badge.setStyleSheet(
-            "background: rgba(251, 191, 36, 0.08); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.25); border-radius: 6px; padding: 5px;"
+        self.ubuntu_live_view = UbuntuLiveView(
+            controller=self.remote_controller,
+            web_engine_cls=QWebEngineView,
+            theme=self.theme,
+            parent=self,
         )
-        sidebar.addWidget(space_badge)
+        self.briefing_view = DailyBriefingView(
+            briefing_provider=self._get_briefing_engine,
+            memory_provider=self._get_memory,
+            theme=self.theme,
+            parent=self,
+        )
+        self.memory_vault_view = MemoryVaultPanel(
+            memory=self._get_memory(),
+            theme=self.theme,
+            parent=self,
+        )
+        self.web_portal_view = WebPortalView(
+            memory_provider=self._get_memory,
+            url_provider=self._get_public_web_url,
+            project_root=PROJECT_ROOT,
+            theme=self.theme,
+            parent=self,
+        )
+        self.settings_view = SettingsView(
+            memory_provider=self._get_memory,
+            project_root=PROJECT_ROOT,
+            theme=self.theme,
+            parent=self,
+        )
 
-        chat_telemetry_row.addLayout(sidebar, stretch=3)
-        right_container.addLayout(chat_telemetry_row)
+        self._view_index: Dict[str, int] = {
+            "assistant": self.view_stack.addWidget(self.assistant_view),
+            "ubuntu_live": self.view_stack.addWidget(self.ubuntu_live_view),
+            "briefing": self.view_stack.addWidget(self.briefing_view),
+            "vault": self.view_stack.addWidget(self.memory_vault_view),
+            "web_portal": self.view_stack.addWidget(self.web_portal_view),
+            "settings": self.view_stack.addWidget(self.settings_view),
+        }
 
-        workspace.addLayout(right_container, stretch=7)
-        main_layout.addLayout(workspace)
+        # Wire modular view signals
+        self.assistant_view.text_submitted.connect(lambda _t: self.submit_typed_text())
+        self.assistant_view.attach_requested.connect(self.open_file_dialog)
+        self.assistant_view.mute_toggled.connect(self.toggle_mute)
+        self.briefing_view.speak_requested.connect(self._speak_text)
+        self.settings_view.theme_changed.connect(self.apply_theme)
+        self.settings_view.open_ubuntu_live_requested.connect(lambda: self.switch_view("ubuntu_live"))
+        self.settings_view.gaming_override_changed.connect(self._on_gaming_override_changed)
+        self.web_portal_view.public_tunnel_toggled.connect(self._on_public_tunnel_toggled)
+        self.tunnel_url_signal.connect(self.web_portal_view._on_tunnel_result)
+        self.remote_controller.status_updated.connect(self._on_ubuntu_status_for_rail)
+        self.hud_update_signal.connect(self.update_hud_card)
+        self.orb_state_signal.connect(self.set_orb_state)
+        self.vault_view = self.memory_vault_view
 
-        # 4. Status/Transcript Subtitle Label
-        self.subtitle_label = QLabel("Ready — Awaiting vocal prompt, typed command, or file drop")
-        self.subtitle_label.setFont(QFont("Segoe UI", 9))
-        self.subtitle_label.setStyleSheet("""
-            background-color: #121215; color: #94a3b8;
-            border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px;
-            padding: 8px 14px;
-        """)
-        main_layout.addWidget(self.subtitle_label)
+        # Expose backward-compatible Contract #6 attributes directly on FuturisticVoiceAssistantUI
+        self.input_box = self.assistant_view.input_box
+        self.attach_btn = self.assistant_view.attach_btn
+        self.mute_btn = self.assistant_view.mute_btn
+        self.subtitle_label = self.assistant_view.subtitle_label
+        self.status_banner = self.assistant_view.status_banner
+        self.terminal = self.assistant_view.terminal
+        self.visualizer = self.assistant_view.visualizer
+        self.orb_view = self.assistant_view.orb_view
+        self.telemetry_labels = self.assistant_view.telemetry_labels
+        self.stat_box = self.assistant_view.stat_box
+        self.clock_label = self.assistant_view.clock_label
 
-        # 5. Bottom Modern Command Bar: [📎 Attach] [ QLineEdit ] [🔊 Mute]
-        bottom_bar = QHBoxLayout()
-        bottom_bar.setSpacing(8)
+        right_col.addWidget(self.view_stack, stretch=1)
 
-        self.attach_btn = QPushButton("📎 Attach")
-        self.attach_btn.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
-        self.attach_btn.setToolTip("Attach a local file (.pdf, .docx, .txt, .py) for auto-security scanning and Q&A")
-        self.attach_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #18181b; color: #e2e8f0;
-                border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px;
-                padding: 8px 16px;
-            }
-            QPushButton:hover {
-                background-color: #27272a; border-color: rgba(255, 255, 255, 0.16);
-            }
-        """)
-        self.attach_btn.clicked.connect(self.open_file_dialog)
-        bottom_bar.addWidget(self.attach_btn)
-
-        self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText("Message Libra or drop a file here...")
-        self.input_box.setFont(QFont("Segoe UI", 10))
-        self.input_box.setStyleSheet("""
-            QLineEdit {
-                background-color: #18181b; color: #f8fafc;
-                border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px;
-                padding: 8px 14px; selection-background-color: #38bdf8;
-                selection-color: #09090b;
-            }
-            QLineEdit:focus {
-                border: 1px solid #38bdf8;
-            }
-        """)
-        self.input_box.returnPressed.connect(self.submit_typed_text)
-        bottom_bar.addWidget(self.input_box, stretch=8)
-
-        self.mute_btn = QPushButton("🔊 Audio")
-        self.mute_btn.setCheckable(True)
-        self.mute_btn.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
-        self.mute_btn.setToolTip("Toggle silent text-only replies (Mute Kokoro TTS)")
-        self.mute_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #18181b; color: #94a3b8;
-                border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px;
-                padding: 8px 14px;
-            }
-            QPushButton:checked {
-                background-color: rgba(248, 113, 113, 0.15); color: #f87171;
-                border: 1px solid rgba(248, 113, 113, 0.3);
-            }
-        """)
-        self.mute_btn.toggled.connect(self.toggle_mute)
-        bottom_bar.addWidget(self.mute_btn)
-
-        main_layout.addLayout(bottom_bar)
-
-        # 6. Ultra-Compact Footer: Small Version Number & Live Code Reloader Status
-        footer_layout = QHBoxLayout()
-        footer_layout.setContentsMargins(4, 2, 4, 0)
+        # Compact Editorial Footer (preserves version_label + reloader_meta_label contract)
+        footer_bar = QFrame()
+        footer_bar.setObjectName("FooterBar")
+        footer_layout = QHBoxLayout(footer_bar)
+        footer_layout.setContentsMargins(18, 5, 18, 6)
         footer_layout.setSpacing(10)
 
         self.version_label = QLabel()
@@ -1614,43 +1618,155 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         footer_layout.addStretch()
 
         self.reloader_meta_label = QLabel("WATCHDOG ACTIVE")
-        self.reloader_meta_label.setFont(QFont("Segoe UI", 8))
-        self.reloader_meta_label.setStyleSheet("color: #52525b;")
-        self.reloader_meta_label.setToolTip("Live source code observer powered by watchdog. Any saved modifications to .py or .html files validate AST syntax and automatically hot-reload Project Libra.")
+        self.reloader_meta_label.setProperty("role", "muted")
+        self.reloader_meta_label.setToolTip(
+            "Live source code observer powered by watchdog. Saved edits validate AST syntax and hot-reload Libra."
+        )
         footer_layout.addWidget(self.reloader_meta_label)
 
-        main_layout.addLayout(footer_layout)
+        right_col.addWidget(footer_bar)
+        shell_layout.addLayout(right_col, stretch=1)
 
         self.update_version_display()
 
-        timer = QTimer(self)
-        timer.timeout.connect(self.update_clock)
-        timer.start(1000)
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self.update_clock)
+        self._clock_timer.start(1000)
         self.update_clock()
 
-    def update_version_display(self, status_override: str = None):
-        if not hasattr(self, "version_label") or self.version_label is None:
+    # ------------------------------------------------------------------
+    # Navigation & Live Theme Switching
+    # ------------------------------------------------------------------
+
+    def switch_view(self, key: str):
+        if key not in self._view_index:
+            return
+        self.view_stack.setCurrentIndex(self._view_index[key])
+        for nav_key, btn in self.nav_buttons.items():
+            btn.setProperty("active", nav_key == key)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if key == "vault":
+            self.memory_vault_view.set_memory(self._get_memory())
+            self.memory_vault_view.refresh_facts()
+        elif key == "web_portal":
+            self.web_portal_view.refresh_all()
+        elif key == "settings":
+            self.settings_view.load_values()
+
+    def toggle_theme(self):
+        new_theme = "light" if self.theme == "dark" else "dark"
+        try:
+            save_local_config_section("desktop_ui", {"theme": new_theme}, merge=True, project_root=PROJECT_ROOT)
+        except Exception:
+            pass
+        self.apply_theme(new_theme)
+
+    def apply_theme(self, theme: str):
+        self.theme = "light" if str(theme or "").lower() == "light" else "dark"
+        self.setStyleSheet(get_shared_qss(self.theme))
+        self.theme_toggle_btn.setText("Switch to Light" if self.theme == "dark" else "Switch to Dark")
+        self.assistant_view.apply_theme(self.theme)
+        self.ubuntu_live_view.apply_theme(self.theme)
+        self.briefing_view.apply_theme(self.theme)
+        self.memory_vault_view.apply_theme(self.theme)
+        self.web_portal_view.apply_theme(self.theme)
+        self.settings_view.apply_theme(self.theme)
+        if self.spotlight_bar is not None and hasattr(self.spotlight_bar, "apply_theme"):
+            self.spotlight_bar.apply_theme(self.theme)
+        self.update_version_display()
+
+    def _on_ubuntu_status_for_rail(self, status: Dict[str, Any]):
+        p = get_palette(self.theme)
+        if status.get("online"):
+            self.rail_ubuntu_status.setText(f"● Ubuntu: {status.get('label') or 'Online'}")
+            self.rail_ubuntu_status.setStyleSheet(f"color: {p['ok']}; padding: 6px 8px; font-size: 11px; font-weight: 600;")
+        elif status.get("configured"):
+            self.rail_ubuntu_status.setText("● Ubuntu: Offline")
+            self.rail_ubuntu_status.setStyleSheet(f"color: {p['danger']}; padding: 6px 8px; font-size: 11px; font-weight: 600;")
+        else:
+            self.rail_ubuntu_status.setText("Ubuntu Node: Setup needed")
+            self.rail_ubuntu_status.setStyleSheet(f"color: {p['text_muted']}; padding: 6px 8px; font-size: 11px;")
+
+    def _speak_text(self, text: str):
+        if self.worker is not None and hasattr(self.worker, "enqueue_speech"):
+            self.worker.enqueue_speech(text)
+
+    def _on_gaming_override_changed(self, mode: str):
+        try:
+            from core.vram_governor import get_vram_governor
+
+            gov = get_vram_governor()
+            if gov and hasattr(gov, "set_manual_override"):
+                gov.set_manual_override(mode)
+        except Exception:
+            pass
+
+    def _on_public_tunnel_toggled(self, enabled: bool):
+        if os.environ.get("LIBRA_TEST_MODE") == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
             return
 
+        def _worker():
+            try:
+                from core.config_manager import load_section
+                from web.server import activate_public_tunnel, stop_public_tunnel
+
+                web_cfg = load_section("web_server", defaults={"port": 8765}, project_root=PROJECT_ROOT)
+                port = int(web_cfg.get("port", 8765))
+                if enabled:
+                    provider, info = activate_public_tunnel(port=port, force_cloudflare=True)
+                    pub_url = str((info or {}).get("public_url") or "").strip()
+                    if self.worker is not None and getattr(self.worker, "web_thread", None) is not None:
+                        self.worker.web_thread.cloudflare_info = info
+                    if pub_url:
+                        self.tunnel_url_signal.emit(pub_url, f"Public tunnel online ({provider}): {pub_url}")
+                    else:
+                        self.tunnel_url_signal.emit(
+                            f"http://127.0.0.1:{port}",
+                            "Could not start public tunnel (check bin/cloudflared.exe or ngrok config).",
+                        )
+                else:
+                    info = stop_public_tunnel()
+                    if self.worker is not None and getattr(self.worker, "web_thread", None) is not None:
+                        self.worker.web_thread.cloudflare_info = info
+                    self.tunnel_url_signal.emit(
+                        f"http://127.0.0.1:{port}",
+                        f"Public tunnel stopped. Web Companion is local-only (127.0.0.1:{port}).",
+                    )
+            except Exception as exc:
+                self.tunnel_url_signal.emit("", f"Tunnel update failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="LibraTunnelToggleThread").start()
+
+    # ------------------------------------------------------------------
+    # Version Display (Contract #6 preserved, Warm Brass & Emerald palette)
+    # ------------------------------------------------------------------
+
+    def update_version_display(self, status_override: Optional[str] = None, reload_count: Optional[int] = None):
+        if reload_count is not None:
+            self.reload_count = int(reload_count)
+        if not hasattr(self, "version_label") or self.version_label is None:
+            return
+        p = get_palette(self.theme)
         full_ver = get_full_version_string(self.reload_count)
 
         if status_override:
             html_text = (
-                f"<span style='color: #64748b; font-weight: bold;'>LIBRA {full_ver}</span> "
-                f"<span style='color: #1e293b;'>|</span> "
-                f"<span style='color: #f59e0b; font-weight: bold;'>● {html.escape(status_override)}</span>"
+                f"<span style='color: {p['text_muted']}; font-weight: bold;'>LIBRA {full_ver}</span> "
+                f"<span style='color: {p['text_dim']};'>|</span> "
+                f"<span style='color: {p['warn']}; font-weight: bold;'>● {html.escape(status_override)}</span>"
             )
             tooltip = f"Project Libra {full_ver}\nStatus: {status_override}"
         elif self.reload_count > 0:
             src = f" from {self.reloaded_from}" if self.reloaded_from else ""
             t_str = f" at {self.reloaded_at}" if self.reloaded_at else ""
             html_text = (
-                f"<span style='color: #00ffcc; font-weight: bold;'>LIBRA {full_ver}</span> "
-                f"<span style='color: #1e293b;'>|</span> "
-                f"<span style='color: #10b981;'>● RELOADED</span> "
-                f"<span style='color: #94a3b8;'>[{t_str.strip()}{src}]</span> "
-                f"<span style='color: #1e293b;'>|</span> "
-                f"<span style='color: #38bdf8;'>HOT-RELOAD: SYNCD</span>"
+                f"<span style='color: {p['accent']}; font-weight: bold;'>LIBRA {full_ver}</span> "
+                f"<span style='color: {p['text_dim']};'>|</span> "
+                f"<span style='color: {p['ok']};'>● RELOADED</span> "
+                f"<span style='color: {p['text_muted']};'>[{t_str.strip()}{src}]</span> "
+                f"<span style='color: {p['text_dim']};'>|</span> "
+                f"<span style='color: {p['accent']};'>HOT-RELOAD: SYNCD</span>"
             )
             tooltip = (
                 f"Project Libra {full_ver}\n"
@@ -1661,19 +1777,19 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             )
         else:
             html_text = (
-                f"<span style='color: #00ffcc; font-weight: bold;'>LIBRA {full_ver}</span> "
-                f"<span style='color: #1e293b;'>|</span> "
-                f"<span style='color: #10b981;'>● LIVE RELOAD ACTIVE</span> "
-                f"<span style='color: #64748b;'>[READY]</span>"
+                f"<span style='color: {p['accent']}; font-weight: bold;'>LIBRA {full_ver}</span> "
+                f"<span style='color: {p['text_dim']};'>|</span> "
+                f"<span style='color: {p['ok']};'>● LIVE RELOAD ACTIVE</span> "
+                f"<span style='color: {p['text_muted']};'>[READY]</span>"
             )
-            tooltip = (
-                f"Project Libra {full_ver}\n"
-                f"Initial Process Launch\n"
-                f"Live Code Reloader: Active"
-            )
+            tooltip = f"Project Libra {full_ver}\nInitial Process Launch\nLive Code Reloader: Active"
 
         self.version_label.setText(html_text)
         self.version_label.setToolTip(tooltip)
+
+    # ------------------------------------------------------------------
+    # Input, Mute & File Ingestion (F13: async interactive + sync test compat)
+    # ------------------------------------------------------------------
 
     def submit_typed_text(self):
         text = self.input_box.text().strip()
@@ -1681,7 +1797,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             return
         self.input_box.clear()
         self.subtitle_label.setText(f"USER: {text}")
-        if hasattr(self, "worker") and self.worker is not None:
+        if self.worker is not None:
             self.worker.submit_text(text)
         else:
             self.append_log("USER", text)
@@ -1691,15 +1807,15 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             self,
             "Attach Document for Security Scan & Q&A",
             "",
-            "Documents & Code (*.pdf *.docx *.txt *.py *.md *.json *.csv *.log);;All Files (*.*)"
+            "Documents & Code (*.pdf *.docx *.txt *.py *.md *.json *.csv *.log);;All Files (*.*)",
         )
         if file_path:
-            self.handle_file_ingestion(file_path)
+            self.handle_file_ingestion(file_path, async_scan=True)
 
     def toggle_mute(self, checked: bool):
-        if hasattr(self, "worker") and self.worker is not None:
-            self.worker.mute_tts = checked
-        self.mute_btn.setText("🔇 MUTED" if checked else "🔊 AUDIO")
+        if self.worker is not None:
+            self.worker.mute_tts = bool(checked)
+        self.mute_btn.setText("MUTED" if checked else "Audio On")
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -1710,160 +1826,86 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         if urls:
             file_path = urls[0].toLocalFile()
             if file_path and os.path.exists(file_path):
-                self.handle_file_ingestion(file_path)
+                self.handle_file_ingestion(file_path, async_scan=True)
 
-    def handle_file_ingestion(self, file_path: str):
+    def handle_file_ingestion(self, file_path: str, *, async_scan: bool = False):
+        """
+        Scans and attaches a local document.
+        - `async_scan=False` (default): synchronous execution preserving unit test contracts.
+        - `async_scan=True`: runs SecurityScanner on a background thread (used by UI drop/dialog).
+        """
+        filename = os.path.basename(file_path)
+        self.append_log("SYSTEM", f"Security scanning attached file: {filename}...")
+
+        if async_scan:
+            def _scan_worker():
+                try:
+                    res = self.security_scanner.scan_path(file_path, dry_run=False)
+                except Exception as exc:
+                    res = {"status": "error", "error": str(exc)}
+                self.file_scan_ready.emit(file_path, res)
+
+            threading.Thread(target=_scan_worker, daemon=True, name="FileSecurityScan").start()
+            return
+
         try:
-            filename = os.path.basename(file_path)
-            self.append_log("SYSTEM", f"Security scanning dropped file: {filename}...")
-
             scan_res = self.security_scanner.scan_path(file_path, dry_run=False)
-            status = scan_res.get("status")
-
-            if status == "clean":
-                self.attached_file_path = file_path
-                if hasattr(self, "worker") and self.worker is not None:
-                    self.worker.attached_file_path = file_path
-                    if hasattr(self.worker, "llm") and self.worker.llm is not None:
-                        self.worker.llm.attached_file_path = file_path
-                sha = scan_res.get("sha256")
-                sha_disp = f" (SHA-256: {sha[:10]}...)" if sha else ""
-                msg = f"Scanned {filename}{sha_disp} — no threats found. Ready for questions about this file."
-                self.append_log("SECURITY", msg)
-                self.subtitle_label.setText(f"FILE ATTACHED: {filename}")
-            else:
-                primary_issue = scan_res.get("issues", ["Threat detected"])[0] if scan_res.get("issues") else "Threat detected"
-                warn_msg = f"Security Alert: Ingestion blocked for {filename} ({primary_issue})."
-                self.append_log("SECURITY", warn_msg)
-                self.subtitle_label.setText(f"SECURITY BLOCKED: {filename}")
+            self._apply_file_scan_result(file_path, scan_res)
         except Exception as ingest_err:
             self.append_log("ERROR", f"File Ingestion Failure: {ingest_err}")
 
+    def _apply_file_scan_result(self, file_path: str, scan_res: Dict[str, Any]):
+        filename = os.path.basename(file_path)
+        if scan_res.get("error"):
+            self.append_log("ERROR", f"File Ingestion Failure: {scan_res['error']}")
+            return
+        if scan_res.get("status") == "clean":
+            self.attached_file_path = file_path
+            if self.worker is not None:
+                self.worker.attached_file_path = file_path
+                if getattr(self.worker, "llm", None) is not None:
+                    self.worker.llm.attached_file_path = file_path
+            sha = scan_res.get("sha256")
+            sha_disp = f" (SHA-256: {sha[:10]}...)" if sha else ""
+            msg = f"Scanned {filename}{sha_disp} — no threats found. Ready for questions about this file."
+            self.append_log("SECURITY", msg)
+            self.subtitle_label.setText(f"FILE ATTACHED: {filename}")
+        else:
+            issues = scan_res.get("issues") or ["Threat detected"]
+            warn_msg = f"Security Alert: Ingestion blocked for {filename} ({issues[0]})."
+            self.append_log("SECURITY", warn_msg)
+            self.subtitle_label.setText(f"SECURITY BLOCKED: {filename}")
+
+    # ------------------------------------------------------------------
+    # Telemetry, Orb & Log Bridges
+    # ------------------------------------------------------------------
+
     def update_clock(self):
-        self.clock_label.setText(time.strftime("%H:%M:%S // %Y-%m-%d"))
+        self.clock_label.setText(time.strftime("%H:%M:%S · %Y-%m-%d"))
 
     def update_telemetry(self, key: str, val: str):
         if key in self.telemetry_labels:
             self.telemetry_labels[key].setText(val)
         if "LATENCY" in key:
-            self.stat_box.setText(f"INFERENCE: {val} | VRAM: ACTIVE")
+            self.stat_box.setText(f"● Inference: {val}")
 
     def set_vis_state(self, active: bool):
-        self.visualizer.set_active(active)
-        js_cmd = f"if (window.setSpeechActive) {{ window.setSpeechActive({str(active).lower()}); }}"
-        self.orb_view.page().runJavaScript(js_cmd)
+        self.assistant_view.set_speech_active(active)
 
     def on_mic_level(self, level: float):
-        js_cmd = f"if (window.setMicAmplitude) {{ window.setMicAmplitude({level:.3f}); }}"
-        self.orb_view.page().runJavaScript(js_cmd)
+        self.assistant_view.set_mic_level(level)
 
     def update_hud_card(self, card_type: str, payload_json: str):
-        safe_type = json.dumps(card_type)
-        safe_payload = json.dumps(payload_json)
-        js_cmd = f"if (window.updateHUDCard) {{ window.updateHUDCard({safe_type}, {safe_payload}); }}"
-        self.orb_view.page().runJavaScript(js_cmd)
+        self.assistant_view.update_hud_card(card_type, payload_json)
 
     def set_orb_state(self, mode: str):
-        safe_mode = json.dumps(mode)
-        js_cmd = f"if (window.setOrbState) {{ window.setOrbState({safe_mode}); }}"
-        self.orb_view.page().runJavaScript(js_cmd)
+        self.assistant_view.set_orb_state(mode)
 
     def update_status(self, text: str):
-        self.status_banner.setText(text)
-        upper = text.upper()
-        if "SPEAKING" in upper:
-            theme = STATUS_THEMES.get("SPEAKING")
-        elif "RECORDING" in upper or "FOLLOW-UP" in upper or "LISTENING" in upper:
-            theme = STATUS_THEMES.get("LISTENING")
-        elif "PROCESSING" in upper or "TRANSCRIBING" in upper or "THINKING" in upper:
-            theme = STATUS_THEMES.get("THINKING")
-        else:
-            theme = STATUS_THEMES.get("IDLE")
-        
-        self.status_banner.setStyleSheet(f"""
-            background: {theme['bg']};
-            color: {theme['color']};
-            border: 1px solid {theme['border']};
-            border-radius: 8px;
-            padding: 9px;
-            font-weight: 600;
-        """)
+        self.assistant_view.update_status_banner(text)
 
     def append_log(self, sender: str, msg: str):
-        safe_msg = html.escape(str(msg))
-        if sender == "LIBRA":
-            color = "#00ffcc"
-            bg = "#080d19"
-            self.subtitle_label.setText(f"LIBRA: {msg[:120]}...")
-        elif sender == "USER":
-            color = "#38bdf8"
-            bg = "#080d19"
-            self.subtitle_label.setText(f"USER: {msg}")
-        elif sender == "STEP":
-            try:
-                st = json.loads(msg) if isinstance(msg, str) and msg.startswith("{") else {}
-            except Exception:
-                st = {}
-            step_i = st.get("step", 1)
-            action = str(st.get("action", "act")).upper()
-            thought = st.get("thought", msg)
-            status = st.get("status", "completed")
-            badge_color = "#38bdf8" if action == "CLICK" else ("#a855f7" if action == "TYPE" else ("#ec4899" if action == "PRESS" else "#10b981"))
-            if status == "corrected":
-                badge_color = "#f59e0b"
-
-            html_step = f"""
-            <div style='margin-bottom: 6px; padding: 6px 10px; background: #0b1120; border-left: 3px solid {badge_color}; border-radius: 4px;'>
-                <span style='color: {badge_color}; font-weight: bold; font-size: 11px;'>[STEP {step_i}: {action}]</span>
-                <span style='color: #f1f5f9; font-size: 12px; margin-left: 6px;'>{html.escape(thought)}</span>
-            </div>
-            """
-            self.terminal.append(html_step)
-            self.terminal.verticalScrollBar().setValue(self.terminal.verticalScrollBar().maximum())
-            self.subtitle_label.setText(f"LIBRA [STEP {step_i}]: {thought[:100]}")
-            return
-        elif sender == "THOUGHT_STEP":
-            try:
-                st = json.loads(msg) if isinstance(msg, str) and msg.startswith("{") else {}
-            except Exception:
-                st = {}
-            title = st.get("title", "THOUGHT")
-            detail = st.get("detail", msg)
-            status = st.get("status", "completed")
-            border_c = "#f59e0b" if status == "corrected" else "#a855f7"
-
-            html_thought = f"""
-            <div style='margin-bottom: 6px; padding: 6px 10px; background: #0e0a1e; border-left: 3px solid {border_c}; border-radius: 4px;'>
-                <span style='color: {border_c}; font-weight: bold; font-size: 11px;'>🧠 {html.escape(title)}</span>
-                <span style='color: #e2e8f0; font-size: 12px; margin-left: 6px;'>{html.escape(detail)}</span>
-            </div>
-            """
-            self.terminal.append(html_thought)
-            self.terminal.verticalScrollBar().setValue(self.terminal.verticalScrollBar().maximum())
-            return
-        elif sender == "THOUGHT":
-            color = "#a855f7"
-            bg = "#0f091d"
-        elif sender == "SECURITY":
-            color = "#f43f5e"
-            bg = "#1f0a10"
-            self.subtitle_label.setText(f"SECURITY ALERT: {msg[:120]}")
-        elif sender == "ERROR":
-            color = "#ef4444"
-            bg = "#25080c"
-            self.subtitle_label.setText(f"SYSTEM FAULT: {msg[:120]}")
-        else:
-            color = "#fbbf24"
-            bg = "#080d19"
-
-        html_entry = f"""
-        <div style='margin-bottom: 8px; padding: 6px 10px; background: {bg}; border-left: 3px solid {color}; border-radius: 4px;'>
-            <span style='color: {color}; font-weight: bold;'>[{sender}]:</span> 
-            <span style='color: #f8fafc; font-size: 13px;'>{safe_msg}</span>
-        </div>
-        """
-        self.terminal.append(html_entry)
-        self.terminal.verticalScrollBar().setValue(self.terminal.verticalScrollBar().maximum())
+        self.assistant_view.append_message(sender, msg)
 
     def init_worker(self):
         self.worker = VoiceAssistantWorker(raw_chime_pcm=self.raw_chime_pcm)
@@ -1878,7 +1920,13 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         self.worker.notification_signal.connect(self.show_notification)
         self.worker.game_state_changed.connect(self._on_game_state_changed)
         self.worker.ui_visibility_signal.connect(self._handle_ui_visibility)
+        self.worker.web_url_ready.connect(self.web_portal_view.set_public_url)
+        self.worker.llm_ready.connect(self._on_worker_llm_ready)
         self.worker.start()
+
+    def _on_worker_llm_ready(self):
+        self.remote_controller.attach_llm_provider(self._get_llm)
+        self.memory_vault_view.set_memory(self._get_memory())
 
     def _handle_ui_visibility(self, action: str):
         if action == "show":
@@ -1888,15 +1936,20 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         elif action == "toggle":
             self.toggle_interface()
 
+    # ------------------------------------------------------------------
+    # Tray Icon (Obsidian & Warm Brass — zero neon cyan/purple)
+    # ------------------------------------------------------------------
+
     def _create_default_tray_icon(self) -> QIcon:
-        icon_path = os.path.join(PROJECT_ROOT, "assets", "icon.png")
-        if os.path.exists(icon_path):
-            try:
-                icon = QIcon(icon_path)
-                if not icon.isNull():
-                    return icon
-            except Exception:
-                pass
+        for rel in (os.path.join("web", "static", "icon.png"), os.path.join("assets", "icon.png")):
+            icon_path = os.path.join(PROJECT_ROOT, rel)
+            if os.path.exists(icon_path):
+                try:
+                    icon = QIcon(icon_path)
+                    if not icon.isNull():
+                        return icon
+                except Exception:
+                    pass
 
         size = 64
         pixmap = QPixmap(size, size)
@@ -1904,52 +1957,40 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Outer cyber ring (Neon Cyan)
-        pen = QPen(QColor(0, 229, 255, 230))
-        pen.setWidth(4)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
+        grad = QRadialGradient(size / 2, size / 2, size / 2)
+        grad.setColorAt(0.0, QColor("#2e2925"))
+        grad.setColorAt(1.0, QColor("#141210"))
+        painter.setBrush(QBrush(grad))
+        painter.setPen(QPen(QColor("#e1a347"), 3))
         painter.drawEllipse(4, 4, size - 8, size - 8)
 
-        # Glowing purple/cyan radial gradient core
-        grad = QRadialGradient(size / 2, size / 2, size / 2 - 8)
-        grad.setColorAt(0.0, QColor(0, 255, 204, 255))
-        grad.setColorAt(0.6, QColor(138, 43, 226, 220))
-        grad.setColorAt(1.0, QColor(15, 23, 42, 200))
-        painter.setBrush(QBrush(grad))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(8, 8, size - 16, size - 16)
-
+        painter.setPen(QColor("#e1a347"))
+        painter.setFont(QFont("Georgia", 28, QFont.Weight.Bold))
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "L")
         painter.end()
-
-        try:
-            os.makedirs(os.path.join(PROJECT_ROOT, "assets"), exist_ok=True)
-            pixmap.save(icon_path, "PNG")
-        except Exception:
-            pass
-
         return QIcon(pixmap)
 
     def open_memory_vault(self):
-        if self.memory_vault_dialog is None:
-            self.memory_vault_dialog = MemoryVaultWidget(parent=self)
-        self.memory_vault_dialog.show()
-        self.memory_vault_dialog.raise_()
-        self.memory_vault_dialog.activateWindow()
+        """Switches to embedded Memory Vault tab (or opens standalone dialog if requested)."""
+        self.switch_view("vault")
 
     def init_tray_icon(self):
         icon = self._create_default_tray_icon()
         self.setWindowIcon(icon)
         self.tray_icon = QSystemTrayIcon(self)
         self.tray_icon.setIcon(icon)
-        self.tray_icon.setToolTip("Libra")
+        self.tray_icon.setToolTip("Project Libra")
 
         tray_menu = QMenu()
-        show_action = QAction("Show Interface", self)
+        show_action = QAction("Show Workstation", self)
         show_action.triggered.connect(self.show_interface)
         tray_menu.addAction(show_action)
 
-        hide_action = QAction("Hide Interface", self)
+        ubuntu_action = QAction("Open Ubuntu Live", self)
+        ubuntu_action.triggered.connect(lambda: (self.show_interface(), self.switch_view("ubuntu_live")))
+        tray_menu.addAction(ubuntu_action)
+
+        hide_action = QAction("Hide to Tray", self)
         hide_action.triggered.connect(self.hide_interface)
         tray_menu.addAction(hide_action)
 
@@ -1973,8 +2014,8 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             screen = QApplication.primaryScreen()
             if screen:
                 geo = screen.availableGeometry()
-                w = self.width() if self.width() > 100 else 1180
-                h = self.height() if self.height() > 100 else 780
+                w = self.width() if self.width() > 100 else 1280
+                h = self.height() if self.height() > 100 else 820
                 x = max(geo.x(), geo.x() + (geo.width() - w) // 2)
                 y = max(geo.y(), geo.y() + (geo.height() - h) // 2)
                 self.move(x, y)
@@ -1982,9 +2023,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             pass
 
     def show_interface(self):
-        # 1. Center on screen if not positioned or offscreen
         self.center_on_screen()
-        # 2. Qt level restore & activate
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
         self.show()
@@ -1992,42 +2031,26 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-        # 2. Force Windows 11 DWM to present the window front and center
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            hwnd = int(self.winId())
-
-            # SW_RESTORE = 9
-            user32.ShowWindow(hwnd, 9)
-
-            fg_hwnd = user32.GetForegroundWindow()
-            cur_thread = kernel32.GetCurrentThreadId()
-            fg_thread = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-
-            attached = False
-            if fg_thread and fg_thread != cur_thread:
-                attached = bool(user32.AttachThreadInput(cur_thread, fg_thread, True))
-
+        if sys.platform == "win32":
             try:
-                # Anti-Cheat Safe Mode: Never call user32.keybd_event when bringing window to top
-                user32.BringWindowToTop(hwnd)
-                user32.SetForegroundWindow(hwnd)
-            finally:
-                if attached:
-                    user32.AttachThreadInput(cur_thread, fg_thread, False)
-
-            # Z-order pulse: TOPMOST -> NOTOPMOST forces DWM z-order update
-            HWND_TOPMOST = -1
-            HWND_NOTOPMOST = -2
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_SHOWWINDOW = 0x0040
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-        except Exception:
-            pass
+                u32 = ctypes.windll.user32
+                k32 = ctypes.windll.kernel32
+                hwnd = int(self.winId())
+                u32.ShowWindow(hwnd, 9)
+                fg_hwnd = u32.GetForegroundWindow()
+                cur_thread = k32.GetCurrentThreadId()
+                fg_thread = u32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                attached = False
+                if fg_thread and fg_thread != cur_thread:
+                    attached = bool(u32.AttachThreadInput(cur_thread, fg_thread, True))
+                try:
+                    u32.BringWindowToTop(hwnd)
+                    u32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached:
+                        u32.AttachThreadInput(cur_thread, fg_thread, False)
+            except Exception:
+                pass
 
     def hide_interface(self):
         self.hide()
@@ -2050,81 +2073,54 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         elif action == "hide_ui" or "hide_ui" in actions:
             self.hide_interface()
 
+    # ------------------------------------------------------------------
+    # Live Code Reloader (F13: Strictly Qt-Thread-Safe via Signals!)
+    # ------------------------------------------------------------------
+
     def init_code_reloader(self):
         try:
             self.code_reloader = CodeReloader(
                 PROJECT_ROOT,
                 reload_callback=self._on_code_changed,
-                debounce_sec=1.5
+                debounce_sec=1.5,
             )
             self.code_reloader.start()
         except Exception as e:
             print(f"[CodeReloader Init Error]: {e}")
 
     def _on_code_changed(self, filepath: str):
+        """Called from watchdog background thread — ONLY emits thread-safe Qt signals!"""
         filename = os.path.basename(filepath) if filepath else "source code"
-        try:
-            self.update_version_display(status_override=f"RELOADING ({filename})...")
-        except Exception:
-            pass
+        self.code_status_signal.emit(f"RELOADING ({filename})...")
         self.reload_requested.emit(filepath)
 
     def restart_application(self, trigger_file: str = ""):
         filename = os.path.basename(trigger_file) if trigger_file else "source code"
         print(f"[CodeReloader] Restarting Libra due to changes in: {trigger_file}")
+        self.update_version_display(status_override=f"RESTARTING ({filename})...")
+        self.append_log("SYSTEM", f"Auto-refreshing Libra — updated code detected in {filename}.")
 
-        try:
-            self.update_version_display(status_override=f"RESTARTING ({filename})...")
-        except Exception:
-            pass
-
-        # Silent background reload: no disruptive popup notifications or balloon toasts
-        self.append_log("SYSTEM", f"Auto-refreshing Libra in background - Updated code detected in {filename}.")
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
 
         was_visible = self.isVisible()
-
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker.wait(1000)
-
-        if self.code_reloader is not None:
-            self.code_reloader.stop()
-
-        if hasattr(self, "ipc_server") and self.ipc_server:
-            try:
-                self.ipc_server.close()
-            except Exception:
-                pass
-        try:
-            from PyQt6.QtNetwork import QLocalServer
-            QLocalServer.removeServer("libra_instance_ipc")
-        except Exception:
-            pass
-
-        global _libra_mutex_handle
-        if _libra_mutex_handle:
-            try:
-                import ctypes
-                ctypes.windll.kernel32.CloseHandle(_libra_mutex_handle)
-                _libra_mutex_handle = None
-            except Exception:
-                pass
-
-        if self.tray_icon:
-            self.tray_icon.hide()
+        self._teardown_subsystems()
 
         new_count = self.reload_count + 1
         t_str = time.strftime("%H:%M:%S")
-
         state_path = os.path.join(PROJECT_ROOT, "logs", "reloader_state.json")
         try:
             with open(state_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "reload_count": new_count,
-                    "last_trigger_file": filename,
-                    "last_reload_time": t_str,
-                    "timestamp": time.time()
-                }, f, indent=2)
+                json.dump(
+                    {
+                        "reload_count": new_count,
+                        "last_trigger_file": filename,
+                        "last_reload_time": t_str,
+                        "timestamp": time.time(),
+                    },
+                    f,
+                    indent=2,
+                )
         except Exception:
             pass
 
@@ -2133,43 +2129,58 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             python_exe = sys.executable
         main_script = os.path.join(PROJECT_ROOT, "ui", "gui.py")
         cmd = [python_exe, main_script]
-
         for arg in sys.argv[1:]:
             if arg != "--hidden" and not arg.startswith("--reload-") and not arg.startswith("--reloaded-"):
                 cmd.append(arg)
-
         if not was_visible:
             cmd.append("--hidden")
-
         cmd.extend([
             f"--reload-count={new_count}",
             f"--reloaded-from={filename}",
-            f"--reloaded-at={t_str}"
+            f"--reloaded-at={t_str}",
         ])
 
-        CREATE_NEW_PROCESS_GROUP = 0x00000200
-        subprocess.Popen(
-            cmd,
-            cwd=PROJECT_ROOT,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NEW_PROCESS_GROUP,
-            close_fds=True
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": PROJECT_ROOT,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = 0x00000200
+        subprocess.Popen(cmd, **popen_kwargs)
 
         QApplication.quit()
         os._exit(0)
 
-    def _quit_application(self):
+    def _teardown_subsystems(self):
+        """Complete teardown of all background threads, timers, hotkeys, and IPC."""
+        if getattr(self, "remote_controller", None) is not None:
+            try:
+                self.remote_controller.stop()
+            except Exception:
+                pass
+        if getattr(self, "main_hotkey_thread", None) is not None:
+            try:
+                self.main_hotkey_thread.stop()
+            except Exception:
+                pass
+            self.main_hotkey_thread = None
         if self.code_reloader is not None:
-            self.code_reloader.stop()
+            try:
+                self.code_reloader.stop()
+            except Exception:
+                pass
+            self.code_reloader = None
         if getattr(self, "spotlight_bar", None) is not None:
             try:
                 if hasattr(self.spotlight_bar, "cleanup"):
                     self.spotlight_bar.cleanup()
                 elif hasattr(self.spotlight_bar, "hotkey_thread") and self.spotlight_bar.hotkey_thread:
                     self.spotlight_bar.hotkey_thread.stop()
+                if hasattr(self.spotlight_bar, "close"):
+                    self.spotlight_bar.close()
             except Exception:
                 pass
         if getattr(self, "dictation_controller", None) is not None:
@@ -2177,27 +2188,52 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                 self.dictation_controller.stop()
             except Exception:
                 pass
+        if getattr(self, "ipc_server", None) is not None:
+            try:
+                self.ipc_server.close()
+            except Exception:
+                pass
+            try:
+                from PyQt6.QtNetwork import QLocalServer
+
+                QLocalServer.removeServer("libra_instance_ipc")
+            except Exception:
+                pass
+        global _libra_mutex_handle
+        if _libra_mutex_handle and sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.CloseHandle(_libra_mutex_handle)
+                _libra_mutex_handle = None
+            except Exception:
+                pass
         if self.tray_icon:
-            self.tray_icon.hide()
+            try:
+                self.tray_icon.hide()
+            except Exception:
+                pass
         if self.worker is not None:
-            self.worker.stop()
-            self.worker.wait()
+            try:
+                self.worker.stop()
+                self.worker.wait(1500)
+            except Exception:
+                pass
+
+    def _quit_application(self):
+        self._teardown_subsystems()
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             QApplication.quit()
 
     def _on_game_state_changed(self, is_game_active: bool):
         self.anti_cheat_safe_mode = is_game_active
         if is_game_active:
-            print("[Anti-Cheat Safe Mode] Game detected. Pausing global hotkeys to ensure 0 anti-cheat hooks.")
             if self.spotlight_bar and hasattr(self.spotlight_bar, "pause_hotkeys"):
                 self.spotlight_bar.pause_hotkeys()
             if self.dictation_controller and hasattr(self.dictation_controller, "pause"):
                 self.dictation_controller.pause()
         else:
-            print("[Anti-Cheat Safe Mode] Game closed. Restoring global hotkeys [Alt+Space], [Ctrl+Shift+L], [Ctrl+Alt+D].")
             if self.spotlight_bar is None:
                 try:
-                    self.spotlight_bar = SpotlightBar(parent=None)
+                    self.spotlight_bar = SpotlightBar(theme=self.theme, parent=None)
                 except Exception as e:
                     print(f"[SpotlightBar Restore Warning]: {e}")
             elif hasattr(self.spotlight_bar, "resume_hotkeys"):
@@ -2205,7 +2241,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
 
             if self.dictation_controller is None:
                 try:
-                    stt_inst = getattr(self.worker, "stt", None) if hasattr(self, "worker") else None
+                    stt_inst = getattr(self.worker, "stt", None) if self.worker else None
                     self.dictation_controller = get_dictation_controller(stt_engine=stt_inst)
                     self.dictation_controller.start()
                 except Exception as e:
@@ -2214,26 +2250,20 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                 self.dictation_controller.resume()
 
     def closeEvent(self, event):
-        if self.tray_icon and self.tray_icon.isVisible():
+        if self.tray_icon and self.tray_icon.isVisible() and not os.environ.get("PYTEST_CURRENT_TEST"):
             event.ignore()
             self.hide_interface()
         else:
-            if self.code_reloader is not None:
-                self.code_reloader.stop()
-            if self.worker is not None:
-                self.worker.stop()
-                self.worker.wait()
+            self._teardown_subsystems()
             event.accept()
 
 
 if __name__ == "__main__":
-
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
-    # 1. Single Instance Check via Qt Local Socket IPC (bypass on reload-restarts)
     is_reload_restart = any(arg.startswith("--reload-count") for arg in sys.argv)
     if not is_reload_restart:
         socket = QLocalSocket()
@@ -2241,17 +2271,13 @@ if __name__ == "__main__":
         if socket.waitForConnected(800):
             socket.write(b"show\n")
             socket.waitForBytesWritten(1000)
-            has_reply = socket.waitForReadyRead(1000)
-            if has_reply:
+            if socket.waitForReadyRead(1000):
                 reply = bytes(socket.readAll()).decode("utf-8", errors="ignore")
                 if "ok" in reply.lower():
-                    print("[GUI] Existing Libra instance found and activated. Showing window.")
                     socket.disconnectFromServer()
                     sys.exit(0)
-            print("[GUI Warning] Existing socket unresponsive or zombie. Taking over as primary instance.")
             socket.disconnectFromServer()
 
-    # 2. Setup IPC Server to receive 'show' commands from subsequent launches
     ipc_server = QLocalServer()
     ipc_server.removeServer("libra_instance_ipc")
     ipc_server.listen("libra_instance_ipc")
@@ -2281,17 +2307,10 @@ if __name__ == "__main__":
 
     ipc_server.newConnection.connect(handle_incoming_ipc)
 
-    is_reload_restart = any(arg.startswith("--reload-count") for arg in sys.argv)
-    is_hidden_requested = "--hidden" in sys.argv
-
-    if not is_hidden_requested:
-        window.center_on_screen()
+    # Single clean startup presentation (F13: removed 5x repeated focus-hijack timers)
+    if "--hidden" not in sys.argv:
         window.show_interface()
-        # Guarantee window visibility front & center even if Windows 11 desktop is still loading
-        QTimer.singleShot(500, window.show_interface)
-        QTimer.singleShot(1500, window.show_interface)
-        QTimer.singleShot(3500, window.show_interface)
-        QTimer.singleShot(6000, lambda: window.show_interface() if not window.isMinimized() else None)
     else:
         _ = window.winId()
+
     sys.exit(app.exec())

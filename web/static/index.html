@@ -1,1637 +1,583 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>Project Libra // Remote Web Agent</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Libra — Local-First AI Companion</title>
+  <meta name="description" content="Try Libra, a local-first AI companion crafted for thoughtful conversation, research, voice interaction, and document understanding.">
+  <meta name="theme-color" content="#141210">
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="apple-touch-icon" href="/static/icon.png">
   <link rel="manifest" href="/manifest.json">
-  <meta name="theme-color" content="#030708">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <link rel="icon" type="image/png" href="/static/icon.png">
-  <link rel="stylesheet" href="/static/tokens.css?v=2026110502">
-  <link rel="stylesheet" href="/static/style.css?v=2026120501">
-  <link rel="stylesheet" href="/static/prism.css?v=2026110502">
-  <script src="/static/three.min.js"></script>
-  <!-- CRITICAL INLINE MODAL STYLES (IMMUNE TO BROWSER STYLESHEET CACHING) -->
-      <style id="critical-modal-styles">
-    /* ========================================================================
-       REVAMPED CYBERNETIC CRITICAL MODAL STYLES (AUTH & VAULT)
-       ======================================================================== */
-    /* MODAL OVERLAYS */
-    #auth-modal.modal-overlay, #vault-modal.modal-overlay {
-      position: fixed !important;
-      inset: 0 !important;
-      background: rgba(0, 0, 0, 0.8) !important;
-      backdrop-filter: blur(14px) !important;
-      -webkit-backdrop-filter: blur(14px) !important;
-      display: none;
-      align-items: center !important;
-      justify-content: center !important;
-      z-index: 100000 !important;
-      padding: 16px !important;
-      box-sizing: border-box !important;
-    }
-    #auth-modal.modal-overlay.open, #auth-modal.modal-overlay.active,
-    #vault-modal.modal-overlay.open, #vault-modal.modal-overlay.active {
-      display: flex !important;
-    }
 
-    /* SHARED MODAL HEADER & CLOSE BUTTON */
-    .modal-header,
-    .vault-modal-content .modal-header,
-    .auth-modal-clean .auth-modal-top-header {
-      display: flex !important;
-      align-items: center !important;
-      justify-content: space-between !important;
-      width: 100% !important;
-      box-sizing: border-box !important;
-      background: transparent !important;
-    }
-    .vault-modal-content .modal-header {
-      padding: 14px 20px !important;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-    }
-    .auth-modal-clean .auth-modal-top-header {
-      padding-bottom: 12px !important;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-      margin-bottom: 4px !important;
-    }
-    .modal-header-title {
-      display: flex !important;
-      align-items: center !important;
-      gap: 8px !important;
-      min-width: 0 !important;
-    }
-    .modal-close-btn {
-      display: inline-flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      width: 32px !important;
-      height: 32px !important;
-      min-width: 32px !important;
-      min-height: 32px !important;
-      background: rgba(255, 255, 255, 0.06) !important;
-      border: 1px solid rgba(255, 255, 255, 0.12) !important;
-      border-radius: 8px !important;
-      color: #94a3b8 !important;
-      cursor: pointer !important;
-      padding: 0 !important;
-      transition: all 0.15s ease !important;
-      flex-shrink: 0 !important;
-      outline: none !important;
-    }
-    .modal-close-btn:hover {
-      background: rgba(239, 68, 68, 0.2) !important;
-      border-color: rgba(239, 68, 68, 0.45) !important;
-      color: #fca5a5 !important;
-      transform: scale(1.05) !important;
-    }
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 
-    /* AUTH MODAL CONTAINER - RESTRAINED LINEAR STYLE */
-    .auth-modal-clean {
-      max-width: 400px !important;
-      width: 92% !important;
-      padding: 24px !important;
-      background: #11141c !important;
-      border: 1px solid rgba(255, 255, 255, 0.1) !important;
-      border-radius: 12px !important;
-      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.7) !important;
-      display: flex !important;
-      flex-direction: column !important;
-      gap: 16px !important;
-      box-sizing: border-box !important;
-      color: #f8fafc !important;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-    }
-    .auth-modal-clean .auth-modal-top-header {
-      display: flex !important;
-      align-items: center !important;
-      justify-content: space-between !important;
-      padding-bottom: 12px !important;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-      margin-bottom: 0 !important;
-    }
-    .auth-header-title-clean {
-      font-size: 15px !important;
-      font-weight: 600 !important;
-      color: #f8fafc !important;
-      letter-spacing: normal !important;
-    }
-    .auth-clean-header {
-      display: flex !important;
-      flex-direction: column !important;
-      align-items: flex-start !important;
-      text-align: left !important;
-      gap: 6px !important;
-      margin-bottom: 2px !important;
-    }
-    .auth-clean-title {
-      font-size: 20px !important;
-      font-weight: 600 !important;
-      color: #f8fafc !important;
-      margin: 0 !important;
-      letter-spacing: -0.2px !important;
-    }
-    .auth-clean-subtitle {
-      font-size: 13px !important;
-      color: #94a3b8 !important;
-      margin: 0 !important;
-      line-height: 1.5 !important;
-      max-width: 100% !important;
-    }
-    .oauth-buttons-column {
-      display: flex !important;
-      flex-direction: column !important;
-      gap: 8px !important;
-      width: 100% !important;
-      margin-top: 4px !important;
-    }
-
-    /* OAUTH BUTTONS - SECONDARY OUTLINED CARDS */
-    .google-sign-in-clean-btn,
-    .github-sign-in-clean-btn {
-      display: flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      gap: 10px !important;
-      width: 100% !important;
-      height: 42px !important;
-      min-height: 42px !important;
-      background: #171b26 !important;
-      color: #f8fafc !important;
-      font-size: 13.5px !important;
-      font-weight: 500 !important;
-      border-radius: 8px !important;
-      text-decoration: none !important;
-      border: 1px solid rgba(255, 255, 255, 0.12) !important;
-      box-shadow: none !important;
-      cursor: pointer !important;
-      box-sizing: border-box !important;
-      transition: background 0.15s ease, border-color 0.15s ease !important;
-    }
-    .google-sign-in-clean-btn:hover,
-    .github-sign-in-clean-btn:hover {
-      background: #1f2533 !important;
-      border-color: rgba(255, 255, 255, 0.22) !important;
-    }
-    .google-sign-in-clean-btn span,
-    .github-sign-in-clean-btn span {
-      color: #f8fafc !important;
-      font-weight: 500 !important;
-    }
-
-    /* DIVIDER */
-    .auth-divider {
-      display: flex !important;
-      align-items: center !important;
-      gap: 12px !important;
-      width: 100% !important;
-      margin: 6px 0 !important;
-    }
-    .auth-divider-line {
-      flex: 1 !important;
-      height: 1px !important;
-      background: rgba(255, 255, 255, 0.08) !important;
-    }
-    .auth-divider-text {
-      font-size: 12px !important;
-      color: #64748b !important;
-      text-transform: none !important;
-      letter-spacing: normal !important;
-      font-weight: 400 !important;
-      white-space: nowrap !important;
-    }
-
-    /* TOKEN INPUT BOX */
-    .auth-token-box {
-      display: flex !important;
-      flex-direction: column !important;
-      gap: 10px !important;
-      width: 100% !important;
-    }
-    .auth-token-input {
-      display: block !important;
-      width: 100% !important;
-      height: 42px !important;
-      min-height: 42px !important;
-      box-sizing: border-box !important;
-      background: #141722 !important;
-      border: 1px solid rgba(255, 255, 255, 0.12) !important;
-      border-radius: 8px !important;
-      padding: 0 12px !important;
-      color: #f8fafc !important;
-      font-size: 13.5px !important;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-      outline: none !important;
-      overflow: hidden !important;
-      text-overflow: ellipsis !important;
-      white-space: nowrap !important;
-      transition: border-color 0.15s ease !important;
-    }
-    .auth-token-input:focus {
-      border-color: #00d2ff !important;
-      box-shadow: 0 0 0 2px rgba(0, 210, 255, 0.18) !important;
-    }
-    .auth-token-input::placeholder {
-      color: #64748b !important;
-      text-overflow: ellipsis !important;
-    }
-
-    /* BUTTON ACTIONS ROW */
-    .auth-actions-row {
-      display: flex !important;
-      gap: 8px !important;
-      width: 100% !important;
-    }
-    /* PRIMARY BUTTON: SINGLE CYAN ACTION */
-    .auth-btn-primary {
-      flex: 1 !important;
-      height: 42px !important;
-      min-height: 42px !important;
-      display: inline-flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      gap: 6px !important;
-      background: #00d2ff !important;
-      color: #090d16 !important;
-      font-weight: 600 !important;
-      font-size: 13.5px !important;
-      border: none !important;
-      border-radius: 8px !important;
-      cursor: pointer !important;
-      box-shadow: none !important;
-      transition: background 0.15s ease, opacity 0.15s ease !important;
-    }
-    .auth-btn-primary:hover {
-      background: #38bdf8 !important;
-      opacity: 0.95 !important;
-      transform: none !important;
-      box-shadow: none !important;
-    }
-    /* SECONDARY BUTTON: OUTLINED */
-    .auth-btn-secondary {
-      flex: 1 !important;
-      height: 42px !important;
-      min-height: 42px !important;
-      display: inline-flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      gap: 6px !important;
-      background: transparent !important;
-      color: #f1f5f9 !important;
-      font-weight: 500 !important;
-      font-size: 13.5px !important;
-      border: 1px solid rgba(255, 255, 255, 0.14) !important;
-      border-radius: 8px !important;
-      cursor: pointer !important;
-      transition: background 0.15s ease, border-color 0.15s ease !important;
-    }
-    .auth-btn-secondary:hover {
-      background: rgba(255, 255, 255, 0.05) !important;
-      border-color: rgba(255, 255, 255, 0.25) !important;
-      color: #ffffff !important;
-    }
-    @media (max-width: 480px) {
-      .auth-modal-clean {
-        padding: 20px 16px !important;
-        width: 95% !important;
-      }
-      .auth-actions-row {
-        flex-direction: column !important;
-        gap: 8px !important;
-      }
-      .auth-btn-primary,
-      .auth-btn-secondary {
-        width: 100% !important;
-        flex: unset !important;
-      }
-    }
-
-    /* VAULT MODAL CONTAINER - RESTRAINED LINEAR STYLE */
-    .vault-modal-content {
-      max-width: 820px !important;
-      width: 92% !important;
-      max-height: 85vh !important;
-      display: flex !important;
-      flex-direction: column !important;
-      background: #0f121a !important;
-      border: 1px solid rgba(255, 255, 255, 0.1) !important;
-      border-radius: 12px !important;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75) !important;
-      overflow: hidden !important;
-      box-sizing: border-box !important;
-      color: #f8fafc !important;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-    }
-    .vault-header-text {
-      font-size: 16px !important;
-      font-weight: 600 !important;
-      color: #f8fafc !important;
-      letter-spacing: normal !important;
-    }
-    .vault-header-sub {
-      font-size: 12px !important;
-      font-weight: 400 !important;
-      color: #94a3b8 !important;
-      margin-left: 10px !important;
-      background: transparent !important;
-      border: none !important;
-      padding: 0 !important;
-      border-radius: 0 !important;
-      letter-spacing: normal !important;
-    }
-
-    /* VAULT TOOLBAR STRIP */
-    .vault-modal-controls {
-      display: flex !important;
-      gap: 10px !important;
-      align-items: center !important;
-      padding: 12px 18px !important;
-      background: #131722 !important;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-      box-sizing: border-box !important;
-    }
-    .vault-search-wrapper {
-      position: relative !important;
-      flex: 1 !important;
-      display: flex !important;
-      align-items: center !important;
-      min-width: 0 !important;
-    }
-    .vault-search-icon {
-      position: absolute !important;
-      left: 11px !important;
-      color: #64748b !important;
-      pointer-events: none !important;
-    }
-    .vault-search-input {
-      height: 38px !important;
-      width: 100% !important;
-      padding-left: 34px !important;
-      padding-right: 12px !important;
-      background: #0d1017 !important;
-      border: 1px solid rgba(255, 255, 255, 0.12) !important;
-      border-radius: 8px !important;
-      color: #f8fafc !important;
-      font-size: 13px !important;
-      outline: none !important;
-      box-sizing: border-box !important;
-      overflow: hidden !important;
-      text-overflow: ellipsis !important;
-      white-space: nowrap !important;
-      transition: border-color 0.15s ease !important;
-    }
-    .vault-search-input:focus {
-      border-color: #00d2ff !important;
-      box-shadow: 0 0 0 2px rgba(0, 210, 255, 0.18) !important;
-    }
-    .vault-search-input::placeholder {
-      color: #64748b !important;
-      text-overflow: ellipsis !important;
-    }
-    .vault-filter-wrapper {
-      min-width: 140px !important;
-    }
-    .vault-category-select {
-      height: 38px !important;
-      width: 100% !important;
-      padding: 0 10px !important;
-      background: #0d1017 !important;
-      border: 1px solid rgba(255, 255, 255, 0.12) !important;
-      border-radius: 8px !important;
-      color: #f8fafc !important;
-      font-size: 13px !important;
-      outline: none !important;
-      cursor: pointer !important;
-      box-sizing: border-box !important;
-      transition: border-color 0.15s ease !important;
-    }
-    .vault-category-select:focus {
-      border-color: #00d2ff !important;
-    }
-
-    /* VAULT ADD BUTTON: SINGLE PRIMARY CYAN BUTTON */
-    .vault-add-btn {
-      height: 38px !important;
-      min-height: 38px !important;
-      padding: 0 14px !important;
-      display: inline-flex !important;
-      align-items: center !important;
-      gap: 6px !important;
-      background: #00d2ff !important;
-      color: #090d16 !important;
-      font-weight: 600 !important;
-      font-size: 13px !important;
-      border: none !important;
-      border-radius: 8px !important;
-      cursor: pointer !important;
-      white-space: nowrap !important;
-      box-shadow: none !important;
-      transition: background 0.15s ease, opacity 0.15s ease !important;
-    }
-    .vault-add-btn:hover {
-      background: #38bdf8 !important;
-      opacity: 0.95 !important;
-      box-shadow: none !important;
-      transform: none !important;
-    }
-
-    /* VAULT CARDS GRID & CARDS */
-    .vault-cards-grid {
-      padding: 16px 18px !important;
-      overflow-y: auto !important;
-      display: grid !important;
-      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)) !important;
-      gap: 12px !important;
-      max-height: 520px !important;
-      box-sizing: border-box !important;
-    }
-    .vault-card {
-      background: #141824 !important;
-      border: 1px solid rgba(255, 255, 255, 0.08) !important;
-      border-radius: 8px !important;
-      padding: 14px 16px !important;
-      display: flex !important;
-      flex-direction: column !important;
-      gap: 10px !important;
-      box-sizing: border-box !important;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25) !important;
-      transition: border-color 0.15s ease, background 0.15s ease !important;
-    }
-    .vault-card:hover {
-      border-color: rgba(255, 255, 255, 0.18) !important;
-      background: #181d2a !important;
-      transform: none !important;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
-    }
-    .vault-card.pinned {
-      border-color: rgba(245, 158, 11, 0.3) !important;
-      background: #171b26 !important;
-    }
-    .vault-card-header {
-      display: flex !important;
-      align-items: center !important;
-      justify-content: space-between !important;
-      gap: 8px !important;
-    }
-    .vault-card-header-left {
-      display: flex !important;
-      align-items: center !important;
-      gap: 8px !important;
-      min-width: 0 !important;
-      flex: 1 !important;
-    }
-    .vault-card-header-right {
-      display: flex !important;
-      align-items: center !important;
-      gap: 8px !important;
-      flex-shrink: 0 !important;
-    }
-    .vault-pin-btn {
-      width: 26px !important;
-      height: 26px !important;
-      display: inline-flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      background: transparent !important;
-      border: none !important;
-      color: #64748b !important;
-      font-size: 14px !important;
-      cursor: pointer !important;
-      padding: 0 !important;
-      transition: color 0.15s ease !important;
-    }
-    .vault-pin-btn:hover {
-      color: #f59e0b !important;
-    }
-    .vault-pin-btn.pinned {
-      color: #f59e0b !important;
-    }
-    .vault-card-key {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
-      font-size: 12px !important;
-      font-weight: 500 !important;
-      color: #94a3b8 !important;
-      background: rgba(255, 255, 255, 0.04) !important;
-      border: 1px solid rgba(255, 255, 255, 0.08) !important;
-      padding: 2px 7px !important;
-      border-radius: 4px !important;
-      max-width: 220px !important;
-      overflow: hidden !important;
-      text-overflow: ellipsis !important;
-      white-space: nowrap !important;
-    }
-    .vault-category-badge {
-      font-size: 11px !important;
-      font-weight: 500 !important;
-      color: #cbd5e1 !important;
-      background: rgba(255, 255, 255, 0.06) !important;
-      border: 1px solid rgba(255, 255, 255, 0.1) !important;
-      padding: 2px 8px !important;
-      border-radius: 4px !important;
-      letter-spacing: normal !important;
-      text-transform: none !important;
-    }
-    .vault-card-time {
-      font-size: 11px !important;
-      color: #64748b !important;
-    }
-    .vault-delete-btn {
-      width: 24px !important;
-      height: 24px !important;
-      display: inline-flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      background: transparent !important;
-      border: none !important;
-      color: #64748b !important;
-      cursor: pointer !important;
-      font-size: 12px !important;
-      padding: 0 !important;
-      transition: color 0.15s ease !important;
-    }
-    .vault-delete-btn:hover {
-      color: #ef4444 !important;
-    }
-    .vault-card-body {
-      background: rgba(0, 0, 0, 0.25) !important;
-      border: 1px solid rgba(255, 255, 255, 0.05) !important;
-      border-radius: 6px !important;
-      padding: 10px 12px !important;
-      font-size: 13.5px !important;
-      line-height: 1.5 !important;
-      color: #f1f5f9 !important;
-      word-break: break-word !important;
-    }
-
-    @media (max-width: 640px) {
-      .vault-modal-content {
-        width: 95% !important;
-        max-height: 90vh !important;
-      }
-      .vault-modal-controls {
-        flex-direction: column !important;
-        align-items: stretch !important;
-        gap: 8px !important;
-        padding: 12px 14px !important;
-      }
-      .vault-filter-wrapper {
-        min-width: unset !important;
-        width: 100% !important;
-      }
-      .vault-add-btn {
-        width: 100% !important;
-        justify-content: center !important;
-      }
-      .vault-cards-grid {
-        grid-template-columns: 1fr !important;
-        padding: 12px 14px !important;
-      }
-      .vault-card-key {
-        max-width: 160px !important;
-      }
-      .vault-card-time {
-        display: none !important;
-      }
-    }
-  </style>
+  <link rel="stylesheet" href="/static/tokens.css">
+  <link rel="stylesheet" href="/static/prism.css">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <div id="app-layout">
-    <!-- BACKDROP SCRIM FOR MOBILE DRAWER -->
-    <div id="drawer-backdrop"></div>
+  <div id="app-shell" class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
 
-    <!-- GEMINI-STYLE LEFT DRAWER (SIDEBAR) -->
-    <aside id="drawer">
-      <div class="drawer-header">
-        <div class="drawer-branding">
-          <span class="brand-title">Libra</span>
-          <button id="close-drawer-btn" class="close-drawer-btn" title="Close Drawer">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="18" y1="6" x2="6" y2="18"/>
-              <line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </button>
-        </div>
-        <button id="new-chat-btn" class="new-chat-btn">
-          <div class="new-chat-left">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-            <span>New chat</span>
+    <!-- Left Navigation Rail (#drawer contract preserved) -->
+    <aside id="drawer" class="sidebar" aria-label="Conversations and navigation">
+      <div class="rail-header">
+        <div class="brand-lockup">
+          <img src="/static/icon.png" alt="Libra emblem" class="brand-mark" width="30" height="30">
+          <div class="brand-text">
+            <span class="brand-name">Libra</span>
+            <span id="brand-role-sub" class="brand-sub">Web Companion</span>
           </div>
-          <span class="kbd-hint">Ctrl K</span>
+        </div>
+        <button id="drawer-close-btn" class="icon-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
         </button>
       </div>
 
-      <!-- SESSION THREAD LIST -->
-      <div id="session-list" class="session-list-section">
-        <!-- Injected dynamically by app.js -->
+      <div class="rail-new-wrap">
+        <button id="new-chat-btn" class="btn-new-chat" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>New conversation</span>
+        </button>
       </div>
 
-      <!-- HOST QUICK WORKSPACE TOOLS (ORGANIZED IN DRAWER) -->
-      <div id="drawer-host-tools" class="drawer-host-tools host-only-btn" style="display: none;">
-        <div class="drawer-section-title">⚡ HOST CONTROL DECK</div>
-        <div class="drawer-tools-grid">
-          <button id="briefing-nav-btn" class="drawer-tool-btn" title="Daily Tactical Briefing">
-            <span>⚡ Daily Briefing</span>
-          </button>
-          <button id="vault-nav-btn" class="drawer-tool-btn" title="Memory Vault (Obsidian Sync)">
-            <span>🧠 Core Memory</span>
-          </button>
-          <button id="airdrop-nav-btn" class="drawer-tool-btn" title="AirDrop Bridge (Phone <-> PC)">
-            <span>✈ AirDrop Bridge</span>
-          </button>
-          <button id="game-shield-btn" class="drawer-tool-btn" title="Live Gaming & Audio Shield Control">
-            <span>🎮 Gaming Shield</span>
-          </button>
-          <button id="ubuntu-watch-drawer-btn" class="drawer-tool-btn" title="Watch Remote Ubuntu Executor Desktop Live (noVNC)">
-            <span>🖥️ Ubuntu Live View</span>
-          </button>
-          <button id="cmd-palette-btn" class="drawer-tool-btn" title="Command Palette (Ctrl + K)">
-            <span>⌘ Command Palette</span>
-          </button>
-          <button id="invite-nav-btn" class="drawer-tool-btn" title="Guest Invites & Public Access Tunnel">
-            <span>🔑 Guest Invites</span>
-          </button>
-          <button id="users-nav-btn" class="drawer-tool-btn" title="User Management & Role Permissions">
-            <span>👥 User Permissions</span>
-          </button>
-          <button id="desktop-gui-drawer-btn" class="drawer-tool-btn host-only-btn" title="Bring up Project Libra Desktop GUI on Monitor" style="display: none;">
-            <span>🖥️ Show Desktop GUI</span>
-          </button>
-          <button id="drawer-token-telemetry-btn" class="drawer-tool-btn" title="GPU Token Telemetry & Context Stats">
-            <span>📊 GPU Telemetry</span>
-          </button>
-        </div>
-      </div>
+      <div class="rail-section-label">Recent threads</div>
+      <nav id="session-list" class="session-list" aria-label="Conversation history">
+        <div class="session-empty">Start a conversation to build your thread history.</div>
+      </nav>
 
-      <div class="drawer-footer">
-        <div class="user-profile-badge" id="user-profile-badge">
-          <div class="user-avatar-circle" id="user-avatar-initial">U</div>
-          <div class="user-meta-block">
-            <span class="user-email-text" id="user-email-text">Guest User</span>
-            <span class="user-role-label" id="user-role-label">Guest</span>
-          </div>
-          <button id="manage-users-drawer-btn" class="manage-users-icon-btn host-only-btn" title="User Management (Host Only)" style="display: none;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
-              <circle cx="9" cy="7" r="4"></circle>
-              <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
-              <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
-            </svg>
-          </button>
-          <button id="sign-out-btn" class="sign-out-btn" title="Sign Out">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-              <polyline points="16 17 21 12 16 7"></polyline>
-              <line x1="21" y1="12" x2="9" y2="12"></line>
-            </svg>
-          </button>
-        </div>
-        <div class="drawer-version-row">
-          <span>V10.2.9</span>
-          <span class="scope-pill">REMOTE WEB</span>
-        </div>
-      </div>
-    </aside>
-
-    <!-- MAIN CHAT STAGE -->
-    <div id="main-stage">
-      <!-- TOP HEADER -->
-      <header>
-        <div class="header-left">
-          <button id="drawer-toggle-btn" class="drawer-toggle-btn" title="Toggle Threads">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="3" y1="12" x2="21" y2="12"/>
-              <line x1="3" y1="6" x2="21" y2="6"/>
-              <line x1="3" y1="18" x2="21" y2="18"/>
-            </svg>
-          </button>
-          <button id="header-new-chat-btn" class="header-new-chat-btn" title="Start New Chat">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-            <span>New Chat</span>
-          </button>
-          <span id="active-thread-title" class="active-thread-title">Main Chat</span>
-          <span class="scope-pill">Online</span>
-          <span id="role-badge" class="role-badge guest" title="Access Role (Click to Sign In)" style="cursor: pointer;">Guest</span>
-        </div>
-
-        <div class="header-right">
-          <!-- LIVE UBUNTU EXECUTOR WATCH WINDOW TOGGLE (HOST ONLY) -->
-          <button id="ubuntu-watch-header-btn" class="header-action-btn host-only-btn" title="Open Live Ubuntu Executor Watch Window (noVNC)" style="display: none;">
-            <span id="ubuntu-watch-dot" class="ubuntu-watch-dot"></span>
-            <span>Ubuntu Live</span>
-          </button>
-
-          <!-- BUG REPORT BUTTON (AVAILABLE TO ALL TESTERS & HOST) -->
-          <button id="bug-nav-btn" class="header-action-btn" title="Report a Bug / Host Bug Reports">
-            <span>Report bug</span>
-            <span id="bug-badge" class="nav-counter-badge" style="display: none;">0</span>
-          </button>
-
-          <!-- OPTIONS & SETTINGS BUTTON -->
-          <button id="options-nav-btn" class="header-action-btn" title="System Options, Custom Instructions & Host Tools">
-            <span>Settings</span>
-          </button>
-
-          <!-- HIDDEN TELEMETRY ANCHOR (ACCESSIBLE VIA HOST DRAWER & OPTIONS MODAL) -->
-          <button id="token-hud-btn" class="token-hud-btn host-only-btn" title="View Real-Time GPU Token Telemetry" style="display: none !important;">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-            </svg>
-            <span id="token-hud-text">TOKENS: 0</span>
-          </button>
-
-          <!-- CLIENT-SIDE MUTE / STOP VOICE BUTTON -->
-          <button id="stop-voice-btn" class="stop-voice-btn" title="Stop Voice Playback (Mute Voice)" style="display: none;">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-              <rect x="5" y="5" width="14" height="14" rx="2"></rect>
-            </svg>
-            <span>Stop voice</span>
-          </button>
-
-          <!-- HARDWARE VITALS (HOST ONLY) -->
-          <div class="vitals-pill host-only-btn" id="vitals-container" style="display: none;">
-            <div class="vitals-dot"></div>
-            <span id="vitals-text">RTX 5060 Ti | CONNECTING...</span>
-          </div>
-        </div>
-      </header>
-
-      <!-- 3D AMBIENT ORB DISPLAY (ACTIVE VOICE / THINKING HEADER) -->
-      <section id="orb-section">
-        <canvas id="orb-canvas"></canvas>
-        <div class="orb-status-text" id="orb-status">Ready</div>
+      <!-- Host-Only Workspace Section (hidden cleanly for Friends / Guests) -->
+      <section id="host-workspace-nav" class="rail-workspace" aria-label="Host tools" hidden>
+        <div class="rail-section-label" style="padding: 4px 8px 4px;">Host workspace</div>
+        <button id="nav-briefing-btn" class="rail-nav-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span>Daily Briefing</span>
+        </button>
+        <button id="nav-vault-btn" class="rail-nav-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+          <span>Memory Vault</span>
+        </button>
+        <button id="nav-gaming-btn" class="rail-nav-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Gaming Shield</span>
+          <span id="nav-gaming-state" class="rail-nav-meta">Auto</span>
+        </button>
+        <button id="nav-airdrop-btn" class="rail-nav-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>AirDrop to PC</span>
+        </button>
       </section>
 
-      <!-- CHAT MESSAGE STAGE (CENTERED STREAM) -->
-      <main id="chat-container">
-        <!-- Dynamically populated by switchSession() -->
-      </main>
-
-      <!-- AUDIO ELEMENT FOR KOKORO TTS PLAYBACK -->
-      <audio id="remote-audio" preload="auto"></audio>
-
-      <!-- FLOATING INPUT WRAPPER (GEMINI / CLAUDE / CHATGPT CAPSULE) -->
-      <div id="input-stage-wrapper">
-        <!-- ATTACHMENT PREVIEW TRAY -->
-        <div id="attachment-tray" class="attachment-tray" style="display: none;">
-          <div class="attachment-chip">
-            <div id="attachment-thumb" class="attachment-thumb"></div>
-            <div class="attachment-meta">
-              <span id="attachment-name" class="attachment-name">document.pdf</span>
-              <span id="attachment-status" class="attachment-status">Ready to analyze</span>
-            </div>
-            <button id="remove-attachment-btn" class="remove-attachment-btn" title="Remove attachment">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="18" y1="6" x2="6" y2="18"/>
-                <line x1="6" y1="6" x2="18" y2="18"/>
-              </svg>
+      <!-- Account & Utility Footer (strictly separate buttons, zero nesting) -->
+      <footer class="rail-footer">
+        <div class="account-row">
+          <div id="account-avatar" class="account-avatar" aria-hidden="true">G</div>
+          <div class="account-info">
+            <div id="account-name" class="account-name">Guest</div>
+            <div id="account-role" class="account-role">Not signed in</div>
+          </div>
+          <div class="account-actions">
+            <button id="theme-toggle-btn" class="icon-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
+              <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
             </button>
           </div>
         </div>
-
-                <!-- ANTIGRAVITY-STYLE SLASH COMMAND POPUP MENU -->
-        <div id="slash-command-popover" class="slash-command-popover" style="display: none;">
-          <div class="slash-popover-header">
-            <span>⚡ SLASH COMMANDS &amp; SKILLS</span>
-            <span class="slash-popover-hint">↑↓ Navigate · ↵ Select · Esc Dismiss</span>
-          </div>
-          <div id="slash-command-list" class="slash-command-list">
-            <!-- Populated dynamically by app.js -->
-          </div>
+        <div class="rail-footer-bar">
+          <button id="open-settings-btn" class="rail-footer-btn" type="button">Settings</button>
+          <button id="auth-action-btn" class="rail-footer-btn" type="button">Sign in</button>
         </div>
-        <footer id="input-bar">
-          <input type="file" id="file-input" style="display: none;" accept="image/*,.pdf,.doc,.docx,.txt,.md,.py,.csv,.json">
-          <button id="attach-btn" title="Attach Image or Document">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
+      </footer>
+    </aside>
+
+    <!-- Primary Conversation Stage -->
+    <div class="main-stage">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebar-toggle-btn" class="icon-btn" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
           </button>
-          <button id="mic-btn" title="Voice Input (Tap to Speak)">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-              <line x1="12" y1="19" x2="12" y2="23"/>
-              <line x1="8" y1="23" x2="16" y2="23"/>
-            </svg>
+          <span id="topbar-thread-title" class="topbar-thread-title">New conversation</span>
+        </div>
+
+        <div class="topbar-right">
+          <button id="token-hud-btn" class="token-hud-btn" type="button" title="System & token telemetry" hidden>
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="token-hud-label">0 tok/s</span>
           </button>
-          <input type="text" id="prompt-input" placeholder="Message Libra..." autocomplete="off">
-          <button id="send-btn" title="Send Message">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <line x1="12" y1="19" x2="12" y2="5"/>
-              <polyline points="5 12 12 5 19 12"/>
-            </svg>
+
+          <button id="export-chat-btn" class="icon-btn" type="button" title="Export conversation as Markdown" aria-label="Export conversation">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
-        </footer>
-        <div class="input-disclaimer">Libra can make mistakes. Verify important facts.</div>
-      </div>
 
-      <!-- FLOATING JUMP TO LATEST SCROLL BUTTON -->
-      <button id="scroll-to-bottom-btn" class="scroll-to-bottom-btn" title="Jump to latest message" style="display: none;">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <polyline points="19 12 12 19 5 12"></polyline>
-        </svg>
-        <span>Latest</span>
-      </button>
-    </div>
-  </div>
+          <button id="tts-toggle-btn" class="icon-btn" type="button" title="Toggle spoken replies" aria-label="Toggle voice replies" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          </button>
 
-  <!-- ========================================================================
-       MODAL: TOKEN TELEMETRY HUD BREAKDOWN (PHASE 10)
-       ======================================================================== -->
-  <div id="token-modal" class="modal-overlay">
-    <div class="modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-          </svg>
-          <span>GPU TOKEN TELEMETRY</span>
+          <button id="feedback-open-btn" class="topbar-pill-btn" type="button" title="Send feedback or report an issue">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>Feedback</span>
+            <span id="bug-badge" class="badge-count" hidden>0</span>
+          </button>
         </div>
-        <button id="close-token-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
+      </header>
+
+      <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden>
+        <span id="status-banner-text"></span>
+        <button id="status-banner-close" class="icon-btn" type="button" aria-label="Dismiss notice" style="width:26px;height:26px;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
 
-            <div class="modal-body">
-        <!-- LIVE GPU HARDWARE TELEMETRY BANNER -->
-        <div class="gpu-hardware-banner" id="gpu-hardware-banner">
-          <div class="gpu-banner-header">
-            <div class="gpu-banner-title">
-              <span class="gpu-indicator-dot"></span>
-              <span id="gpu-device-name">NVIDIA GeForce RTX 5060 Ti</span>
-              <span class="gpu-badge-vram">16 GB GDDR7</span>
-            </div>
-            <div class="gpu-live-temp" id="gpu-live-temp">48°C | 9% Load</div>
+      <main id="chat-scroll" class="chat-scroll">
+        <!-- Editorial Empty State with single static H1 -->
+        <section id="empty-state" class="empty-state" aria-label="Welcome">
+          <img src="/static/icon.png" alt="Libra emblem" class="empty-emblem" width="58" height="58">
+          <h1 id="welcome-heading" class="empty-heading">What shall we explore?</h1>
+          <p id="welcome-subtitle" class="empty-subtitle">Ask Libra a question, share a document or image, or test how well it reasons on local hardware.</p>
+
+          <div class="starter-grid">
+            <button class="starter-card" type="button" data-prompt="Explain how local-first AI models keep my private notes off cloud servers, in three crisp points.">
+              <span class="starter-kicker">Architecture</span>
+              <span class="starter-title">How local-first AI protects privacy</span>
+            </button>
+            <button class="starter-card" type="button" data-prompt="Write a clean, well-typed Python function to deduplicate JSONL logs while preserving order.">
+              <span class="starter-kicker">Code Craft</span>
+              <span class="starter-title">Deduplicate JSONL logs in Python</span>
+            </button>
+            <button class="starter-card" type="button" data-prompt="Give me a concise 4-day itinerary for Kyoto focused on quiet gardens, coffee shops, and craft studios.">
+              <span class="starter-kicker">Thinking</span>
+              <span class="starter-title">Plan a quiet 4-day Kyoto itinerary</span>
+            </button>
           </div>
-          <div class="gpu-vram-bar-wrap">
-            <div class="gpu-vram-bar-label">
-              <span>GPU VRAM UTILIZATION</span>
-              <span id="gpu-vram-numbers">11.7 GB / 16.3 GB (72%)</span>
-            </div>
-            <div class="gpu-vram-bar-track">
-              <div class="gpu-vram-bar-fill" id="gpu-vram-fill" style="width: 72%;"></div>
+        </section>
+
+        <div id="messages-list" class="messages-list" aria-live="polite"></div>
+      </main>
+
+      <!-- Floating Composer Dock -->
+      <section class="composer-dock" aria-label="Message composer">
+        <div class="composer-inner">
+          <div id="attach-preview" class="attach-preview" hidden>
+            <span id="attach-preview-name">file.txt</span>
+            <button id="attach-remove-btn" class="icon-btn" type="button" aria-label="Remove attachment" style="width:26px;height:26px;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+
+          <div class="composer-box">
+            <label for="chat-input" class="sr-only">Message Libra</label>
+            <textarea id="chat-input" class="composer-textarea" rows="1" placeholder="Ask Libra anything..."></textarea>
+
+            <div class="composer-toolbar">
+              <div class="composer-tools-left">
+                <input id="file-input" type="file" hidden>
+                <button id="attach-btn" class="icon-btn" type="button" title="Attach image or document" aria-label="Attach file">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+                <button id="voice-btn" class="icon-btn btn-voice-rec" type="button" title="Speak a message" aria-label="Record voice message">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                </button>
+                <span class="composer-hint">Enter to send · Shift+Enter for new line</span>
+              </div>
+              <div class="composer-tools-right">
+                <button id="send-btn" class="btn-send" type="button" disabled>
+                  <span id="send-btn-label">Send</span>
+                </button>
+              </div>
             </div>
           </div>
-          <div class="gpu-sub-tags">
-            <span class="gpu-tag">CUDA 12.8</span>
-            <span class="gpu-tag">Tensor Cores Active</span>
-            <span class="gpu-tag">Zero-Stutter Gaming Shield</span>
-            <span class="gpu-tag">Kokoro-82M (CUDA)</span>
-            <span class="gpu-tag">Whisper Turbo</span>
-          </div>
+          <p class="composer-footnote">Libra runs on local hardware. Sandboxed companion sessions never touch the host desktop.</p>
         </div>
-        <div class="token-grid">
-          <!-- CARD 1: LAST TURN SPEED -->
-          <div class="token-card highlight">
-            <div class="token-card-header">LAST TURN SPEED</div>
-            <div id="tok-last-speed" class="token-card-value">0.0 t/s</div>
-            <div id="tok-last-counts" class="token-card-sub">In: 0 | Out: 0</div>
-            <div id="tok-last-model" class="token-card-sub" style="color: var(--neon-cyan);">qwen3:8b</div>
-          </div>
-
-          <!-- CARD 2: ACTIVE THREAD TOTAL -->
-          <div class="token-card">
-            <div class="token-card-header">ACTIVE THREAD</div>
-            <div id="tok-sess-total" class="token-card-value">0</div>
-            <div id="tok-sess-breakdown" class="token-card-sub">Prompt: 0 | Eval: 0</div>
-            <div id="tok-sess-turns" class="token-card-sub">Turns: 0</div>
-          </div>
-
-          <!-- CARD 3: TODAY'S TOTAL -->
-          <div class="token-card">
-            <div class="token-card-header">TODAY (GPU)</div>
-            <div id="tok-today-total" class="token-card-value">0</div>
-            <div id="tok-today-breakdown" class="token-card-sub">In: 0 | Out: 0</div>
-          </div>
-
-          <!-- CARD 4: LIFETIME SAVED TOKENS (MARKOVIAN + FAST-PATH) -->
-          <div class="token-card savings">
-            <div class="token-card-header">TOKENS SAVED (MARKOVIAN + FAST-PATH)</div>
-            <div id="tok-saved-total" class="token-card-value">⚡ 0</div>
-            <div id="tok-saved-desc" class="token-card-sub">
-              Bypassed via Markovian H-MEM context window &amp; Fast-Path PreAct macros
-            </div>
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
   </div>
 
-  <!-- ========================================================================
-       MODAL: OPTIONS, CUSTOM INSTRUCTIONS & SYSTEM CONTROL (PHASE 12)
-       ======================================================================== -->
-  <div id="options-modal" class="modal-overlay">
-    <div class="modal-content" style="max-width: 650px; width: 94%;">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #f8fafc; font-weight: 600; font-size: 16px;">Settings</span>
+  <!-- ===================================================================== -->
+  <!-- AUTH / FRIEND-TRY WELCOME OVERLAY                                     -->
+  <!-- ===================================================================== -->
+  <div id="auth-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title" hidden>
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <div>
+          <h2 id="auth-modal-title" class="modal-title">Welcome to Libra</h2>
+          <p class="modal-sub">Try Libra instantly as a guest, or sign in to keep your threads.</p>
         </div>
-        <button id="close-options-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-
-      <!-- OPTIONS TAB NAVIGATION -->
-      <div class="options-tab-bar">
-        <button class="options-tab-btn active" data-tab="tab-profile">Profile & Instructions</button>
-        <button class="options-tab-btn host-only-btn" data-tab="tab-invites" style="display: none;">Invites & Tunnel</button>
-        <button class="options-tab-btn host-only-btn" data-tab="tab-github" style="display: none;">GitHub Sync</button>
-        <button class="options-tab-btn host-only-btn" id="options-open-users-btn" style="display: none;">Users & Roles</button>
-      </div>
-
-      <div class="modal-body" style="max-height: 440px; overflow-y: auto;">
-        <!-- TAB 1: USER PROFILE & CUSTOM INSTRUCTIONS & VOICE -->
-        <div id="tab-profile" class="options-tab-content active">
-          <!-- CARD A: VOICE OUTPUT SPEECH SETTING -->
-          <div class="options-settings-card">
-            <div class="options-card-left">
-              <span class="options-card-title">Voice output</span>
-              <span class="options-card-desc">Choose if Libra speaks aloud with neural voice (Kokoro-82M) or replies silently with text.</span>
-            </div>
-            <div class="options-card-right">
-              <label class="clean-switch">
-                <input type="checkbox" id="voice-speech-toggle" checked>
-                <span class="clean-slider"></span>
-              </label>
-            </div>
-          </div>
-          <div id="voice-status-note" class="voice-status-note">
-            <strong>Speaking aloud:</strong> Libra speaks every answer using high-speed neural voice.
-          </div>
-
-          <!-- CARD B: PREFERENCES & IDENTITY -->
-          <div class="options-settings-section-title">Personal profile</div>
-          <p style="font-size: 12px; color: #a1a1aa; margin-bottom: 12px; line-height: 1.5;">
-            Personalize how Libra addresses you and customizes daily weather &amp; briefings.
-          </p>
-
-          <div style="display: flex; gap: 10px; margin-bottom: 12px;">
-            <div style="flex: 1;">
-              <label class="options-input-label">Preferred Name / Nickname</label>
-              <input type="text" id="prof-name-input" class="auth-input" placeholder="e.g. Alex, Chief, or Commander" style="margin: 0; width: 100%;">
-            </div>
-            <div style="width: 170px;">
-              <label class="options-input-label">Location (Weather/Time)</label>
-              <input type="text" id="prof-location-input" class="auth-input" placeholder="e.g. Kuala Lumpur" style="margin: 0; width: 100%;">
-            </div>
-          </div>
-
-          <!-- CARD C: CUSTOM INSTRUCTIONS -->
-          <div class="options-settings-section-title" style="margin-top: 16px;">Custom instructions</div>
-          <div style="margin-bottom: 12px;">
-            <label class="options-input-label">What should Libra know about you to provide better responses?</label>
-            <textarea id="prof-about-input" class="auth-input" rows="3" placeholder="e.g. Preferred languages, daily workflow, hobbies, or personal background." style="margin: 0; width: 100%; resize: vertical;"></textarea>
-          </div>
-
-          <div style="margin-bottom: 12px;">
-            <label class="options-input-label">How would you like Libra to respond? (Tone, Directives &amp; Style)</label>
-            <textarea id="prof-instructions-input" class="auth-input" rows="3" placeholder="e.g. Be concise, sharp, witty, articulate. Provide code examples with clear step-by-step reasoning. Don't be corporate." style="margin: 0; width: 100%; resize: vertical;"></textarea>
-          </div>
-
-          <div style="margin-bottom: 16px;">
-            <label class="options-input-label">Key Interests &amp; Topics</label>
-            <input type="text" id="prof-interests-input" class="auth-input" placeholder="e.g. Artificial Intelligence, Python, Gaming, Robotics, GPU Hardware" style="margin: 0; width: 100%;">
-          </div>
-
-          <div id="prof-status-msg" style="display: none; font-size: 12px; margin-bottom: 8px;"></div>
-          <button id="save-profile-btn" class="modal-btn primary" style="width: 100%;">Save preferences</button>
-          <button id="options-token-telemetry-btn" type="button" class="modal-btn secondary" style="margin-top: 10px; width: 100%;">View token telemetry</button>
-        </div>
-
-        <!-- TAB 2: GUEST INVITES & CLOUDFLARE/NGROK TUNNEL -->
-        <div id="tab-invites" class="options-tab-content" style="display: none;">
-          <p style="font-size: 12px; color: #94a3b8; margin-bottom: 10px;">
-            Share your private Libra AI server with friends safely. Generate isolated access tokens with 1-click links:
-          </p>
-
-          <div style="background: rgba(0, 242, 254, 0.05); border: 1px solid rgba(0, 242, 254, 0.2); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
-            <div style="font-size: 11px; color: #cbd5e1; font-weight: 600; margin-bottom: 4px;">🌐 Public Server Address (ngrok):</div>
-            <div style="display: flex; gap: 6px;">
-              <input type="text" id="options-public-url" class="auth-input" value="" placeholder="Auto-detected from active tunnel (/api/auth/me)" readonly style="margin: 0; flex: 1; font-family: monospace; font-size: 11px;">
-              <button id="copy-public-url-btn" class="modal-btn" style="padding: 0 12px; font-size: 11px;">Copy</button>
-            </div>
-          </div>
-
-          <div style="margin-bottom: 12px;">
-            <button id="quick-create-invite-btn" class="modal-btn primary" style="width: 100%;">⚡ GENERATE NEW GUEST INVITE LINK</button>
-          </div>
-
-          <div id="options-new-invite-box" style="display: none; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.3); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
-            <div style="font-size: 11px; color: #4ade80; font-weight: 700; margin-bottom: 4px;">🎉 Link Generated! Send this to your friend:</div>
-            <div style="display: flex; gap: 6px;">
-              <input type="text" id="options-generated-invite-url" class="auth-input" readonly style="margin: 0; flex: 1; font-family: monospace; font-size: 11px;">
-              <button id="options-copy-generated-btn" class="modal-btn" style="padding: 0 12px; font-size: 11px; background: #22c55e; color: #000; font-weight: 700;">Copy</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- TAB 3: GITHUB ISSUE INTEGRATION -->
-        <div id="tab-github" class="options-tab-content" style="display: none;">
-          <p style="font-size: 12px; color: #94a3b8; margin-bottom: 10px; line-height: 1.5;">
-            Connect your GitHub repository so bug reports and tester feedback automatically create live issues on <strong>REDACTED/LibraAi</strong> without manual approval.
-          </p>
-
-          <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 10px; margin-bottom: 12px; font-size: 11.5px; color: #cbd5e1; line-height: 1.5;">
-            <div style="font-weight: 700; color: #38bdf8; margin-bottom: 4px;">ℹ️ How to get your GitHub Token (30 seconds):</div>
-            1. Open <a href="https://github.com/settings/tokens/new" target="_blank" style="color: #38bdf8; text-decoration: underline;">GitHub Developer Settings &rarr; Tokens</a><br>
-            2. Name it <code>LibraBugReporter</code> and tick the <strong><code>repo</code></strong> scope (or <code>public_repo</code>).<br>
-            3. Copy the token (starts with <code>ghp_</code>) and paste below:
-          </div>
-
-          <div style="margin-bottom: 10px;">
-            <label style="font-size: 11px; color: #cbd5e1; font-weight: 600; display: block; margin-bottom: 4px;">GitHub Repository</label>
-            <input type="text" id="options-gh-repo-input" class="auth-input" value="REDACTED/LibraAi" style="margin: 0; width: 100%;">
-          </div>
-
-          <div style="margin-bottom: 12px;">
-            <label style="font-size: 11px; color: #cbd5e1; font-weight: 600; display: block; margin-bottom: 4px;">GitHub Personal Access Token (PAT)</label>
-            <input type="password" id="options-gh-token-input" class="auth-input" placeholder="ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" style="margin: 0; width: 100%;">
-            <div id="options-gh-status-indicator" style="font-size: 11px; color: #64748b; margin-top: 4px;">Status: Checking...</div>
-          </div>
-
-          <div id="options-gh-status-msg" style="display: none; font-size: 12px; margin-bottom: 8px;"></div>
-          <div style="display: flex; gap: 8px;">
-            <button id="save-gh-config-btn" class="modal-btn primary" style="flex: 1;">Save GitHub token</button>
-            <button id="sync-pending-gh-btn" class="modal-btn" style="padding: 0 14px; font-size: 11px; background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.4); color: #c084fc;">Push reports to GitHub</button>
-          </div>
-        </div>
-
-        <!-- TAB 4: USERS & ROLES -->
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: DELETE CONFIRMATION (REPLACES UNSUPPORTED MOBILE CONFIRM DIALOGS)
-       ======================================================================== -->
-  <div id="delete-modal" class="modal-overlay">
-    <div class="modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title text-danger">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="3 6 5 6 21 6"/>
-            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-          </svg>
-          <span>Delete conversation</span>
-        </div>
-        <button id="close-delete-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
+        <button id="auth-close-btn" class="icon-btn" type="button" aria-label="Close sign in" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <div class="modal-body">
-        <p id="delete-modal-prompt" class="modal-prompt-text">Are you sure you want to delete this thread?</p>
-        <div class="modal-action-row">
-          <button id="cancel-delete-btn" class="modal-btn secondary">Cancel</button>
-          <button id="confirm-delete-btn" class="modal-btn danger">Delete</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: RENAME THREAD (REPLACES UNSUPPORTED MOBILE PROMPT DIALOGS)
-       ======================================================================== -->
-  <div id="rename-modal" class="modal-overlay">
-    <div class="modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 20h9"/>
-            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
-          </svg>
-          <span>Rename conversation</span>
-        </div>
-        <button id="close-rename-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body">
-        <input type="text" id="rename-input" class="auth-input" placeholder="Enter thread title..." maxlength="60">
-        <div class="modal-action-row">
-          <button id="cancel-rename-btn" class="modal-btn secondary">Cancel</button>
-          <button id="confirm-rename-btn" class="modal-btn primary">Save</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: IMAGE LIGHTBOX (FULL-SCREEN PREVIEW)
-       ======================================================================== -->
-  <div id="image-lightbox" class="lightbox-overlay" style="display: none;">
-    <div class="lightbox-content">
-      <img id="lightbox-img" src="" alt="Full-size image view">
-      <button id="close-lightbox-btn" class="lightbox-close-btn" title="Close Preview">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-          <line x1="18" y1="6" x2="6" y2="18"/>
-          <line x1="6" y1="6" x2="18" y2="18"/>
-        </svg>
-      </button>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: AUTHENTICATION
-       ======================================================================== -->
-  <div id="auth-modal" class="modal-overlay">
-    <div class="modal-content auth-modal-clean">
-      <div class="modal-header auth-modal-top-header">
-        <div class="modal-header-title">
-          <span class="auth-header-title-clean">Sign in</span>
-        </div>
-        <button id="close-auth-modal-btn" class="modal-close-btn" title="Close" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-
-      <div class="modal-body auth-modal-body">
-        <div class="auth-clean-header">
-          <h2 class="auth-clean-title" id="g-main-heading">Sign in to Libra</h2>
-          <p class="auth-clean-subtitle" id="g-sub-heading">Authenticate with your account to access sessions and sync preferences.</p>
+        <div id="auth-guest-block">
+          <button id="guest-trial-btn" class="btn-primary btn-full" type="button">Continue as Guest</button>
+          <p class="setting-desc" style="margin-top:8px;text-align:center;">Instant 24-hour sandboxed session. No setup or password required.</p>
         </div>
 
-        <div id="auth-status-msg" class="auth-status-msg" style="display: none;"></div>
+        <div class="auth-divider"><span>Or sign in</span></div>
 
-        <!-- OAUTH PROVIDERS -->
-        <div id="auth-view-google" class="auth-view-google">
-          <div class="oauth-buttons-column">
-            <!-- GOOGLE SIGN-IN -->
-            <a href="/auth/google/login" class="google-sign-in-clean-btn" id="real-google-oauth-btn" title="Sign in with Google">
-              <svg class="google-svg-clean" viewBox="0 0 24 24" width="18" height="18">
-                <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.8-2.4 3.66v3.04h3.88c2.28-2.09 3.66-5.17 3.66-9.14z"/>
-                <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.04c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.13C3.26 21.36 7.33 24 12 24z"/>
-                <path fill="#FBBC05" d="M5.28 14.28c-.24-.72-.38-1.49-.38-2.28s.14-1.56.38-2.28V6.59H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.41l4.03-3.13z"/>
-                <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.33 0 3.26 2.64 1.25 6.59l4.03 3.13c.95-2.83 3.6-4.97 6.72-4.97z"/>
-              </svg>
-              <span>Continue with Google</span>
-            </a>
+        <div id="auth-oauth-row" class="auth-oauth-row">
+          <a id="google-login-btn" href="/auth/google/login" class="btn-secondary btn-full" hidden>Continue with Google</a>
+          <a id="github-login-btn" href="/auth/github/login" class="btn-secondary btn-full" hidden>Continue with GitHub</a>
+        </div>
 
-            <!-- GITHUB SIGN-IN -->
-            <a href="/auth/github/login" class="github-sign-in-clean-btn" id="real-github-oauth-btn" title="Sign in with GitHub">
-              <svg class="github-svg-clean" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
-              </svg>
-              <span>Continue with GitHub</span>
-            </a>
+        <div id="auth-email-step">
+          <div class="field-group">
+            <label for="auth-email-input" class="field-label">Email address</label>
+            <input id="auth-email-input" class="text-input" type="email" placeholder="you@example.com" autocomplete="email">
           </div>
-
-          <div class="auth-divider">
-            <div class="auth-divider-line"></div>
-            <span class="auth-divider-text">or continue with token</span>
-            <div class="auth-divider-line"></div>
-          </div>
-
-          <div class="auth-token-box">
-            <input type="password" id="auth-modal-token-input" class="auth-token-input" placeholder="Paste master key, guest token, or GitHub token...">
-            <div class="auth-actions-row">
-              <button id="auth-modal-token-btn" type="button" class="auth-btn-primary">
-                <span>Sign in</span>
-              </button>
-              <button id="auth-modal-guest-btn" type="button" class="auth-btn-secondary">
-                <span>Continue as guest</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: USER & ROLE MANAGEMENT (HOST ONLY)
-       ======================================================================== -->
-  <div id="users-modal" class="modal-overlay">
-    <div class="modal-content users-modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #00f2fe;">👥 USER & ROLE MANAGEMENT</span>
-          <span style="font-size: 11px; color: #64748b; margin-left: 8px;">HOST CONTROL PANEL</span>
-        </div>
-        <button id="close-users-modal-btn" class="modal-close-btn" title="Close">&times;</button>
-      </div>
-
-      <p class="modal-desc" style="color: #94a3b8; font-size: 13px; margin: 4px 0 16px 0;">
-        Assign permissions to registered accounts. <strong>Host</strong> has full system, shell, and hardware control. <strong>Tester</strong> has isolated, sandboxed chat workspace access.
-      </p>
-
-      <!-- INVITE / PRE-REGISTER USER CARD -->
-      <div class="user-invite-card">
-        <div class="user-card-heading">ADD / PRE-REGISTER USER</div>
-        <form id="invite-user-form" class="user-invite-form">
-          <input type="email" id="invite-user-email" class="user-input" placeholder="user@gmail.com" required>
-          <input type="text" id="invite-user-name" class="user-input" placeholder="Display Name (Optional)">
-          <select id="invite-user-role" class="user-select">
-            <option value="tester" selected>🧪 Tester</option>
-            <option value="host">👑 Host</option>
-          </select>
-          <button type="submit" class="user-btn-primary" id="invite-submit-btn">+ Save User</button>
-        </form>
-      </div>
-
-      <!-- USERS LIST -->
-      <div class="users-list-container">
-        <div class="users-list-header">
-          <span>REGISTERED USERS (<span id="users-count-badge">0</span>)</span>
-          <button id="refresh-users-btn" class="user-refresh-btn" type="button" title="Refresh Users">↻ Refresh</button>
-        </div>
-        <div id="users-table-body" class="users-table-body">
-          <div class="users-loading-state">Loading users...</div>
-        </div>
-      </div>
-
-      <div id="users-modal-status" class="auth-status-msg" style="display: none; margin-top: 14px;"></div>
-    </div>
-  </div>
-       ======================================================================== -->
-  <!-- ========================================================================
-       MODAL: MEMORY VAULT
-       ======================================================================== -->
-  <div id="vault-modal" class="modal-overlay">
-    <div class="modal-content vault-modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span class="vault-header-text">Memory</span>
-          <span class="vault-header-sub">Saved notes and preferences</span>
-        </div>
-        <button id="close-vault-modal" class="modal-close-btn" title="Close" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="vault-modal-controls">
-        <div class="vault-search-wrapper">
-          <svg class="vault-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="11" cy="11" r="8"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-          </svg>
-          <input type="text" id="vault-search-input" class="vault-search-input" placeholder="Search memory notes...">
-        </div>
-        <div class="vault-filter-wrapper">
-          <select id="vault-category-filter" class="vault-category-select">
-            <option value="">All categories</option>
-          </select>
-        </div>
-        <button id="vault-add-btn" class="vault-add-btn" title="Add a new memory note" type="button">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-            <line x1="12" y1="5" x2="12" y2="19"></line>
-            <line x1="5" y1="12" x2="19" y2="12"></line>
-          </svg>
-          <span>Add note</span>
-        </button>
-      </div>
-      <div id="vault-cards-grid" class="vault-cards-grid">
-        <!-- Rendered dynamically by app.js -->
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: AIRDROP BRIDGE (PHASE 11 PHONE <-> PC)
-       ======================================================================== -->
-  <div id="airdrop-modal" class="modal-overlay">
-    <div class="modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #38bdf8;">✈ AIRDROP BRIDGE</span>
-          <span style="font-size: 11px; color: #64748b; margin-left: 8px;">PHONE ⟷ PC</span>
-        </div>
-        <button id="close-airdrop-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body">
-        <p style="font-size: 12px; color: #94a3b8; margin-bottom: 12px;">
-          Send photos, documents, and code from your phone directly into <code>Downloads/LibraDrop/</code> on your PC. PDFs and text are auto-indexed into RAG.
-        </p>
-        <div id="airdrop-drop-zone" class="airdrop-drop-zone">
-          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.5">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="17 8 12 3 7 8"/>
-            <line x1="12" y1="3" x2="12" y2="15"/>
-          </svg>
-          <span id="airdrop-zone-text" style="font-size: 13px; color: #cbd5e1; margin-top: 8px;">Tap or Drop file to AirDrop to PC</span>
-          <input type="file" id="airdrop-file-input" style="display: none;">
-        </div>
-        <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #38bdf8; margin: 12px 0; cursor: pointer;">
-          <input type="checkbox" id="airdrop-open-on-pc" checked style="accent-color: #00ffcc;">
-          <span>Open on PC screen immediately upon arrival</span>
-        </label>
-        <div id="airdrop-status" style="font-size: 12px; color: #a7f3d0; margin-bottom: 10px; display: none;"></div>
-        <button id="airdrop-send-btn" class="modal-btn primary" style="width: 100%; display: none;">AIRDROP TO PC</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: DAILY TACTICAL BRIEFING (PHASE 11)
-       ======================================================================== -->
-  <div id="briefing-modal" class="modal-overlay">
-    <div class="modal-content briefing-modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #f59e0b;">⚡ DAILY TACTICAL BRIEFING</span>
-          <span id="briefing-date-badge" style="font-size: 11px; color: #64748b; margin-left: 8px;">KUALA LUMPUR</span>
-        </div>
-        <button id="close-briefing-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body">
-        <div id="briefing-vitals-strip" class="briefing-vitals-strip">
-          <!-- Live cards: Weather %, GPU Temp, NVMe Free, Git Dirty -->
-        </div>
-        <div id="briefing-bullets-box" class="briefing-bullets-box">
-          <div style="color: #64748b; font-size: 13px;">Loading daily tactical briefing...</div>
-        </div>
-        <div class="modal-action-row" style="margin-top: 14px;">
-          <button id="refresh-briefing-btn" class="modal-btn secondary">↻ REFRESH</button>
-          <button id="speak-briefing-btn" class="modal-btn primary">🔊 LISTEN</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: GUEST ACCESS & CLOUDFLARE PUBLIC TUNNEL (ROLE-BASED ACCESS CONTROL)
-       ======================================================================== -->
-  <div id="invite-modal" class="modal-overlay">
-    <div class="modal-content invite-modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #a855f7;">🔑 GUEST INVITES &amp; CLOUDFLARE TUNNEL</span>
-          <span id="funnel-badge" class="funnel-badge-indicator active">CLOUDFLARE LIVE</span>
-        </div>
-        <button id="close-invite-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body">
-        <!-- CLOUDFLARE PUBLIC TUNNEL STATUS -->
-        <div id="funnel-status-box" class="funnel-notice-box active">
-          <div class="funnel-notice-header" style="display: flex; align-items: center; justify-content: space-between;">
-            <strong>☁️ Cloudflare Public Tunnel (Lightweight)</strong>
-            <button id="restart-cf-btn" class="modal-btn secondary" style="font-size: 10px; padding: 4px 8px;">↻ Restart Cloudflare</button>
-          </div>
-          <p id="funnel-status-desc" style="font-size: 12px; color: #cbd5e1; margin: 6px 0;">
-            Checking Cloudflare Public Tunnel status...
-          </p>
-          <div style="display: flex; gap: 6px; align-items: center; margin-top: 6px;">
-            <input type="text" id="cloudflare-base-url-field" readonly placeholder="Starting Cloudflare Tunnel..." style="flex: 1; background: #020617; border: 1px solid #334155; border-radius: 4px; padding: 5px 8px; color: #10b981; font-family: monospace; font-size: 11px;">
+          <div style="display:flex;gap:8px;margin-bottom:12px;">
+            <button id="auth-send-login-btn" class="btn-secondary" type="button" style="flex:1;">Sign in code</button>
+            <button id="auth-send-signup-btn" class="btn-secondary" type="button" style="flex:1;">Create account</button>
           </div>
         </div>
 
-        <!-- GENERATE GUEST TOKEN SECTION -->
-        <div style="margin-top: 16px;">
-          <h4 style="font-size: 13px; color: #f1f5f9; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;">
-            <span>Generate New Friend / Guest Invite</span>
-          </h4>
-          <div style="display: flex; gap: 8px;">
-            <input type="text" id="guest-label-input" placeholder="Friend Name (e.g. Alex)" style="flex: 1; background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; color: #fff; font-size: 13px;">
-            <button id="create-guest-token-btn" class="modal-btn primary" style="white-space: nowrap;">+ GENERATE</button>
+        <div id="auth-otp-step" hidden>
+          <div class="field-group">
+            <label for="auth-otp-input" class="field-label">6-digit verification code</label>
+            <input id="auth-otp-input" class="text-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456">
           </div>
-          <div id="guest-token-created-box" style="display: none; margin-top: 10px; background: rgba(168, 85, 247, 0.1); border: 1px solid rgba(168, 85, 247, 0.3); border-radius: 8px; padding: 10px;">
-            <div style="font-size: 12px; color: #34d399; font-weight: 600; margin-bottom: 4px;">🌐 Cloudflare Friend Link (Works on Any Phone or Laptop):</div>
-            <div style="display: flex; gap: 6px; align-items: center;">
-              <input type="text" id="guest-invite-url-field" readonly style="flex: 1; background: #020617; border: 1px solid #10b981; border-radius: 4px; padding: 6px 8px; color: #34d399; font-family: monospace; font-size: 12px;">
-              <button id="copy-guest-url-btn" class="modal-btn primary" style="font-size: 11px; padding: 6px 10px;">COPY</button>
-            </div>
-            <div style="font-size: 11px; color: #94a3b8; margin-top: 6px;">
-              🛡️ <em>Guest is strictly sandboxed. Your friend can also click the <strong>🐞 Bug</strong> button on top to send bug reports directly to your PC!</em>
+          <button id="auth-verify-otp-btn" class="btn-primary btn-full" type="button">Verify &amp; enter</button>
+        </div>
+
+        <div class="setting-section" style="margin-top:14px;">
+          <div class="field-group">
+            <label for="auth-token-input" class="field-label">Invite token or Host access key</label>
+            <div style="display:flex;gap:8px;">
+              <input id="auth-token-input" class="text-input" type="password" placeholder="Paste invite or access key" autocomplete="off">
+              <button id="auth-token-submit-btn" class="btn-secondary" type="button">Use key</button>
             </div>
           </div>
         </div>
 
-        <!-- ACTIVE GUEST TOKENS LIST -->
-        <div style="margin-top: 20px;">
-          <h4 style="font-size: 13px; color: #f1f5f9; margin-bottom: 8px;">Active Guest Tokens</h4>
-          <div id="guest-tokens-list" class="guest-tokens-table-container">
-            <div style="color: #64748b; font-size: 12px;">Loading guest tokens...</div>
-          </div>
-        </div>
+        <p id="auth-error-msg" class="setting-desc" style="color:var(--danger);margin-top:10px;" hidden></p>
       </div>
     </div>
   </div>
 
-  <!-- ========================================================================
-       MODAL: CYBERNETIC COMMAND PALETTE (CTRL + K / SLASH MENU - PHASE 12)
-       ======================================================================== -->
-  <div id="cmd-palette-modal" class="modal-overlay">
-    <div class="modal-content cmd-palette-content">
-      <div class="cmd-palette-search-bar">
-        <span style="color: var(--neon-cyan); font-weight: bold; font-size: 15px;">⌘</span>
-        <input type="text" id="cmd-palette-input" placeholder="Type a command or search actions... (Ctrl+K)" autocomplete="off">
-        <span class="cmd-kbd-hint">ESC</span>
+  <!-- ===================================================================== -->
+  <!-- DAILY BRIEFING MODAL (Host Only — Single Unified Briefing Engine)     -->
+  <!-- ===================================================================== -->
+  <div id="briefing-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="briefing-modal-title" hidden>
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="briefing-modal-title" class="modal-title">Daily Briefing</h2>
+          <p id="briefing-meta-line" class="modal-sub">Loading today's summary...</p>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="briefing-listen-btn" class="btn-secondary" type="button">Listen</button>
+          <button id="briefing-refresh-btn" class="btn-secondary" type="button">Refresh</button>
+          <button class="icon-btn modal-close-x" type="button" data-close="briefing-modal" aria-label="Close briefing">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
       </div>
-      <div id="cmd-palette-list" class="cmd-palette-list">
-        <!-- Populated dynamically by app.js -->
+      <div id="briefing-modal-body" class="modal-body">
+        <p class="setting-desc">Fetching your daily briefing...</p>
       </div>
     </div>
   </div>
 
-  <!-- ========================================================================
-       MODAL: LIVE GAMING & AUDIO SHIELD CONTROL CENTER (PHASE 12)
-       ======================================================================== -->
-  <div id="game-shield-modal" class="modal-overlay">
-    <div class="modal-content">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #10b981;">🎮 GAMING &amp; AUDIO SHIELD</span>
-          <span id="game-shield-badge" class="scope-pill" style="margin-left: 8px;">STANDBY</span>
+  <!-- ===================================================================== -->
+  <!-- TELEMETRY MODAL (#token-modal contract preserved — Host Only)         -->
+  <!-- ===================================================================== -->
+  <div id="token-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="token-modal-title" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="token-modal-title" class="modal-title">System &amp; Token Telemetry</h2>
+          <p class="modal-sub">Live local inference throughput and hardware status</p>
         </div>
-        <button id="close-game-shield-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
+        <button class="icon-btn modal-close-x" type="button" data-close="token-modal" aria-label="Close telemetry">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="token-modal-body" class="modal-body">
+        <p class="setting-desc">Loading telemetry...</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MEMORY VAULT MODAL (Host Only)                                        -->
+  <!-- ===================================================================== -->
+  <div id="vault-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="vault-modal-title" hidden>
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="vault-modal-title" class="modal-title">Memory Vault</h2>
+          <p class="modal-sub">Pinned personal context remembered across your host sessions</p>
+        </div>
+        <button class="icon-btn modal-close-x" type="button" data-close="vault-modal" aria-label="Close vault">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <div class="modal-body">
-        <div id="game-shield-status-cards" class="token-grid" style="margin-bottom: 14px;">
-          <!-- Populated dynamically -->
-        </div>
-        <div style="margin-top: 10px;">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
-            <span style="font-size: 12px; font-weight: 700; color: #94a3b8; letter-spacing: 0.5px;">WINDOWS APP AUDIO SESSIONS (WASAPI)</span>
-            <button id="heal-audio-btn" class="modal-btn primary" style="font-size: 11px; padding: 5px 10px;">🔊 RESTORE ALL TO 100%</button>
-          </div>
-          <div id="game-audio-sessions-list" style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;">
-            <!-- Populated dynamically -->
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: LIVE CODE / HTML ARTIFACT PREVIEW SANDBOX (PHASE 12)
-       ======================================================================== -->
-  <div id="artifact-preview-modal" class="modal-overlay">
-    <div class="modal-content" style="max-width: 780px; width: 94%;">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: var(--neon-cyan);">▶ LIVE ARTIFACT PREVIEW</span>
-        </div>
-        <button id="close-artifact-preview-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body" style="padding: 0;">
-        <iframe id="artifact-preview-iframe" sandbox="allow-scripts" style="width: 100%; height: 420px; border: none; background: #ffffff; border-radius: 0 0 12px 12px;"></iframe>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================================================
-       MODAL: FRIEND BUG REPORT & TESTER FEEDBACK CENTER (PHASE 12)
-       ======================================================================== -->
-  <div id="bug-report-modal" class="modal-overlay">
-    <div class="modal-content" style="max-width: 620px; width: 94%;">
-      <div class="modal-header">
-        <div class="modal-header-title">
-          <span style="color: #f8fafc; font-weight: 600; font-size: 16px;">Report an issue</span>
-        </div>
-        <button id="close-bug-modal" class="modal-close-btn" title="Close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </div>
-      <div class="modal-body">
-        <!-- HOST-ONLY BUG REPORT INBOX (TOP VIEW FOR HOST) -->
-        <div id="host-bug-inbox-section" style="display: none; margin-bottom: 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <div style="font-size: 13px; font-weight: 700; color: #f1f5f9;">Tester reports <span id="host-bug-inbox-count" style="color: #fb7185; font-size: 11px;">(0 Reports)</span></div>
-            <button id="refresh-bugs-btn" class="modal-btn" style="padding: 3px 10px; font-size: 11px; background: rgba(0, 242, 254, 0.1); border: 1px solid rgba(0, 242, 254, 0.3); color: var(--neon-cyan); border-radius: 4px; cursor: pointer;">🔄 Refresh</button>
-          </div>
-
-          <!-- Bug Tracker Telemetry Strip -->
-          <div id="host-bug-telemetry" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 7px 12px; font-size: 11px; align-items: center; justify-content: space-between;">
-            <div><span style="color: #94a3b8;">Total Logged:</span> <strong id="bug-stat-total" style="color: #38bdf8;">0</strong></div>
-            <div><span style="color: #94a3b8;">Active:</span> <strong id="bug-stat-active" style="color: #fb7185;">0</strong></div>
-            <div><span style="color: #94a3b8;">Resolved:</span> <strong id="bug-stat-resolved" style="color: #34d399;">0</strong></div>
-            <div><span style="color: #94a3b8;">Tracking Since:</span> <span id="bug-stat-since" style="color: #cbd5e1; font-family: monospace;">-</span></div>
-          </div>
-
-          <!-- Bug Inbox Tabs -->
-          <div class="bug-tab-bar" style="display: flex; gap: 6px; margin-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 6px;">
-            <button id="bug-tab-active-btn" type="button" style="padding: 4px 12px; font-size: 11px; background: rgba(251, 113, 133, 0.15); border: 1px solid rgba(251, 113, 133, 0.4); color: #fb7185; border-radius: 6px; cursor: pointer; font-weight: 600;">Active reports (<span id="bug-tab-active-count">0</span>)</button>
-            <button id="bug-tab-resolved-btn" type="button" style="padding: 4px 12px; font-size: 11px; background: transparent; border: 1px solid rgba(255, 255, 255, 0.15); color: #94a3b8; border-radius: 6px; cursor: pointer; font-weight: 600;">Resolved history (<span id="bug-tab-resolved-count">0</span>)</button>
-          </div>
-
-          <div id="bug-reports-list" style="display: flex; flex-direction: column; gap: 8px; max-height: 270px; overflow-y: auto;"></div>
-          <div id="bug-resolved-list" style="display: none; flex-direction: column; gap: 8px; max-height: 270px; overflow-y: auto;"></div>
-          
-          <div style="margin-top: 14px; text-align: center;">
-            <button id="toggle-host-submit-form" style="background: none; border: 1px dashed rgba(255, 255, 255, 0.2); color: #94a3b8; font-size: 11px; padding: 5px 12px; border-radius: 6px; cursor: pointer; transition: all 0.15s ease;">File a new report as host</button>
-          </div>
-        </div>
-
-        <!-- TESTER BUG FORM (PRIMARY FOR TESTERS) -->
-        <div id="tester-bug-form-section">
-          <p id="bug-form-lead-text" style="font-size: 12px; color: #94a3b8; margin-bottom: 10px;">
-            Found a bug or have an idea while testing Project Libra? Submit it below—a screenshot is captured automatically and submitted to GitHub / Host PC!
-          </p>
-          <div style="display: flex; gap: 8px; margin-bottom: 8px;">
-            <input type="text" id="bug-reporter-input" class="auth-input" placeholder="Your Name or Email" style="flex: 1; margin: 0;">
-            <select id="bug-category-select" class="auth-input" style="width: 155px; margin: 0;">
-              <option value="UI / Mobile Layout">UI / Mobile Layout</option>
-              <option value="AI Response / Chat">AI Response / Chat</option>
-              <option value="Voice / Audio">Voice / Audio</option>
-              <option value="File / Vision Upload">File / Vision Upload</option>
-              <option value="Feature Idea">Feature Idea</option>
+        <div class="setting-section">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <input id="vault-search-input" class="text-input" type="search" placeholder="Filter facts..." style="flex:1;min-width:180px;">
+            <select id="vault-category-select" class="select-input" style="width:160px;">
+              <option value="">All categories</option>
             </select>
           </div>
-          <textarea id="bug-desc-input" class="auth-input" rows="3" placeholder="Describe what happened or what you expected..." style="width: 100%; resize: vertical; font-family: inherit; margin-bottom: 8px;"></textarea>
-
-          <!-- AUTO-CAPTURED SCREENSHOT PREVIEW -->
-          <div id="bug-screenshot-preview-box" style="margin-bottom: 10px; display: flex; align-items: center; gap: 10px; background: rgba(255,255,255,0.04); padding: 8px 10px; border-radius: 8px; border: 1px dashed rgba(0, 242, 254, 0.3);">
-            <img id="bug-screenshot-thumb" style="width: 70px; height: 42px; object-fit: cover; border-radius: 4px; border: 1px solid rgba(0, 242, 254, 0.4); cursor: pointer; display: none;" alt="Captured Page Screenshot" title="Click to view full screenshot">
-            <div style="flex: 1; font-size: 11px; color: #94a3b8;">
-              <span style="color: #38bdf8; font-weight: 600;">📸 Page Screenshot Auto-Captured</span><br>
-              <span id="bug-screenshot-status-text">Your current screen state is attached to this report.</span>
-            </div>
+          <div class="inline-form-grid">
+            <input id="vault-new-value" class="text-input" type="text" placeholder="Remember a fact (e.g. Prefers concise Python answers)">
+            <input id="vault-new-cat" class="text-input" type="text" placeholder="Category" value="general">
+            <button id="vault-add-btn" class="btn-primary" type="button">Add</button>
           </div>
+        </div>
+        <div id="vault-list" class="list-rows"></div>
+      </div>
+    </div>
+  </div>
 
-          <div id="bug-submit-status" style="display: none; font-size: 12px; margin-bottom: 8px;"></div>
-          <button id="submit-bug-btn" class="modal-btn primary" style="width: 100%;">Submit report</button>
+  <!-- ===================================================================== -->
+  <!-- GAMING SHIELD MODAL (Host Only)                                       -->
+  <!-- ===================================================================== -->
+  <div id="gaming-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="gaming-modal-title" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="gaming-modal-title" class="modal-title">Gaming Shield</h2>
+          <p class="modal-sub">Protects GPU VRAM and audio while gaming on your host PC</p>
+        </div>
+        <button class="icon-btn modal-close-x" type="button" data-close="gaming-modal" aria-label="Close Gaming Shield">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="gaming-modal-body" class="modal-body">
+        <p class="setting-desc">Checking VRAM Governor status...</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- AIRDROP TO PC MODAL (Host Only)                                       -->
+  <!-- ===================================================================== -->
+  <div id="airdrop-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="airdrop-modal-title" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="airdrop-modal-title" class="modal-title">AirDrop to Host PC</h2>
+          <p class="modal-sub">Send documents or media directly to your PC's Downloads/LibraDrop folder</p>
+        </div>
+        <button class="icon-btn modal-close-x" type="button" data-close="airdrop-modal" aria-label="Close AirDrop">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="airdrop-file-input" class="field-label">Choose a file (up to 100 MB)</label>
+          <input id="airdrop-file-input" class="text-input" type="file">
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Open on PC after transfer</div>
+            <div class="setting-desc">Automatically open the file on Windows once saved</div>
+          </div>
+          <input id="airdrop-open-check" type="checkbox">
+        </div>
+        <button id="airdrop-send-btn" class="btn-primary btn-full" type="button" style="margin-top:12px;">Send to Host PC</button>
+        <p id="airdrop-status-msg" class="setting-desc" style="margin-top:12px;"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- FEEDBACK & BUG REPORT MODAL (Friends & Host)                          -->
+  <!-- ===================================================================== -->
+  <div id="feedback-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="feedback-modal-title" hidden>
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="feedback-modal-title" class="modal-title">Feedback &amp; Issue Tracker</h2>
+          <p class="modal-sub">Tell the host how Libra performed, or flag any issue you spotted</p>
+        </div>
+        <button class="icon-btn modal-close-x" type="button" data-close="feedback-modal" aria-label="Close feedback">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-section">
+          <div class="setting-section-title">Submit feedback</div>
+          <div class="inline-form-grid" style="margin-bottom:12px;">
+            <input id="bug-reporter-input" class="text-input" type="text" placeholder="Your name (optional)">
+            <select id="bug-category-select" class="select-input">
+              <option value="General">General</option>
+              <option value="Accuracy">Accuracy</option>
+              <option value="UI / Design">UI / Design</option>
+              <option value="Voice">Voice</option>
+              <option value="Speed">Speed</option>
+            </select>
+            <button id="bug-capture-btn" class="btn-secondary" type="button">Attach screenshot</button>
+          </div>
+          <div class="field-group">
+            <label for="bug-desc-input" class="field-label">What happened or what would make Libra better?</label>
+            <textarea id="bug-desc-input" class="text-area" placeholder="Describe the reply, bug, or idea..."></textarea>
+          </div>
+          <p id="bug-shot-status" class="setting-desc" style="margin-bottom:10px;" hidden></p>
+          <button id="bug-submit-btn" class="btn-primary" type="button">Submit feedback</button>
+        </div>
+
+        <div class="setting-section">
+          <div class="setting-section-title" id="bug-list-heading">Your submitted reports</div>
+          <div id="bug-list" class="list-rows"></div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- FLOATING LIVE UBUNTU EXECUTOR WATCH WINDOW (HOST ONLY PiP) -->
-  <div id="ubuntu-watch-pip" aria-label="Ubuntu Remote Executor Live Watch Window">
-    <div id="ubuntu-watch-pip-header" class="ubuntu-pip-header" title="Drag to move window">
-      <div class="ubuntu-pip-title-wrap">
-        <span id="ubuntu-watch-pip-dot" class="ubuntu-watch-dot"></span>
-        <span id="ubuntu-watch-pip-title" class="ubuntu-pip-title">Ubuntu Live View</span>
-        <span id="ubuntu-watch-pip-meta" class="ubuntu-pip-meta">CHECKING</span>
+  <!-- ===================================================================== -->
+  <!-- SETTINGS MODAL (Flat Horizontal Dividers — Zero Nested Cards)         -->
+  <!-- ===================================================================== -->
+  <div id="settings-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden>
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="settings-modal-title" class="modal-title">Settings</h2>
+          <p class="modal-sub">Appearance, profile preferences, and host controls</p>
+        </div>
+        <button class="icon-btn modal-close-x" type="button" data-close="settings-modal" aria-label="Close settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
-      <div class="ubuntu-pip-actions">
-        <button id="ubuntu-watch-browser-btn" class="ubuntu-pip-btn" title="Launch Chrome/Chromium on Ubuntu Executor">Chrome</button>
-        <button id="ubuntu-watch-refresh-btn" class="ubuntu-pip-btn" title="Reconnect Live View">Reload</button>
-        <button id="ubuntu-watch-expand-btn" class="ubuntu-pip-btn" title="Toggle Compact / Expanded Size">Expand</button>
-        <button id="ubuntu-watch-min-btn" class="ubuntu-pip-btn" title="Minimize / Restore">—</button>
-        <a id="ubuntu-watch-popout-link" class="ubuntu-pip-btn" href="#" target="_blank" rel="noopener noreferrer" title="Open Full Screen noVNC in New Tab" style="display: none;">Pop-out</a>
-        <button id="ubuntu-watch-close-btn" class="ubuntu-pip-btn close" title="Close Live View">✕</button>
+
+      <div class="modal-tabs" role="tablist">
+        <button class="modal-tab active" type="button" role="tab" data-tab="general">General</button>
+        <button class="modal-tab" type="button" role="tab" data-tab="profile">Profile</button>
+        <button id="tab-btn-access" class="modal-tab" type="button" role="tab" data-tab="access" hidden>Access &amp; Invites</button>
+        <button id="tab-btn-integrations" class="modal-tab" type="button" role="tab" data-tab="integrations" hidden>Integrations</button>
       </div>
-    </div>
-    <div class="ubuntu-pip-body">
-      <iframe id="ubuntu-watch-iframe" title="Ubuntu Executor noVNC Live Stream" allow="clipboard-read; clipboard-write"></iframe>
-      <div id="ubuntu-watch-status-card" class="ubuntu-pip-status-card">
-        <h4>Connecting to Ubuntu Executor...</h4>
-        <p>Checking live status via Tailscale.</p>
+
+      <div class="modal-body">
+        <!-- Tab 1: General -->
+        <div id="settings-tab-general" class="settings-panel">
+          <div class="setting-section">
+            <div class="setting-section-title">Appearance</div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Color Theme</div>
+                <div class="setting-desc">Switch between Obsidian Linen (Dark) and Alabaster Folio (Light)</div>
+              </div>
+              <div class="segmented" role="group" aria-label="Color theme">
+                <button id="set-theme-dark" class="seg-btn active" type="button">Dark</button>
+                <button id="set-theme-light" class="seg-btn" type="button">Light</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-section">
+            <div class="setting-section-title">Voice Replies</div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Auto-speak responses</div>
+                <div class="setting-desc">Play Kokoro neural audio automatically when Libra replies</div>
+              </div>
+              <input id="set-tts-check" type="checkbox">
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Profile -->
+        <div id="settings-tab-profile" class="settings-panel" hidden>
+          <div class="setting-section">
+            <div class="setting-section-title">Your Personalization</div>
+            <div class="field-group">
+              <label for="prof-name" class="field-label">Display name</label>
+              <input id="prof-name" class="text-input" type="text" placeholder="Your name">
+            </div>
+            <div class="field-group">
+              <label for="prof-location" class="field-label">City (for weather &amp; daily briefing)</label>
+              <input id="prof-location" class="text-input" type="text" placeholder="e.g. Kuala Lumpur">
+            </div>
+            <div class="field-group">
+              <label for="prof-about" class="field-label">About you</label>
+              <textarea id="prof-about" class="text-area" placeholder="Context Libra should keep in mind..."></textarea>
+            </div>
+            <div class="field-group">
+              <label for="prof-instructions" class="field-label">Custom instructions</label>
+              <textarea id="prof-instructions" class="text-area" placeholder="Tone, formatting style, or preferences..."></textarea>
+            </div>
+            <button id="prof-save-btn" class="btn-primary" type="button">Save profile</button>
+          </div>
+        </div>
+
+        <!-- Tab 3: Access & Invites (Host Only) -->
+        <div id="settings-tab-access" class="settings-panel" hidden>
+          <div class="setting-section">
+            <div class="setting-section-title">Friend-Try Sandbox</div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Allow 1-click Guest Trial</div>
+                <div class="setting-desc">Let friends open the link and chat immediately in a 24h sandboxed session</div>
+              </div>
+              <input id="set-guest-trial-check" type="checkbox" checked>
+            </div>
+          </div>
+
+          <div class="setting-section">
+            <div class="setting-section-title">Named Guest Invite Links</div>
+            <div class="inline-form-grid">
+              <input id="invite-label-input" class="text-input" type="text" placeholder="Friend's name (e.g. Alex)">
+              <select id="invite-days-select" class="select-input">
+                <option value="1">1 day</option>
+                <option value="7" selected>7 days</option>
+                <option value="30">30 days</option>
+              </select>
+              <button id="invite-create-btn" class="btn-primary" type="button">Create link</button>
+            </div>
+            <div id="invite-list" class="list-rows"></div>
+          </div>
+
+          <div class="setting-section">
+            <div class="setting-section-title">Registered Accounts</div>
+            <div id="users-list" class="list-rows"></div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Integrations (Host Only — One-Time Google OAuth & GitHub) -->
+        <div id="settings-tab-integrations" class="settings-panel" hidden>
+          <div class="setting-section">
+            <div class="setting-section-title">Google Sign-In (One-Time Setup)</div>
+            <p id="google-cfg-status" class="setting-desc" style="margin-bottom:10px;">Checking configuration...</p>
+            <div class="field-group">
+              <label for="google-redirect-uri" class="field-label">Authorized Redirect URI (Google Cloud Console)</label>
+              <input id="google-redirect-uri" class="text-input" type="text" readonly>
+            </div>
+            <div class="field-group">
+              <label for="google-cid-input" class="field-label">Google OAuth Client ID</label>
+              <input id="google-cid-input" class="text-input" type="text" placeholder="xxxx.apps.googleusercontent.com">
+            </div>
+            <div class="field-group">
+              <label for="google-csec-input" class="field-label">Google OAuth Client Secret (leave blank to keep saved)</label>
+              <input id="google-csec-input" class="text-input" type="password" placeholder="GOCSPX-...">
+            </div>
+            <button id="google-cfg-save-btn" class="btn-primary" type="button">Save permanently</button>
+          </div>
+
+          <div class="setting-section">
+            <div class="setting-section-title">GitHub Issue Sync</div>
+            <p id="github-cfg-status" class="setting-desc" style="margin-bottom:10px;">Checking GitHub status...</p>
+            <div class="field-group">
+              <label for="github-repo-input" class="field-label">Repository (owner/repo)</label>
+              <input id="github-repo-input" class="text-input" type="text" placeholder="owner/LibraAi">
+            </div>
+            <div class="field-group">
+              <label for="github-pat-input" class="field-label">Personal Access Token</label>
+              <input id="github-pat-input" class="text-input" type="password" placeholder="ghp_...">
+            </div>
+            <button id="github-cfg-save-btn" class="btn-primary" type="button">Verify &amp; save GitHub</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- OFFLINE SCREENSHOT ENGINE -->
-  <script src="/static/html2canvas.min.js"></script>
-  <!-- MAIN SCRIPT -->
-  <script src="/static/prism.min.js?v=10.4.0"></script>
-  <script src="/static/app.js?v=2026120501"></script>
+  <!-- Toast Shelf -->
+  <div id="toast-shelf" class="toast-shelf" aria-live="polite"></div>
+
+  <script src="/static/prism.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
 </body>
 </html>

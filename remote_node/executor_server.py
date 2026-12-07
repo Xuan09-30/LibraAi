@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import hmac
 import io
+import json
 import os
+import platform
 import re
 import shutil
+import socket
 import subprocess
 import time
 import urllib.request
-import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
@@ -42,6 +44,15 @@ try:
 except ImportError:
     mss = None
     MSS_AVAILABLE = False
+
+try:
+    import psutil  # type: ignore
+    PSUTIL_AVAILABLE = True
+except ImportError:
+    psutil = None
+    PSUTIL_AVAILABLE = False
+
+_SERVER_START_TIME = time.monotonic()
 
 
 PLACEHOLDER_TOKENS = frozenset({
@@ -102,14 +113,14 @@ def is_valid_server_token(token: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 class MoveRequest(BaseModel):
-    x: int = Field(..., ge=0, le=16384)
-    y: int = Field(..., ge=0, le=16384)
+    x: int = Field(..., ge=0)
+    y: int = Field(..., ge=0)
     duration: float = Field(0.0, ge=0.0, le=3.0)
 
 
 class ClickRequest(BaseModel):
-    x: Optional[int] = Field(None, ge=0, le=16384)
-    y: Optional[int] = Field(None, ge=0, le=16384)
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
     button: str = Field("left")
     clicks: int = Field(1, ge=1, le=3)
     verify_change: bool = Field(True)
@@ -125,8 +136,8 @@ class ClickRequest(BaseModel):
 
 class ScrollRequest(BaseModel):
     clicks: int = Field(..., ge=-50, le=50)
-    x: Optional[int] = Field(None, ge=0, le=16384)
-    y: Optional[int] = Field(None, ge=0, le=16384)
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
 
 
 class PressRequest(BaseModel):
@@ -616,6 +627,125 @@ class ExecutorBackend:
             "cdp_port": port,
         }
 
+    def get_capabilities(self) -> Dict[str, Any]:
+        """Returns structured node capabilities for Desktop GUI and RemoteTaskClient."""
+        w, h = self.get_screen_size()
+        browser = self.get_browser_status()
+        return {
+            "node_version": "1.1.0",
+            "protocol_version": 1,
+            "display": self.display,
+            "screen_size": [w, h],
+            "gui_control": True,
+            "screenshot": bool(PIL_AVAILABLE and MSS_AVAILABLE),
+            "browser_cdp": {
+                "available": bool(self.find_browser_binary() or browser.get("running")),
+                "running": bool(browser.get("running", False)),
+                "cdp_port": int(browser.get("cdp_port", self.default_cdp_port)),
+                "tabs_count": int(browser.get("tabs_count", 0)),
+            },
+            "input_backends": {
+                "xdotool": self.has_xdotool(),
+                "wmctrl": self.has_wmctrl(),
+                "mss": MSS_AVAILABLE,
+                "pillow": PIL_AVAILABLE,
+            },
+            "ollama_installed": shutil.which("ollama") is not None,
+            "task_offload_ready": True,
+            "supported_targets": ["gui_automation", "browser_cdp"],
+        }
+
+    @staticmethod
+    def _read_proc_meminfo_gb() -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Linux `/proc/meminfo` fallback when `psutil` is not installed on the node."""
+        if not os.path.isfile("/proc/meminfo"):
+            return None, None, None
+        mem_kb: Dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split(":", 1)
+                    if len(parts) != 2:
+                        continue
+                    key = parts[0].strip()
+                    val_tokens = parts[1].strip().split()
+                    if val_tokens and val_tokens[0].isdigit():
+                        mem_kb[key] = int(val_tokens[0])
+            total_kb = mem_kb.get("MemTotal")
+            if not total_kb or total_kb <= 0:
+                return None, None, None
+            avail_kb = mem_kb.get("MemAvailable")
+            if avail_kb is None:
+                avail_kb = mem_kb.get("MemFree", 0) + mem_kb.get("Buffers", 0) + mem_kb.get("Cached", 0)
+            used_kb = max(0, total_kb - avail_kb)
+            gb_div = 1024.0 * 1024.0
+            total_gb = round(total_kb / gb_div, 2)
+            used_gb = round(used_kb / gb_div, 2)
+            pct = round((used_kb / float(total_kb)) * 100.0, 1)
+            return total_gb, used_gb, pct
+        except Exception:
+            return None, None, None
+
+    def get_system_info(self) -> Dict[str, Any]:
+        """Returns host OS, CPU, RAM, disk, load average, and server uptime metadata."""
+        cpu_percent: Optional[float] = None
+        ram_total_gb: Optional[float] = None
+        ram_used_gb: Optional[float] = None
+        ram_percent: Optional[float] = None
+
+        if PSUTIL_AVAILABLE and psutil is not None:
+            try:
+                cpu_percent = round(float(psutil.cpu_percent(interval=None)), 1)
+            except Exception:
+                cpu_percent = None
+            try:
+                vm = psutil.virtual_memory()
+                ram_total_gb = round(vm.total / (1024.0 ** 3), 2)
+                ram_used_gb = round(vm.used / (1024.0 ** 3), 2)
+                ram_percent = round(float(vm.percent), 1)
+            except Exception:
+                ram_total_gb, ram_used_gb, ram_percent = self._read_proc_meminfo_gb()
+        else:
+            ram_total_gb, ram_used_gb, ram_percent = self._read_proc_meminfo_gb()
+
+        disk_total_gb: Optional[float] = None
+        disk_free_gb: Optional[float] = None
+        try:
+            disk_root = (os.path.splitdrive(os.getcwd())[0] + "\\") if os.name == "nt" else "/"
+            if os.name == "nt" and disk_root == "\\":
+                disk_root = "C:\\"
+            total_d, _used_d, free_d = shutil.disk_usage(disk_root)
+            disk_total_gb = round(total_d / (1024.0 ** 3), 2)
+            disk_free_gb = round(free_d / (1024.0 ** 3), 2)
+        except Exception:
+            pass
+
+        load_avg: Optional[List[float]] = None
+        if hasattr(os, "getloadavg"):
+            try:
+                load_avg = [round(float(x), 2) for x in os.getloadavg()]
+            except Exception:
+                load_avg = None
+
+        return {
+            "hostname": socket.gethostname(),
+            "os": platform.system(),
+            "os_release": platform.release(),
+            "platform": platform.platform(),
+            "arch": platform.machine(),
+            "python_version": platform.python_version(),
+            "cpu_count": int(os.cpu_count() or 1),
+            "cpu_percent": cpu_percent,
+            "ram_total_gb": ram_total_gb,
+            "ram_used_gb": ram_used_gb,
+            "ram_percent": ram_percent,
+            "disk_total_gb": disk_total_gb,
+            "disk_free_gb": disk_free_gb,
+            "load_avg": load_avg,
+            "uptime_sec": round(max(0.0, time.monotonic() - _SERVER_START_TIME), 2),
+            "psutil_available": bool(PSUTIL_AVAILABLE and psutil is not None),
+        }
+
 
 # ---------------------------------------------------------------------------
 # FastAPI Application Factory
@@ -791,6 +921,14 @@ def create_app(
     @app.get("/browser/status", dependencies=[Depends(require_auth)])
     def browser_status(cdp_port: Optional[int] = Query(None, ge=1024, le=65535)) -> Dict[str, Any]:
         return exec_backend.get_browser_status(cdp_port=cdp_port)
+
+    @app.get("/capabilities", dependencies=[Depends(require_auth)])
+    def capabilities() -> Dict[str, Any]:
+        return exec_backend.get_capabilities()
+
+    @app.get("/system", dependencies=[Depends(require_auth)])
+    def system_info() -> Dict[str, Any]:
+        return exec_backend.get_system_info()
 
     return app
 

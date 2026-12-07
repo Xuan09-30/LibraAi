@@ -10,10 +10,10 @@ window focus, and Chromium CDP actions to a dedicated Ubuntu execution node
 from __future__ import annotations
 
 import io
-import json
 import os
 import time
-from typing import Any, Dict, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlencode
 
 import requests
@@ -25,14 +25,24 @@ except ImportError:
     Image = None
     PIL_AVAILABLE = False
 
+from core.config_manager import (
+    delete_secret,
+    get_secret,
+    load_section,
+    save_local_config_section,
+    set_secret,
+)
 from tools.gui_control import GUIControlAgent
 
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
+REMOTE_EXECUTOR_KEYRING_SERVICE = "libra_remote_executor"
+REMOTE_EXECUTOR_KEYRING_KEY = "token"
+
 DEFAULT_REMOTE_EXECUTOR_CONFIG: Dict[str, Any] = {
     "enabled": False,
-    "host": "100.87.162.69",
+    "host": "",
     "port": 8790,
     "novnc_port": 6080,
     "cdp_port": 9222,
@@ -40,7 +50,7 @@ DEFAULT_REMOTE_EXECUTOR_CONFIG: Dict[str, Any] = {
     "token": "",
     "timeout_sec": 10.0,
     "bypass_local_anticheat_guard": True,
-    "label": "Ubuntu Executor (chenserver)",
+    "label": "Ubuntu Executor",
 }
 
 
@@ -61,30 +71,75 @@ def _parse_bool_env(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_masked_or_blank_token(val: Any) -> bool:
+    if val is None or not isinstance(val, str):
+        return True
+    cleaned = val.strip()
+    if not cleaned:
+        return True
+    return set(cleaned) <= {"*", "•"}
+
+
+def _normalize_remote_executor_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(DEFAULT_REMOTE_EXECUTOR_CONFIG)
+    if isinstance(cfg, dict):
+        out.update(cfg)
+
+    out["enabled"] = bool(out.get("enabled", False))
+    out["host"] = str(out.get("host") or "").strip()
+    out["scheme"] = str(out.get("scheme") or "http").strip().lower()
+    if out["scheme"] not in ("http", "https"):
+        out["scheme"] = "http"
+
+    for port_key, default_port in (("port", 8790), ("novnc_port", 6080), ("cdp_port", 9222)):
+        try:
+            pval = int(out.get(port_key, default_port))
+            if not (1 <= pval <= 65535):
+                pval = default_port
+            out[port_key] = pval
+        except (TypeError, ValueError):
+            out[port_key] = default_port
+
+    try:
+        tval = float(out.get("timeout_sec", 10.0))
+        out["timeout_sec"] = max(0.5, min(120.0, tval))
+    except (TypeError, ValueError):
+        out["timeout_sec"] = 10.0
+
+    out["bypass_local_anticheat_guard"] = bool(out.get("bypass_local_anticheat_guard", True))
+    out["label"] = str(out.get("label") or "Ubuntu Executor").strip() or "Ubuntu Executor"
+    out["token"] = str(out.get("token") or "").strip()
+    if "token_in_keyring" in out:
+        out["token_in_keyring"] = bool(out["token_in_keyring"])
+    return out
+
+
 def load_remote_executor_config(project_root: Optional[str] = None) -> Dict[str, Any]:
     """
-    Loads `remote_executor` configuration from:
-      1. `config.json` (defaults, tracked in git with `enabled: false`)
-      2. `config.local.json` (gitignored user secrets & host overrides)
-      3. `LIBRA_REMOTE_EXECUTOR_*` environment variables (highest precedence)
+    Loads `remote_executor` configuration via `core.config_manager`:
+      1. `DEFAULT_REMOTE_EXECUTOR_CONFIG`
+      2. `config.json` (tracked defaults with `enabled: false`)
+      3. `config.local.json` (gitignored user overrides & secrets)
+      4. Optional OS keyring token (`libra_remote_executor/token`) when configured
+      5. `LIBRA_REMOTE_EXECUTOR_*` environment variables (highest precedence)
     """
-    root = project_root or PROJECT_ROOT
-    cfg = dict(DEFAULT_REMOTE_EXECUTOR_CONFIG)
+    cfg = load_section(
+        "remote_executor",
+        defaults=DEFAULT_REMOTE_EXECUTOR_CONFIG,
+        project_root=project_root,
+    )
 
-    for fname in ("config.json", "config.local.json"):
-        path = os.path.join(root, fname)
-        if not os.path.exists(path):
-            continue
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            section = raw.get("remote_executor")
-            if isinstance(section, dict):
-                cfg.update(section)
-        except Exception as e:
-            print(f"[RemoteExecutor Config Warning] Could not read {fname}: {e}")
+    if (
+        not is_remote_token_configured(cfg.get("token"))
+        and "LIBRA_REMOTE_EXECUTOR_TOKEN" not in os.environ
+        and (project_root is None or bool(cfg.get("token_in_keyring")))
+    ):
+        kr_token = get_secret(REMOTE_EXECUTOR_KEYRING_SERVICE, REMOTE_EXECUTOR_KEYRING_KEY)
+        if is_remote_token_configured(kr_token):
+            cfg["token"] = kr_token.strip()
+            cfg["token_in_keyring"] = True
 
-    # Environment variable overrides
+    # Environment variable overrides (highest precedence)
     if "LIBRA_REMOTE_EXECUTOR_ENABLED" in os.environ:
         cfg["enabled"] = _parse_bool_env(os.environ["LIBRA_REMOTE_EXECUTOR_ENABLED"])
     if "LIBRA_REMOTE_EXECUTOR_HOST" in os.environ:
@@ -108,36 +163,121 @@ def load_remote_executor_config(project_root: Optional[str] = None) -> Dict[str,
         cfg["token"] = os.environ["LIBRA_REMOTE_EXECUTOR_TOKEN"].strip()
     if "LIBRA_REMOTE_EXECUTOR_SCHEME" in os.environ:
         cfg["scheme"] = os.environ["LIBRA_REMOTE_EXECUTOR_SCHEME"].strip() or "http"
+    if "LIBRA_REMOTE_EXECUTOR_LABEL" in os.environ:
+        lbl = os.environ["LIBRA_REMOTE_EXECUTOR_LABEL"].strip()
+        if lbl:
+            cfg["label"] = lbl
 
-    # Normalize numeric types
-    cfg["enabled"] = bool(cfg.get("enabled", False))
-    cfg["host"] = str(cfg.get("host") or "").strip()
-    cfg["scheme"] = str(cfg.get("scheme") or "http").strip().lower()
-    if cfg["scheme"] not in ("http", "https"):
-        cfg["scheme"] = "http"
-    try:
-        cfg["port"] = int(cfg.get("port", 8790))
-    except (TypeError, ValueError):
-        cfg["port"] = 8790
-    try:
-        cfg["novnc_port"] = int(cfg.get("novnc_port", 6080))
-    except (TypeError, ValueError):
-        cfg["novnc_port"] = 6080
-    try:
-        cfg["cdp_port"] = int(cfg.get("cdp_port", 9222))
-    except (TypeError, ValueError):
-        cfg["cdp_port"] = 9222
-    try:
-        cfg["timeout_sec"] = float(cfg.get("timeout_sec", 10.0))
-    except (TypeError, ValueError):
-        cfg["timeout_sec"] = 10.0
-    cfg["bypass_local_anticheat_guard"] = bool(cfg.get("bypass_local_anticheat_guard", True))
-    cfg["label"] = str(cfg.get("label") or "Ubuntu Executor").strip()
-
-    return cfg
+    return _normalize_remote_executor_config(cfg)
 
 
-def build_novnc_url(cfg: Dict[str, Any]) -> str:
+def save_remote_executor_config(
+    cfg: Dict[str, Any],
+    *,
+    store_token_in_keyring: bool = False,
+    clear_token: bool = False,
+    project_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically persists `remote_executor` settings to `config.local.json["remote_executor"]`
+    without modifying unrelated sections (such as `web_server` auth secrets) or tracked `config.json`.
+
+    - Blank or masked (`****` / `••••`) token values preserve the existing saved token unless
+      `clear_token=True`.
+    - When `store_token_in_keyring=True`, stores the token in OS keyring and omits plaintext from
+      `config.local.json`, falling back safely to `config.local.json` if keyring is unavailable.
+    """
+    if not isinstance(cfg, dict):
+        raise ValueError("Remote executor configuration updates must be a dictionary.")
+
+    existing_sec = load_section(
+        "remote_executor",
+        defaults=DEFAULT_REMOTE_EXECUTOR_CONFIG,
+        project_root=project_root,
+    )
+    existing_token = str(existing_sec.get("token") or "").strip()
+    existing_in_keyring = bool(existing_sec.get("token_in_keyring", False))
+    if not is_remote_token_configured(existing_token) and (project_root is None or existing_in_keyring):
+        kr_existing = get_secret(REMOTE_EXECUTOR_KEYRING_SERVICE, REMOTE_EXECUTOR_KEYRING_KEY)
+        if is_remote_token_configured(kr_existing):
+            existing_token = kr_existing.strip()
+            existing_in_keyring = True
+
+    updates: Dict[str, Any] = {}
+    for port_key in ("port", "novnc_port", "cdp_port"):
+        if port_key in cfg and cfg[port_key] is not None:
+            try:
+                pval = int(cfg[port_key])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid {port_key}: must be an integer between 1 and 65535.") from exc
+            if not (1 <= pval <= 65535):
+                raise ValueError(f"Invalid {port_key}: {pval} is outside valid range 1..65535.")
+            updates[port_key] = pval
+
+    if "enabled" in cfg:
+        updates["enabled"] = bool(cfg["enabled"])
+    if "host" in cfg:
+        updates["host"] = str(cfg.get("host") or "").strip()
+    if "label" in cfg:
+        updates["label"] = str(cfg.get("label") or "Ubuntu Executor").strip() or "Ubuntu Executor"
+    if "scheme" in cfg:
+        scheme = str(cfg.get("scheme") or "http").strip().lower()
+        updates["scheme"] = scheme if scheme in ("http", "https") else "http"
+    if "timeout_sec" in cfg and cfg["timeout_sec"] is not None:
+        try:
+            tval = float(cfg["timeout_sec"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid timeout_sec: must be numeric.") from exc
+        updates["timeout_sec"] = max(0.5, min(120.0, tval))
+    if "bypass_local_anticheat_guard" in cfg:
+        updates["bypass_local_anticheat_guard"] = bool(cfg["bypass_local_anticheat_guard"])
+
+    incoming_has_token = "token" in cfg
+    incoming_raw = cfg.get("token")
+    if clear_token:
+        if existing_in_keyring or store_token_in_keyring:
+            delete_secret(REMOTE_EXECUTOR_KEYRING_SERVICE, REMOTE_EXECUTOR_KEYRING_KEY)
+        updates["token"] = ""
+        updates["token_in_keyring"] = False
+    else:
+        if incoming_has_token and not _is_masked_or_blank_token(incoming_raw):
+            effective_token = str(incoming_raw).strip()
+            has_explicit_new_token = True
+        else:
+            effective_token = existing_token
+            has_explicit_new_token = False
+
+        if store_token_in_keyring and effective_token:
+            stored = set_secret(REMOTE_EXECUTOR_KEYRING_SERVICE, REMOTE_EXECUTOR_KEYRING_KEY, effective_token)
+            if stored:
+                updates["token"] = ""
+                updates["token_in_keyring"] = True
+            else:
+                updates["token"] = effective_token
+                updates["token_in_keyring"] = False
+        elif has_explicit_new_token:
+            updates["token"] = effective_token
+            updates["token_in_keyring"] = False
+        elif existing_in_keyring and not is_remote_token_configured(existing_sec.get("token")):
+            updates["token"] = ""
+            updates["token_in_keyring"] = True
+        elif effective_token:
+            updates["token"] = effective_token
+            updates["token_in_keyring"] = False
+
+    save_local_config_section(
+        "remote_executor",
+        updates,
+        merge=True,
+        project_root=project_root,
+    )
+    effective = load_remote_executor_config(project_root=project_root)
+    effective["token_configured"] = is_remote_token_configured(effective.get("token"))
+    effective["token_in_keyring"] = bool(updates.get("token_in_keyring", existing_in_keyring and not clear_token))
+    return effective
+
+
+def build_novnc_url(cfg: Dict[str, Any], *, view_only: bool = False) -> str:
     """Builds the noVNC live viewing URL for the remote Ubuntu desktop."""
     host = str(cfg.get("host") or "").strip()
     if not host:
@@ -146,8 +286,22 @@ def build_novnc_url(cfg: Dict[str, Any]) -> str:
     if scheme not in ("http", "https"):
         scheme = "http"
     novnc_port = int(cfg.get("novnc_port", 6080))
-    query = urlencode({"autoconnect": "true", "resize": "scale"})
+    params: Dict[str, str] = {"autoconnect": "true", "resize": "scale"}
+    if view_only:
+        params["view_only"] = "true"
+    query = urlencode(params)
     return f"{scheme}://{host}:{novnc_port}/vnc.html?{query}"
+
+
+def get_remote_executor_status_copy(cfg: Dict[str, Any]) -> str:
+    """Returns clear, user-friendly status copy without raw internal config file jargon."""
+    if not cfg.get("enabled"):
+        return "Ubuntu Executor is turned off. Enable it in Desktop Settings -> Ubuntu Live."
+    if not str(cfg.get("host") or "").strip():
+        return "Ubuntu Executor host address is not configured. Enter your Ubuntu Tailscale IP in Ubuntu Live setup."
+    if not is_remote_token_configured(cfg.get("token")):
+        return "Ubuntu Executor access token is not configured. Add your token in Ubuntu Live setup."
+    return "Ubuntu Executor is enabled and configured."
 
 
 class RemoteGUIControlAgent:
@@ -162,10 +316,9 @@ class RemoteGUIControlAgent:
         self,
         config: Optional[Dict[str, Any]] = None,
         session: Optional[Any] = None,
+        on_action_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
-        cfg = dict(DEFAULT_REMOTE_EXECUTOR_CONFIG)
-        if config:
-            cfg.update(config)
+        cfg = _normalize_remote_executor_config(config or {})
 
         self.config = cfg
         self.host = str(cfg.get("host") or "").strip()
@@ -184,6 +337,26 @@ class RemoteGUIControlAgent:
 
         self._session = session or requests.Session()
         self._last_screen_size: Tuple[int, int] = (1280, 720)
+        self.on_action_callback: Optional[Callable[[Dict[str, Any]], None]] = on_action_callback
+
+    def set_on_action_callback(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+        """Attaches or clears the live desktop Activity Feed action telemetry observer."""
+        self.on_action_callback = callback
+
+    def _emit_action(self, action: str, detail: str, ok: bool) -> None:
+        cb = self.on_action_callback
+        if cb is None:
+            return
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "action": str(action),
+            "detail": str(detail),
+            "ok": bool(ok),
+        }
+        try:
+            cb(event)
+        except Exception:
+            pass
 
     def _headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -236,12 +409,15 @@ class RemoteGUIControlAgent:
     def is_available(self) -> bool:
         return bool(self.health_check(timeout=2.0).get("healthy"))
 
-    def get_novnc_url(self) -> str:
-        return self.novnc_url
+    def get_novnc_url(self, *, view_only: bool = False) -> str:
+        if not view_only:
+            return self.novnc_url
+        return build_novnc_url(self.config, view_only=True)
 
     def get_public_status(self, check_health: bool = True, timeout: float = 2.0) -> Dict[str, Any]:
-        """Returns sanitized status for the Web UI (NEVER includes the secret token)."""
+        """Returns sanitized status for the Desktop UI (NEVER includes the secret token)."""
         health = self.health_check(timeout=timeout) if check_health else {"healthy": False}
+        effective_cfg = {**self.config, "enabled": True, "token": self._token}
         return {
             "enabled": True,
             "label": self.label,
@@ -256,6 +432,7 @@ class RemoteGUIControlAgent:
             "screen_size": health.get("screen_size", list(self._last_screen_size)),
             "display": health.get("display", ""),
             "browser_running": bool(health.get("browser_running", False)),
+            "status_message": get_remote_executor_status_copy(effective_cfg),
             "error": health.get("error", "") if not health.get("healthy") else "",
         }
 
@@ -336,8 +513,10 @@ class RemoteGUIControlAgent:
         try:
             res = self._request_json("POST", "/move", {"x": int(x), "y": int(y), "duration": float(duration)})
             res["remote"] = True
+            self._emit_action("move", f"Moved cursor to ({int(x)}, {int(y)})", res.get("status", "success") != "error")
             return res
         except Exception as e:
+            self._emit_action("move", f"Move to ({x}, {y}) failed: {e}", False)
             return {"status": "error", "action": "move", "remote": True, "message": str(e)}
 
     def scroll(
@@ -356,8 +535,10 @@ class RemoteGUIControlAgent:
                 payload["y"] = int(y)
             res = self._request_json("POST", "/scroll", payload)
             res["remote"] = True
+            self._emit_action("scroll", f"Scrolled {int(clicks)} steps", res.get("status", "success") != "error")
             return res
         except Exception as e:
+            self._emit_action("scroll", f"Scroll failed: {e}", False)
             return {"status": "error", "action": "scroll", "remote": True, "message": str(e)}
 
     def click(
@@ -391,8 +572,15 @@ class RemoteGUIControlAgent:
                 payload["y"] = int(y)
             res = self._request_json("POST", "/click", payload)
             res["remote"] = True
+            coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position"
+            self._emit_action(
+                "click",
+                f"{button} click x{int(clicks)} at {coords}",
+                res.get("status", "success") != "error",
+            )
             return res
         except Exception as e:
+            self._emit_action("click", f"Click failed: {e}", False)
             return {
                 "status": "error",
                 "action": "click",
@@ -424,8 +612,10 @@ class RemoteGUIControlAgent:
         try:
             res = self._request_json("POST", "/press", {"key": clean_key})
             res["remote"] = True
+            self._emit_action("press_key", f"Pressed key '{clean_key}'", res.get("status", "success") != "error")
             return res
         except Exception as e:
+            self._emit_action("press_key", f"Key press '{clean_key}' failed: {e}", False)
             return {
                 "status": "error",
                 "action": "press_key",
@@ -449,8 +639,10 @@ class RemoteGUIControlAgent:
         try:
             res = self._request_json("POST", "/hotkey", {"keys": clean_keys})
             res["remote"] = True
+            self._emit_action("hotkey", f"Pressed hotkey {'+'.join(clean_keys)}", res.get("status", "success") != "error")
             return res
         except Exception as e:
+            self._emit_action("hotkey", f"Hotkey {'+'.join(clean_keys)} failed: {e}", False)
             return {
                 "status": "error",
                 "action": "hotkey",
@@ -473,8 +665,10 @@ class RemoteGUIControlAgent:
         try:
             res = self._request_json("POST", "/type", {"text": text, "interval": float(interval)})
             res["remote"] = True
+            self._emit_action("type_text", f"Typed {len(text or '')} chars", res.get("status", "success") != "error")
             return res
         except Exception as e:
+            self._emit_action("type_text", f"Typing {len(text or '')} chars failed: {e}", False)
             return {
                 "status": "error",
                 "action": "type_text",
@@ -486,8 +680,11 @@ class RemoteGUIControlAgent:
     def focus_window_by_title(self, title_substring: str) -> bool:
         try:
             res = self._request_json("POST", "/focus_window", {"title": title_substring}, timeout=4.0)
-            return bool(res.get("focused"))
-        except Exception:
+            focused = bool(res.get("focused"))
+            self._emit_action("focus_window", f"Focus window '{title_substring}'", focused)
+            return focused
+        except Exception as e:
+            self._emit_action("focus_window", f"Focus window '{title_substring}' failed: {e}", False)
             return False
 
     def select_chrome_profile_ui(self, profile_index: int = 0, dry_run: bool = False) -> Dict[str, Any]:
@@ -527,6 +724,7 @@ class RemoteGUIControlAgent:
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         if mark_id not in mark_dict:
+            self._emit_action("click_mark", f"Mark [{mark_id}] not found in Set-of-Mark index", False)
             return {
                 "status": "error",
                 "remote": True,
@@ -556,8 +754,11 @@ class RemoteGUIControlAgent:
                 payload["url"] = url
             res = self._request_json("POST", "/browser/launch", payload, timeout=max(self.timeout_sec, 12.0))
             res["remote"] = True
+            target_desc = f" ({url})" if url else ""
+            self._emit_action("launch_browser", f"Launched remote browser{target_desc}", res.get("status", "success") != "error")
             return res
         except Exception as e:
+            self._emit_action("launch_browser", f"Launch remote browser failed: {e}", False)
             return {"status": "error", "remote": True, "message": str(e)}
 
     def get_browser_status(self, cdp_port: Optional[int] = None) -> Dict[str, Any]:
@@ -568,12 +769,15 @@ class RemoteGUIControlAgent:
             return {"running": False, "cdp_port": int(cdp_port or self.cdp_port), "error": str(e)}
 
 
-def create_gui_control_agent(project_root: Optional[str] = None) -> Any:
+def create_gui_control_agent(
+    project_root: Optional[str] = None,
+    on_action_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Any:
     """
     Factory returning `RemoteGUIControlAgent` when `remote_executor.enabled` is True
-    in config.json/config.local.json (or env), otherwise standard local `GUIControlAgent`.
+    in the unified config (or env), otherwise standard local `GUIControlAgent`.
     """
     cfg = load_remote_executor_config(project_root=project_root)
     if cfg.get("enabled") and cfg.get("host"):
-        return RemoteGUIControlAgent(config=cfg)
+        return RemoteGUIControlAgent(config=cfg, on_action_callback=on_action_callback)
     return GUIControlAgent()

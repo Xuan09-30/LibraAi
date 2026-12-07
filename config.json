@@ -1,6 +1,6 @@
 {
     "web_server": {
-        "host": "0.0.0.0",
+        "host": "127.0.0.1",
         "port": 8765,
         "admin_email": "REDACTED",
         "access_token": "YOUR_WEB_ACCESS_TOKEN"
@@ -72,13 +72,13 @@
     },
     "remote_executor": {
         "enabled": false,
-        "label": "Ubuntu Executor (chenserver)",
-        "host": "100.87.162.69",
+        "label": "Ubuntu Executor",
+        "host": "",
         "port": 8790,
         "novnc_port": 6080,
         "cdp_port": 9222,
         "scheme": "http",
-        "token": "YOUR_REMOTE_EXECUTOR_TOKEN",
+        "token": "",
         "timeout_sec": 10.0,
         "bypass_local_anticheat_guard": true
     }

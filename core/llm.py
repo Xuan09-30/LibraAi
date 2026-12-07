@@ -211,6 +211,55 @@ class LocalLLM:
         elif event == "exit_gaming":
             self._gaming_abort_event.clear()
 
+    def reload_remote_executor(
+        self,
+        on_action_callback: Optional[Any] = None,
+        project_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Hot-reloads the remote Ubuntu execution agent from the unified config without
+        restarting Project Libra, updating both `self.gui_control` and `self.spatial`.
+        """
+        from tools.remote_gui_control import (
+            get_remote_executor_status_copy,
+            is_remote_token_configured,
+            load_remote_executor_config,
+        )
+
+        prev_agent = getattr(self, "gui_control", None)
+        effective_cb = (
+            on_action_callback
+            if on_action_callback is not None
+            else getattr(prev_agent, "on_action_callback", None)
+        )
+
+        cfg = load_remote_executor_config(project_root=project_root)
+        new_agent = create_gui_control_agent(
+            project_root=project_root,
+            on_action_callback=effective_cb,
+        )
+        self.gui_control = new_agent
+
+        is_remote = bool(getattr(new_agent, "is_remote", False))
+        spatial = getattr(self, "spatial", None)
+        if spatial is not None and hasattr(spatial, "set_remote_frame_provider"):
+            if is_remote and hasattr(new_agent, "capture_screenshot"):
+                spatial.set_remote_frame_provider(new_agent.capture_screenshot)
+            else:
+                spatial.set_remote_frame_provider(None)
+
+        return {
+            "enabled": bool(cfg.get("enabled", False)),
+            "is_remote": is_remote,
+            "host": str(cfg.get("host") or ""),
+            "port": int(cfg.get("port", 8790)),
+            "novnc_port": int(cfg.get("novnc_port", 6080)),
+            "cdp_port": int(cfg.get("cdp_port", 9222)),
+            "label": str(cfg.get("label") or "Ubuntu Executor"),
+            "token_configured": is_remote_token_configured(cfg.get("token")),
+            "status_message": get_remote_executor_status_copy(cfg),
+        }
+
     @staticmethod
     def _gaming_deferred_response(action: str = "chat") -> Dict[str, Any]:
         return {

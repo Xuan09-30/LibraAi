@@ -234,12 +234,12 @@ class TestPhase10WebPWA(unittest.TestCase):
     # 4. PWA STATIC ASSETS TESTS
     # -----------------------------------------------------------------------
     def test_10_pwa_static_assets(self):
-        """Test 10: Root, manifest.json, sw.js, and Three.js static assets are served."""
+        """Test 10: Root, manifest.json, sw.js, and redesigned static assets are served."""
         # Index HTML
         res_root = self.client.get("/")
         self.assertEqual(res_root.status_code, 200)
-        self.assertIn("<title>Project Libra // Remote Web Agent</title>", res_root.text)
-        self.assertIn("three.min.js", res_root.text)
+        self.assertIn("<title>Libra — Local-First AI Companion</title>", res_root.text)
+        self.assertIn("tokens.css", res_root.text)
 
         # Manifest JSON
         res_mf = self.client.get("/manifest.json")

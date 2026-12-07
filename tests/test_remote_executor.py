@@ -452,27 +452,17 @@ def test_web_api_remote_executor_host_only_rbac_and_no_token_leak(monkeypatch, t
     web_app = create_web_app(hub=dummy_hub, config_path=str(cfg_file))
     client = TestClient(web_app)
 
-    # Guest token MUST get 403 Forbidden on both endpoints
+    # Security Boundary (F5): Ubuntu Live / remote-executor routes MUST NOT exist on the public web server (404 for both guest and host)
     r_guest_status = client.get("/api/remote-executor/status", headers={"Authorization": "Bearer guest_tok_123"})
-    assert r_guest_status.status_code == 403
+    assert r_guest_status.status_code == 404
     r_guest_launch = client.post("/api/remote-executor/launch-browser", headers={"Authorization": "Bearer guest_tok_123"})
-    assert r_guest_launch.status_code == 403
+    assert r_guest_launch.status_code == 404
 
-    # Host token gets 200 OK with sanitized status and ZERO token leakage
     r_host_status = client.get("/api/remote-executor/status", headers={"Authorization": "Bearer host_master_token_1234567890"})
-    assert r_host_status.status_code == 200
-    body = r_host_status.json()
-    assert body["enabled"] is True
-    assert body["healthy"] is True
-    assert body["active_on_runtime"] is True
-    assert "100.87.162.69:6080/vnc.html" in body["novnc_url"]
-    assert VALID_TEST_TOKEN not in json.dumps(body)
-
-    # Host can launch remote browser via API
+    assert r_host_status.status_code == 404
     r_host_launch = client.post(
         "/api/remote-executor/launch-browser",
         json={"url": "https://wikipedia.org"},
         headers={"Authorization": "Bearer host_master_token_1234567890"},
     )
-    assert r_host_launch.status_code == 200
-    assert r_host_launch.json()["status"] == "success"
+    assert r_host_launch.status_code == 404

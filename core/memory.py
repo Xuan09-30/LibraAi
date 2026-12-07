@@ -4,10 +4,22 @@ import re
 
 import hmac
 import json
+import threading
+import time
 
 import sqlite3
 
-import sqlite_vec
+try:
+
+    import sqlite_vec
+
+    SQLITE_VEC_AVAILABLE = True
+
+except ImportError:
+
+    sqlite_vec = None
+
+    SQLITE_VEC_AVAILABLE = False
 
 import requests
 
@@ -119,6 +131,8 @@ class SemanticMemory:
         os.makedirs(self.vault_dir, exist_ok=True)
 
         self._is_syncing_from_disk = False
+        self._vault_write_lock = threading.RLock()
+        self._recent_vault_writes: Dict[str, List[Tuple[float, str]]] = {}
 
         self._vault_observer = None
 
@@ -140,9 +154,10 @@ class SemanticMemory:
                     conn.execute("PRAGMA busy_timeout = 15000;")
                 except Exception:
                     pass
-                conn.enable_load_extension(True)
-                sqlite_vec.load(conn)
-                conn.enable_load_extension(False)
+                if SQLITE_VEC_AVAILABLE and sqlite_vec is not None:
+                    conn.enable_load_extension(True)
+                    sqlite_vec.load(conn)
+                    conn.enable_load_extension(False)
                 self._shared_conn = conn
             return self._shared_conn
 
@@ -154,9 +169,10 @@ class SemanticMemory:
             conn.execute("PRAGMA cache_size = -64000;")
         except Exception:
             pass
-        conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
-        conn.enable_load_extension(False)
+        if SQLITE_VEC_AVAILABLE and sqlite_vec is not None:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
         return conn
 
     def _init_db(self):
@@ -223,17 +239,19 @@ class SemanticMemory:
 
         # 2. Vector virtual table using vec0
 
-        cursor.execute(f"""
+        if SQLITE_VEC_AVAILABLE:
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS vec_facts USING vec0(
+            cursor.execute(f"""
 
-                fact_id INTEGER PRIMARY KEY,
+                CREATE VIRTUAL TABLE IF NOT EXISTS vec_facts USING vec0(
 
-                embedding float[{self.dim}] distance_metric=cosine
+                    fact_id INTEGER PRIMARY KEY,
 
-            )
+                    embedding float[{self.dim}] distance_metric=cosine
 
-        """)
+                )
+
+            """)
 
         # 3. Preferences table for key-value backwards compatibility
 
@@ -297,17 +315,19 @@ class SemanticMemory:
 
         # 5. Episodic vector index table using vec0
 
-        cursor.execute(f"""
+        if SQLITE_VEC_AVAILABLE:
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS vec_episodes USING vec0(
+            cursor.execute(f"""
 
-                episode_id INTEGER PRIMARY KEY,
+                CREATE VIRTUAL TABLE IF NOT EXISTS vec_episodes USING vec0(
 
-                embedding float[{self.dim}] distance_metric=cosine
+                    episode_id INTEGER PRIMARY KEY,
 
-            )
+                    embedding float[{self.dim}] distance_metric=cosine
 
-        """)
+                )
+
+            """)
 
         # 6. Counterfactual correction lessons table (v8.0 + Tier 2 Expiry & Conflict Resolution)
 
@@ -380,17 +400,19 @@ class SemanticMemory:
 
         # 7. Vector virtual table for lessons using vec0 (v8.0)
 
-        cursor.execute(f"""
+        if SQLITE_VEC_AVAILABLE:
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS vec_lessons USING vec0(
+            cursor.execute(f"""
 
-                lesson_id INTEGER PRIMARY KEY,
+                CREATE VIRTUAL TABLE IF NOT EXISTS vec_lessons USING vec0(
 
-                embedding float[{self.dim}] distance_metric=cosine
+                    lesson_id INTEGER PRIMARY KEY,
 
-            )
+                    embedding float[{self.dim}] distance_metric=cosine
 
-        """)
+                )
+
+            """)
 
         # 8. Markovian Context State Table (v11.0 / Phase 1)
 
@@ -774,6 +796,10 @@ class SemanticMemory:
 
         """Checks if existing rows in `facts` lack an embedding in `vec_facts`. If so, embed and backfill them automatically."""
 
+        if not SQLITE_VEC_AVAILABLE or sqlite_vec is None:
+
+            return
+
         try:
 
             conn = self._get_connection()
@@ -901,7 +927,7 @@ class SemanticMemory:
             clean_email = ns_email
             if not category.startswith(f"user:{ns_email}:"):
                 category = f"user:{ns_email}:{category}"
-        emb = self.embed_text(clean_fact)
+        emb = self.embed_text(clean_fact) if SQLITE_VEC_AVAILABLE and sqlite_vec is not None else None
         conn = self._get_connection()
         cursor = conn.cursor()
         fact_id = None
@@ -930,7 +956,7 @@ class SemanticMemory:
                 row_ex = cursor.execute("SELECT id FROM facts WHERE content = ?", (clean_fact,)).fetchone()
                 if row_ex:
                     fact_id = row_ex[0]
-        if fact_id and emb and any(emb):
+        if SQLITE_VEC_AVAILABLE and sqlite_vec is not None and fact_id and emb and any(emb):
             cursor.execute("DELETE FROM vec_facts WHERE fact_id = ?", (fact_id,))
             cursor.execute(
                 "INSERT INTO vec_facts (fact_id, embedding) VALUES (?, ?)",
@@ -970,8 +996,8 @@ class SemanticMemory:
 
         try:
             # 1. Dense Vector KNN leg (sqlite-vec)
-            emb = self.embed_text(clean_query)
-            if emb and any(emb):
+            emb = self.embed_text(clean_query) if SQLITE_VEC_AVAILABLE and sqlite_vec is not None else None
+            if SQLITE_VEC_AVAILABLE and sqlite_vec is not None and emb and any(emb):
                 sql_vec = """
                     SELECT f.id, f.content, f.category, f.created_at, v.distance, COALESCE(f.user_email, '')
                     FROM vec_facts v
@@ -1073,12 +1099,12 @@ class SemanticMemory:
         clean_role = (role or "host").strip().lower()
         is_host_user = (clean_role == "host") and (not clean_email or clean_email in ("REDACTED", "REDACTED"))
 
-        emb = self.embed_text(clean_query)
+        emb = self.embed_text(clean_query) if SQLITE_VEC_AVAILABLE and sqlite_vec is not None else None
         conn = self._get_connection()
         cursor = conn.cursor()
         purged_text = None
 
-        if emb and any(emb):
+        if SQLITE_VEC_AVAILABLE and sqlite_vec is not None and emb and any(emb):
             sql = """
                 SELECT f.id, f.content, v.distance, COALESCE(f.user_email, ''), COALESCE(f.category, '')
                 FROM vec_facts v
@@ -1126,7 +1152,8 @@ class SemanticMemory:
                 sub_match = cursor.fetchone()
             if sub_match:
                 fact_id, content = sub_match
-                cursor.execute("DELETE FROM vec_facts WHERE fact_id = ?", (fact_id,))
+                if SQLITE_VEC_AVAILABLE:
+                    cursor.execute("DELETE FROM vec_facts WHERE fact_id = ?", (fact_id,))
                 cursor.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
                 conn.commit()
                 purged_text = content
@@ -1187,7 +1214,7 @@ class SemanticMemory:
 
         summary_text = f"User: {clean_user} | Assistant: {clean_asst}"
 
-        emb = self.embed_text(summary_text)
+        emb = self.embed_text(summary_text) if SQLITE_VEC_AVAILABLE and sqlite_vec is not None else None
 
         conn = self._get_connection()
 
@@ -1205,7 +1232,7 @@ class SemanticMemory:
 
             episode_id = cursor.lastrowid
 
-            if emb and any(emb):
+            if SQLITE_VEC_AVAILABLE and sqlite_vec is not None and emb and any(emb):
 
                 cursor.execute(
 
@@ -1241,7 +1268,7 @@ class SemanticMemory:
 
         clean_q = (query or "").strip()
 
-        if not clean_q:
+        if not clean_q or not SQLITE_VEC_AVAILABLE or sqlite_vec is None:
 
             return []
 
@@ -1389,25 +1416,31 @@ class SemanticMemory:
 
         cursor = conn.cursor()
 
-        cursor.execute("""
+        try:
 
-            INSERT INTO preferences (pref_key, pref_value, updated_at)
+            clean_val = "" if value is None else str(value).strip()
 
-            VALUES (?, ?, ?)
+            cursor.execute("""
 
-            ON CONFLICT(pref_key) DO UPDATE SET
+                INSERT INTO preferences (pref_key, pref_value, updated_at)
 
-                pref_value=excluded.pref_value,
+                VALUES (?, ?, ?)
 
-                updated_at=excluded.updated_at
+                ON CONFLICT(pref_key) DO UPDATE SET
 
-        """, (key.strip(), value.strip(), datetime.now().isoformat()))
+                    pref_value=excluded.pref_value,
 
-        conn.commit()
+                    updated_at=excluded.updated_at
 
-        if self.db_path != ":memory:":
+            """, (key.strip(), clean_val, datetime.now().isoformat()))
 
-            conn.close()
+            conn.commit()
+
+        finally:
+
+            if self.db_path != ":memory:":
+
+                conn.close()
 
     def record_correction(
         self,
@@ -1456,7 +1489,7 @@ class SemanticMemory:
         except Exception as e:
             print(f"[SemanticMemory LESSONS.md Write Warning]: {e}")
 
-        emb = self.embed_text(clean_trigger)
+        emb = self.embed_text(clean_trigger) if SQLITE_VEC_AVAILABLE and sqlite_vec is not None else None
         conn = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -1470,7 +1503,7 @@ class SemanticMemory:
                 (clean_trigger, clean_mistake, clean_correction, now_dt.isoformat(), exp_iso, clean_email)
             )
             lesson_id = cursor.lastrowid
-            if emb and any(emb):
+            if SQLITE_VEC_AVAILABLE and sqlite_vec is not None and emb and any(emb):
                 cursor.execute(
                     "INSERT INTO vec_lessons (lesson_id, embedding) VALUES (?, ?)",
                     (lesson_id, sqlite_vec.serialize_float32(emb))
@@ -1552,27 +1585,28 @@ class SemanticMemory:
             if not (q_tokens & all_lesson_tokens):
                 return []
 
-            emb = self.embed_text(clean_q)
-            if emb and any(emb):
-                sql = """
-                    SELECT l.id, l.context_trigger, l.error_action, l.corrected_action, v.distance
-                    FROM vec_lessons v
-                    JOIN lessons l ON l.id = v.lesson_id
-                    WHERE v.embedding MATCH ? AND k = 5
-                    ORDER BY v.distance ASC
-                """
-                cursor.execute(sql, (sqlite_vec.serialize_float32(emb),))
-                for lid, trig, err_act, corr_act, dist in cursor.fetchall():
-                    if lid in active_id_set and lid not in seen_ids and float(dist) <= threshold:
-                        matched_lessons.append({
-                            "id": lid,
-                            "context_trigger": trig,
-                            "error_action": err_act,
-                            "corrected_action": corr_act,
-                            "distance": float(dist),
-                            "rule": f"[Rule: In past runs, the user corrected this action with: {corr_act} (avoid: {err_act})]"
-                        })
-                        seen_ids.add(lid)
+            if SQLITE_VEC_AVAILABLE and sqlite_vec is not None:
+                emb = self.embed_text(clean_q)
+                if emb and any(emb):
+                    sql = """
+                        SELECT l.id, l.context_trigger, l.error_action, l.corrected_action, v.distance
+                        FROM vec_lessons v
+                        JOIN lessons l ON l.id = v.lesson_id
+                        WHERE v.embedding MATCH ? AND k = 5
+                        ORDER BY v.distance ASC
+                    """
+                    cursor.execute(sql, (sqlite_vec.serialize_float32(emb),))
+                    for lid, trig, err_act, corr_act, dist in cursor.fetchall():
+                        if lid in active_id_set and lid not in seen_ids and float(dist) <= threshold:
+                            matched_lessons.append({
+                                "id": lid,
+                                "context_trigger": trig,
+                                "error_action": err_act,
+                                "corrected_action": corr_act,
+                                "distance": float(dist),
+                                "rule": f"[Rule: In past runs, the user corrected this action with: {corr_act} (avoid: {err_act})]"
+                            })
+                            seen_ids.add(lid)
 
             return matched_lessons
         except Exception as e:
@@ -1984,7 +2018,7 @@ class SemanticMemory:
 
         clean_email = (user_email or "").strip().lower()
 
-        is_host_user = (clean_role == "host") and (not clean_email or clean_email in ("REDACTED", "REDACTED"))
+        is_host_user = (clean_role == "host")
 
         if not is_host_user:
             ns_prefix = f"user:{clean_email or clean_role}:"
@@ -2059,9 +2093,9 @@ class SemanticMemory:
 
         return fact_id
 
-    def get_semantic_facts(self, entity: Optional[str] = None) -> list[dict]:
+    def get_semantic_facts(self, entity: Optional[str] = None, exclude_guest_namespaces: bool = False) -> list[dict]:
 
-        """Returns verified semantic facts, optionally filtered by entity."""
+        """Returns verified semantic facts, optionally filtered by entity and guest namespaces."""
 
         conn = self._get_connection()
 
@@ -2069,23 +2103,31 @@ class SemanticMemory:
 
         try:
 
+            conditions = []
+
+            params: list = []
+
             if entity:
 
-                cursor.execute(
+                conditions.append("entity = ?")
 
-                    "SELECT id, entity, relation, value, confidence, category, pinned, updated_at FROM semantic_facts WHERE entity = ? ORDER BY pinned DESC, updated_at DESC",
+                params.append(entity.strip().lower())
 
-                    (entity.strip().lower(),)
+            if exclude_guest_namespaces:
 
-                )
+                conditions.append("SUBSTR(LOWER(COALESCE(entity, '')), 1, 5) != 'user:'")
 
-            else:
+                conditions.append("SUBSTR(LOWER(COALESCE(category, '')), 1, 5) != 'user:'")
 
-                cursor.execute(
+            sql = "SELECT id, entity, relation, value, confidence, category, pinned, updated_at FROM semantic_facts"
 
-                    "SELECT id, entity, relation, value, confidence, category, pinned, updated_at FROM semantic_facts ORDER BY pinned DESC, updated_at DESC"
+            if conditions:
 
-                )
+                sql += " WHERE " + " AND ".join(conditions)
+
+            sql += " ORDER BY pinned DESC, updated_at DESC"
+
+            cursor.execute(sql, tuple(params))
 
             rows = cursor.fetchall()
 
@@ -2127,11 +2169,17 @@ class SemanticMemory:
 
                 conn.close()
 
-    def get_vault_facts(self, query: Optional[str] = None, category: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_vault_facts(
+        self,
+        query: Optional[str] = None,
+        category: Optional[str] = None,
+        exclude_guest_namespaces: bool = False,
+    ) -> List[Dict[str, Any]]:
 
         """
 
-        Retrieves Memory Vault facts supporting FTS5 BM25 search and category filtering.
+        Retrieves Memory Vault facts supporting FTS5 BM25 search, category filtering,
+        and optional exclusion of guest-namespaced (`user:*`) rows.
 
         Pinned facts are prioritized.
 
@@ -2176,6 +2224,10 @@ class SemanticMemory:
                         sql += " AND sf.category = ?"
 
                         params.append(clean_c)
+
+                    if exclude_guest_namespaces:
+
+                        sql += " AND SUBSTR(LOWER(COALESCE(sf.entity, '')), 1, 5) != 'user:' AND SUBSTR(LOWER(COALESCE(sf.category, '')), 1, 5) != 'user:'"
 
                     sql += " ORDER BY sf.pinned DESC, bm25(semantic_facts_fts) ASC"
 
@@ -2227,6 +2279,10 @@ class SemanticMemory:
 
                     like_params.append(clean_c)
 
+                if exclude_guest_namespaces:
+
+                    like_sql += " AND SUBSTR(LOWER(COALESCE(entity, '')), 1, 5) != 'user:' AND SUBSTR(LOWER(COALESCE(category, '')), 1, 5) != 'user:'"
+
                 like_sql += " ORDER BY pinned DESC, updated_at DESC"
 
                 cursor.execute(like_sql, tuple(like_params))
@@ -2235,13 +2291,25 @@ class SemanticMemory:
 
                 base_sql = "SELECT id, entity, relation, value, confidence, category, pinned, updated_at FROM semantic_facts"
 
+                conditions = []
+
                 b_params: list = []
 
                 if clean_c:
 
-                    base_sql += " WHERE category = ?"
+                    conditions.append("category = ?")
 
                     b_params.append(clean_c)
+
+                if exclude_guest_namespaces:
+
+                    conditions.append("SUBSTR(LOWER(COALESCE(entity, '')), 1, 5) != 'user:'")
+
+                    conditions.append("SUBSTR(LOWER(COALESCE(category, '')), 1, 5) != 'user:'")
+
+                if conditions:
+
+                    base_sql += " WHERE " + " AND ".join(conditions)
 
                 base_sql += " ORDER BY pinned DESC, updated_at DESC"
 
@@ -2277,13 +2345,28 @@ class SemanticMemory:
 
                 conn.close()
 
+    def get_all_vault_facts(
+        self,
+        query: Optional[str] = None,
+        category: Optional[str] = None,
+        exclude_guest_namespaces: bool = False,
+    ) -> List[Dict[str, Any]]:
+
+        """Contract alias for get_vault_facts supporting optional guest-namespace exclusion."""
+
+        return self.get_vault_facts(
+            query=query,
+            category=category,
+            exclude_guest_namespaces=exclude_guest_namespaces,
+        )
+
     def update_vault_fact(
 
         self,
 
         fact_id: int,
 
-        value: str,
+        value: Optional[str] = None,
 
         category: Optional[str] = None,
 
@@ -2303,9 +2386,15 @@ class SemanticMemory:
 
         try:
 
-            updates = ["value = ?", "updated_at = CURRENT_TIMESTAMP"]
+            updates = ["updated_at = CURRENT_TIMESTAMP"]
 
-            params: list = [value.strip()]
+            params: list = []
+
+            if value is not None:
+
+                updates.append("value = ?")
+
+                params.append(value.strip())
 
             if category is not None:
 
@@ -2548,9 +2637,22 @@ class SemanticMemory:
 
                         pass
 
-            with open(filepath, "w", encoding="utf-8") as nf:
+            abs_path = os.path.abspath(filepath)
+            with self._vault_write_lock:
+                now = time.monotonic()
+                history = [
+                    (ts, body)
+                    for (ts, body) in self._recent_vault_writes.get(abs_path, [])
+                    if (now - ts) < 10.0
+                ]
+                history.append((now, md_content))
+                self._recent_vault_writes[abs_path] = history[-6:]
 
-                nf.write(md_content)
+                tmp_path = f"{filepath}.tmp.{os.getpid()}.{threading.get_ident()}"
+                with open(tmp_path, "w", encoding="utf-8") as nf:
+                    nf.write(md_content)
+                os.replace(tmp_path, filepath)
+                self._recent_vault_writes[abs_path][-1] = (time.monotonic(), md_content)
 
         except Exception as e:
 
@@ -2572,7 +2674,7 @@ class SemanticMemory:
 
         os.makedirs(self.vault_dir, exist_ok=True)
 
-        facts = self.get_semantic_facts()
+        facts = self.get_semantic_facts(exclude_guest_namespaces=True)
 
         for f in facts:
 
@@ -2670,11 +2772,23 @@ class SemanticMemory:
 
             return
 
+        abs_path = os.path.abspath(filepath)
+
         try:
 
-            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            with self._vault_write_lock:
 
-                content = f.read()
+                with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+
+                    content = f.read()
+
+                now = time.monotonic()
+                recent = self._recent_vault_writes.get(abs_path)
+                if recent:
+                    recent = [(ts, body) for (ts, body) in recent if (now - ts) < 5.0]
+                    self._recent_vault_writes[abs_path] = recent
+                    if any(body == content for (_, body) in recent):
+                        return
 
             if not content.startswith("---"):
 
@@ -2834,11 +2948,15 @@ class SemanticMemory:
 
             for k, v in cursor.fetchall():
 
-                if k and v:
+                clean_k = (k or "").strip().lower()
 
-                    self.upsert_semantic_fact("user", k, v, confidence=1.0)
+                if not clean_k or not v or clean_k.startswith(("last_briefing_", "_internal_")):
 
-                    consolidated_count += 1
+                    continue
+
+                self.upsert_semantic_fact("user", k, v, confidence=1.0)
+
+                consolidated_count += 1
 
             # 2. Scan recent episodic logs (last 50 episodes) for durable facts & corrections
 
@@ -3502,9 +3620,9 @@ class SemanticMemory:
 
         self,
 
-        session_id: str = None,
+        session_id: Optional[str] = None,
 
-        title: str = None,
+        title: Optional[str] = None,
 
         client_scope: str = "remote_web",
 
@@ -3512,7 +3630,11 @@ class SemanticMemory:
 
     ) -> str:
 
-        """Creates a new chat session thread in libra_memory.db associated with an email."""
+        """
+        Creates a new chat session thread in libra_memory.db associated with an email.
+        Enforces strict ownership integrity so an existing owned session or protected
+        desktop/history-bearing unowned session can never be hijacked or cleared.
+        """
 
         if not session_id:
 
@@ -3522,11 +3644,53 @@ class SemanticMemory:
 
         stitle = (title or "New Chat").strip()
 
+        clean_email = (user_email or "").strip().lower()
+
         conn = self._get_connection()
 
         cursor = conn.cursor()
 
         try:
+
+            cursor.execute(
+                "SELECT user_email, client_scope FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+
+            existing = cursor.fetchone()
+
+            if existing is not None:
+
+                existing_owner = (existing[0] or "").strip().lower()
+
+                existing_scope = (existing[1] or "").strip().lower()
+
+                if existing_owner:
+
+                    if clean_email != existing_owner:
+
+                        raise PermissionError(
+                            f"Session '{session_id}' is already owned by another user."
+                        )
+
+                elif clean_email:
+
+                    if session_id == "default" or existing_scope == "local_desktop":
+
+                        raise PermissionError(
+                            f"Session '{session_id}' is a protected desktop session."
+                        )
+
+                    cursor.execute(
+                        "SELECT 1 FROM session_messages WHERE session_id = ? LIMIT 1",
+                        (session_id,),
+                    )
+
+                    if cursor.fetchone() is not None:
+
+                        raise PermissionError(
+                            f"Session '{session_id}' already has history and cannot be claimed."
+                        )
 
             cursor.execute("""
 
@@ -3538,21 +3702,81 @@ class SemanticMemory:
 
                     title=excluded.title,
 
-                    user_email=CASE WHEN excluded.user_email != '' THEN excluded.user_email ELSE chat_sessions.user_email END,
+                    user_email=CASE
+
+                        WHEN COALESCE(TRIM(chat_sessions.user_email), '') = ''
+
+                             AND chat_sessions.session_id != 'default'
+
+                             AND COALESCE(LOWER(TRIM(chat_sessions.client_scope)), '') != 'local_desktop'
+
+                            THEN excluded.user_email
+
+                        ELSE chat_sessions.user_email
+
+                    END,
 
                     updated_at=CURRENT_TIMESTAMP
 
-            """, (session_id, stitle, client_scope, (user_email or "").strip().lower()))
+            """, (session_id, stitle, client_scope, clean_email))
 
             conn.commit()
 
             return session_id
+
+        except PermissionError:
+
+            raise
 
         except Exception as e:
 
             print(f"[MemoryCore create_session Error]: {e}")
 
             return session_id
+
+        finally:
+
+            if self.db_path != ":memory:":
+
+                conn.close()
+
+    def get_session_owner(self, session_id: str) -> Optional[str]:
+
+        """
+        Returns normalized lowercase owner email for session_id:
+        - None if the session does not exist
+        - '' if the session exists with no assigned user_email (e.g. 'default' desktop session)
+        - '<email>' if the session is owned by a user
+        """
+
+        if not session_id:
+
+            return None
+
+        conn = self._get_connection()
+
+        cursor = conn.cursor()
+
+        try:
+
+            cursor.execute(
+                "SELECT user_email FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+
+            row = cursor.fetchone()
+
+            if row is None:
+
+                return None
+
+            return (row[0] or "").strip().lower()
+
+        except Exception as e:
+
+            print(f"[MemoryCore get_session_owner Error]: {e}")
+
+            return None
 
         finally:
 
@@ -3570,7 +3794,7 @@ class SemanticMemory:
 
         try:
 
-            if user_email is not None and user_email.strip():
+            if user_email is not None:
 
                 clean_email = user_email.strip().lower()
 
@@ -3582,7 +3806,7 @@ class SemanticMemory:
 
                     FROM chat_sessions
 
-                    WHERE LOWER(user_email) = ?
+                    WHERE LOWER(TRIM(COALESCE(user_email, ''))) = ?
 
                     ORDER BY updated_at DESC
 
@@ -3652,7 +3876,7 @@ class SemanticMemory:
 
                 conn.close()
 
-    def get_session(self, session_id: str, user_email: Optional[str] = None) -> dict:
+    def get_session(self, session_id: str, user_email: Optional[str] = None) -> Optional[dict]:
 
         """Retrieves metadata for a specific chat session with optional user ownership check."""
 
@@ -3662,7 +3886,7 @@ class SemanticMemory:
 
         try:
 
-            if user_email and user_email.strip():
+            if user_email is not None:
 
                 clean_email = user_email.strip().lower()
 
@@ -3674,7 +3898,7 @@ class SemanticMemory:
 
                     FROM chat_sessions
 
-                    WHERE session_id = ? AND LOWER(user_email) = ?
+                    WHERE session_id = ? AND LOWER(TRIM(COALESCE(user_email, ''))) = ?
 
                 """, (session_id, clean_email))
 
@@ -3746,7 +3970,7 @@ class SemanticMemory:
 
         try:
 
-            if user_email and user_email.strip():
+            if user_email is not None:
 
                 clean_email = user_email.strip().lower()
 
@@ -3756,7 +3980,7 @@ class SemanticMemory:
 
                     SET title = ?, updated_at = CURRENT_TIMESTAMP
 
-                    WHERE session_id = ? AND LOWER(user_email) = ?
+                    WHERE session_id = ? AND LOWER(TRIM(COALESCE(user_email, ''))) = ?
 
                 """, (new_title.strip(), session_id, clean_email))
 
@@ -3798,19 +4022,28 @@ class SemanticMemory:
 
         try:
 
-            if user_email and user_email.strip():
+            if user_email is not None:
 
                 clean_email = user_email.strip().lower()
 
                 cursor.execute("""
 
-                    DELETE FROM session_messages 
+                    DELETE FROM session_messages
 
-                    WHERE session_id = ? AND session_id IN (SELECT session_id FROM chat_sessions WHERE LOWER(user_email) = ? OR user_email = '')
+                    WHERE session_id = ? AND session_id IN (
+
+                        SELECT session_id FROM chat_sessions
+
+                        WHERE LOWER(TRIM(COALESCE(user_email, ''))) = ?
+
+                    )
 
                 """, (session_id, clean_email))
 
-                cursor.execute("DELETE FROM chat_sessions WHERE session_id = ? AND (LOWER(user_email) = ? OR user_email = '')", (session_id, clean_email))
+                cursor.execute(
+                    "DELETE FROM chat_sessions WHERE session_id = ? AND LOWER(TRIM(COALESCE(user_email, ''))) = ?",
+                    (session_id, clean_email),
+                )
 
             else:
 
@@ -3852,21 +4085,30 @@ class SemanticMemory:
 
         try:
 
-            if user_email and user_email.strip():
+            if user_email is not None:
 
                 clean_email = user_email.strip().lower()
 
                 cursor.execute("""
 
-                    DELETE FROM session_messages 
+                    DELETE FROM session_messages
 
-                    WHERE session_id IN (SELECT session_id FROM chat_sessions WHERE LOWER(user_email) = ?)
+                    WHERE session_id IN (
+
+                        SELECT session_id FROM chat_sessions
+
+                        WHERE LOWER(TRIM(COALESCE(user_email, ''))) = ?
+
+                    )
 
                 """, (clean_email,))
 
                 msg_count = cursor.rowcount
 
-                cursor.execute("DELETE FROM chat_sessions WHERE LOWER(user_email) = ?", (clean_email,))
+                cursor.execute(
+                    "DELETE FROM chat_sessions WHERE LOWER(TRIM(COALESCE(user_email, ''))) = ?",
+                    (clean_email,),
+                )
 
                 sess_count = cursor.rowcount
 
@@ -3890,7 +4132,7 @@ class SemanticMemory:
 
                 "cleared_messages": msg_count,
 
-                "user_email": user_email or "all"
+                "user_email": user_email if user_email is not None else "all"
 
             }
 
@@ -3932,6 +4174,8 @@ class SemanticMemory:
 
         saved_tokens: int = None,
 
+        user_email: Optional[str] = None,
+
         **kwargs
 
     ) -> int:
@@ -3966,9 +4210,12 @@ class SemanticMemory:
 
         try:
 
-            # 1. Ensure session exists
+            # 1. Ensure session exists and check ownership when caller email is provided
 
-            cursor.execute("SELECT title, turn_count FROM chat_sessions WHERE session_id = ?", (session_id,))
+            cursor.execute(
+                "SELECT title, turn_count, user_email FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            )
 
             row = cursor.fetchone()
 
@@ -3976,13 +4223,15 @@ class SemanticMemory:
 
                 stitle = self.generate_thread_title(content) if role == "user" else "New Chat"
 
+                clean_owner = (user_email or "").strip().lower()
+
                 cursor.execute("""
 
-                    INSERT INTO chat_sessions (session_id, title, client_scope, created_at, updated_at)
+                    INSERT INTO chat_sessions (session_id, title, client_scope, user_email, created_at, updated_at)
 
-                    VALUES (?, ?, 'remote_web', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    VALUES (?, ?, 'remote_web', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 
-                """, (session_id, stitle))
+                """, (session_id, stitle, clean_owner))
 
                 current_title = stitle
 
@@ -3993,6 +4242,18 @@ class SemanticMemory:
                 current_title = row[0]
 
                 current_turns = row[1] or 0
+
+                if user_email is not None:
+
+                    existing_owner = (row[2] or "").strip().lower()
+
+                    clean_caller = user_email.strip().lower()
+
+                    if existing_owner and clean_caller != existing_owner:
+
+                        raise PermissionError(
+                            f"Session '{session_id}' is already owned by another user."
+                        )
 
             # Auto-title if session title is still placeholder and role is user
 
@@ -4053,6 +4314,10 @@ class SemanticMemory:
             conn.commit()
 
             return msg_id
+
+        except PermissionError:
+
+            raise
 
         except Exception as e:
 
@@ -5276,16 +5541,19 @@ class SemanticMemory:
 
                         pass
 
+                raw_lbl = str(label or "Guest").strip()
+                if raw_lbl.lower().startswith("guest-"):
+                    g_email = f"{raw_lbl.lower()}@guest.libra.local"
+                    g_display = "Guest"
+                else:
+                    g_email = f"{raw_lbl.lower().replace(' ', '_')}@guest.local"
+                    g_display = raw_lbl
+
                 return {
-
-                    "email": f"{label.lower().replace(' ', '_')}@guest.local",
-
-                    "display_name": label,
-
+                    "email": g_email,
+                    "display_name": g_display,
                     "role": "guest",
-
                     "token": tok
-
                 }
 
             return None
@@ -5372,9 +5640,9 @@ class SemanticMemory:
 
             return False, f"Invalid role '{new_role}'. Must be 'host' or 'tester'."
 
-        if clean_email == "REDACTED" and role_target != "host":
-
-            return False, "Primary host account 'REDACTED' cannot be demoted."
+        clean_admin = (admin_email or "").strip().lower()
+        if clean_admin and clean_email == clean_admin and role_target != "host":
+            return False, f"Primary host account '{admin_email}' cannot be demoted."
 
         conn = self._get_connection()
 
@@ -5411,10 +5679,9 @@ class SemanticMemory:
         """Allows host to remove a registered user and their sessions."""
 
         clean_email = email.strip().lower()
-
-        if clean_email == "REDACTED":
-
-            return False, "Primary host account 'REDACTED' cannot be deleted."
+        clean_admin = (admin_email or "").strip().lower()
+        if clean_admin and clean_email == clean_admin:
+            return False, f"Primary host account '{admin_email}' cannot be deleted."
 
         conn = self._get_connection()
 
