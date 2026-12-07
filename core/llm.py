@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import threading
 import requests
 import pytz
@@ -11,6 +12,8 @@ from core.memory import MemoryCore, SemanticMemory
 from core.research import HardenedResearchEngine
 from core.scheduler import ReminderEngine
 from core.dispatcher import SafeOSDispatcher
+from core.game_discovery import GameDiscoveryEngine
+from core.app_audit import record_app_audit_event
 from core.folder_watchdog import AutomatedFolderWatchdog
 from core.spatial import SpatialGroundingEngine
 from core.session import SessionManager
@@ -159,6 +162,7 @@ class LocalLLM:
         )
         self.pending_confirmation = None
         self.pending_clarification: Optional[Dict[str, Any]] = None
+        self.pending_app_launch_confirmation: Optional[Dict[str, Any]] = None
         self.chrome_mgr = ChromeProfileManager()
         self.vram_governor = get_vram_governor()
         self._gaming_abort_event = threading.Event()
@@ -283,8 +287,26 @@ class LocalLLM:
                 plan_res["artifacts"] = extracted_artifacts
                 plan_res["voice_response"] = clean_voice
 
+        non_success_statuses = {
+            "error",
+            "failed",
+            "not_found",
+            "blocked",
+            "cancelled",
+            "confirmation_required",
+            "clarification_needed",
+            "stt_guard_ignored",
+            "deferred_for_gaming",
+        }
+        res_status = str(plan_res.get("status") or "").lower().strip()
+        is_non_success = (
+            res_status in non_success_statuses
+            or bool(plan_res.get("requires_confirmation"))
+            or bool(plan_res.get("blocked_by_stt_guard"))
+        )
+
         if not dry_run:
-            if action != "chat":
+            if action != "chat" and not is_non_success:
                 self.habits.record_action(action, str(target))
                 proactive_sugg = (
                     self.habits.get_proactive_suggestion(action, str(target))
@@ -294,33 +316,38 @@ class LocalLLM:
             else:
                 proactive_sugg = None
 
-            if tone_info.get("urgency") == "high":
+            if is_non_success:
+                human_voice = self.persona.strip_robotic_filler(raw_voice) if raw_voice else raw_voice
+            elif tone_info.get("urgency") == "high":
                 human_voice = self.sentiment.modulate_response(
                     raw_voice,
                     tone_info=tone_info,
                     action=action,
-                    target=str(target)
+                    target=str(target),
+                    status=res_status,
                 )
             else:
                 human_voice = self.persona.humanize_response(
                     raw_voice,
                     action_type=action,
-                    context={"target": str(target), "query": str(target)},
+                    context={"target": str(target), "query": str(target), "status": res_status},
                     dry_run=False
                 )
                 if proactive_sugg:
                     human_voice = f"{human_voice} {proactive_sugg}".strip()
 
             plan_res["voice_response"] = human_voice
-            self.session_state["last_action"] = action
+            if not is_non_success:
+                self.session_state["last_action"] = action
             self._record_turn(prompt, human_voice)
         else:
-            if tone_info.get("urgency") == "high":
+            if tone_info.get("urgency") == "high" and not is_non_success:
                 plan_res["voice_response"] = self.sentiment.modulate_response(
                     raw_voice,
                     tone_info=tone_info,
                     action=action,
-                    target=str(target)
+                    target=str(target),
+                    status=res_status,
                 )
 
         if "token_metrics" not in plan_res:
@@ -1275,7 +1302,265 @@ class LocalLLM:
 
         return None
 
-    def plan(self, prompt: str, dry_run: bool = True, client_scope: str = "local_desktop") -> dict:
+    @staticmethod
+    def _is_close_or_negated_launch(q_lower: str, cmd_query: str = "") -> bool:
+        """
+        Returns True if the utterance expresses a close/quit/terminate intent
+        or negates/questions an app launch (e.g. 'don't open Roblox', 'why did you open Roblox',
+        'close the open chrome'). Such inputs must NEVER launch any application.
+        """
+        close_head_re = re.compile(
+            r"^(?:please\s+)?(?:close|shut\s+down|shut\s+off|exit|quit|kill|terminate|"
+            r"end\s+task|force\s+quit|nuke)\b",
+            re.IGNORECASE,
+        )
+        negated_launch_re = re.compile(
+            r"\b(?:don'?t|do\s+not|never|didn'?t(?:\s+ask(?:\s+you)?\s+to)?|"
+            r"did\s+not(?:\s+ask(?:\s+you)?\s+to)?|stop|why\s+did\s+you|did\s+you|"
+            r"not\s+going\s+to|won'?t)\s+(?:open|launch|start|run|play|fire\s+up|boot\s+up)\b",
+            re.IGNORECASE,
+        )
+        for text in (cmd_query or "", q_lower or ""):
+            t = text.strip()
+            if not t:
+                continue
+            if close_head_re.match(t) or negated_launch_re.search(t):
+                return True
+        return False
+
+    @staticmethod
+    def _check_stt_hallucination_guard(
+        prompt: str,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+        *,
+        is_fuzzy: bool = False,
+        allow_short_confirmation: bool = False,
+    ) -> Optional[str]:
+        """
+        Guards voice-originated app launches/closes against Whisper hallucinations.
+        Returns a rejection reason string if the utterance must NOT be acted on, else None.
+        """
+        if input_source != "voice" and stt_meta is None:
+            return None
+
+        meta = stt_meta or {}
+        if meta.get("rejected"):
+            return f"stt_rejected:{meta.get('reject_reason') or 'unknown'}"
+        if meta.get("is_low_confidence"):
+            return "stt_low_confidence"
+        if float(meta.get("no_speech_prob", 0.0) or 0.0) > 0.45:
+            return "stt_high_no_speech_prob"
+        if "avg_logprob" in meta and float(meta.get("avg_logprob", 0.0) or 0.0) < -0.75:
+            return "stt_low_avg_logprob"
+        if "confidence" in meta and float(meta.get("confidence", 1.0) or 1.0) < 0.60:
+            return "stt_low_confidence_score"
+
+        # Strip wake words & punctuation to check actual spoken command length
+        core = re.sub(r"[^a-zA-Z0-9\s]", " ", (prompt or "").lower()).strip()
+        core = re.sub(r"^(?:hey\s+libra|libra|hey|okay|ok|please)\b[\s,]*", "", core).strip()
+        words = [w for w in core.split() if w]
+        if not allow_short_confirmation:
+            if len(core) < 5 or len(words) < 2:
+                return "stt_transcript_too_short"
+
+        if is_fuzzy:
+            return "stt_fuzzy_only_match"
+
+        return None
+
+    def _dispatch_safe_app_launch(
+        self,
+        app_id: str,
+        *,
+        prompt: str,
+        route: str,
+        dry_run: bool = False,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+        confirmed: bool = False,
+        allow_short_voice: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Central guarded app launch dispatcher used by all LocalLLM open_app routes.
+        Enforces:
+          1. Close/negation block
+          2. Protected game explicit-name-only policy (never fuzzy-launches games)
+          3. High fuzzy threshold + 'Did you mean X?' confirmation prompt
+          4. Voice STT hallucination guard (short / low-confidence / fuzzy-only)
+          5. Mandatory local audit logging on every launch, confirmation, or block
+        """
+        norm = (app_id or "").lower().strip()
+        in_allowlist = norm in self.dispatcher.ALLOWLIST
+
+        if in_allowlist:
+            spec = self.dispatcher.get_launch_spec(norm) or {}
+            match_type = "allowlist"
+            fuzzy_score = 1.0
+            requires_conf = False
+            is_game = GameDiscoveryEngine.is_protected_game(norm, spec)
+            resolved_name = spec.get("name") or norm.title()
+            resolved_target = spec.get("target") or spec.get("executable") or spec.get("uri")
+            matched_key = norm
+        else:
+            meta = self.dispatcher.discovery.resolve_app_with_metadata(norm, allow_fuzzy=True)
+            resolved = meta.get("app")
+            match_type = meta.get("match_type", "none")
+            fuzzy_score = float(meta.get("fuzzy_score", 0.0) or 0.0)
+            requires_conf = bool(meta.get("requires_confirmation", False))
+            is_game = bool(meta.get("is_game", False))
+            resolved_name = resolved.get("name", norm.title()) if resolved else None
+            resolved_target = resolved.get("target") if resolved else None
+            matched_key = meta.get("matched_key") or norm
+
+        is_fuzzy_match = match_type in ("fuzzy", "substring")
+
+        # STT Hallucination Guard for voice inputs
+        stt_block = self._check_stt_hallucination_guard(
+            prompt,
+            input_source=input_source,
+            stt_meta=stt_meta,
+            is_fuzzy=is_fuzzy_match and not confirmed,
+            allow_short_confirmation=allow_short_voice,
+        )
+        if stt_block:
+            record_app_audit_event(
+                event="launch_blocked",
+                outcome="blocked",
+                raw_trigger=prompt,
+                route=route,
+                requested_target=app_id,
+                resolved_app=resolved_name,
+                resolved_target=resolved_target,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=is_game,
+                dry_run=dry_run,
+                detail=f"stt_hallucination_guard:{stt_block}",
+                audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+            )
+            return {
+                "action": "chat",
+                "status": "stt_guard_ignored",
+                "blocked_by_stt_guard": True,
+                "stt_guard_reason": stt_block,
+                "args": {},
+                "voice_response": "I didn't catch a clear app launch command—please repeat the app name if you want me to open it.",
+            }
+
+        # Confirmation required for low-score fuzzy matches or any fuzzy match onto a protected game
+        if requires_conf and resolved_name and not confirmed:
+            self.pending_app_launch_confirmation = {
+                "suggested_app": resolved_name,
+                "suggested_key": matched_key,
+                "requested_target": app_id,
+                "fuzzy_score": fuzzy_score,
+                "match_type": match_type,
+                "is_game": is_game,
+                "created_at": time.time(),
+                "raw_trigger": prompt,
+            }
+            confirm_msg = f"Did you mean {resolved_name}? Say yes if you want me to open it."
+            record_app_audit_event(
+                event="launch_confirm_requested",
+                outcome="confirmation_required",
+                raw_trigger=prompt,
+                route=route,
+                requested_target=app_id,
+                resolved_app=resolved_name,
+                resolved_target=resolved_target,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=is_game,
+                dry_run=dry_run,
+                detail=confirm_msg,
+                audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+            )
+            plan_res = {
+                "action": "confirm_app_launch",
+                "status": "confirmation_required",
+                "requires_confirmation": True,
+                "suggested_app": resolved_name,
+                "suggested_key": matched_key,
+                "fuzzy_score": round(fuzzy_score, 4),
+                "match_type": match_type,
+                "is_game": is_game,
+                "args": {"app_id": matched_key, "suggested_app": resolved_name},
+                "voice_response": confirm_msg,
+            }
+            if not dry_run:
+                self._record_turn(prompt, confirm_msg)
+            return plan_res
+
+        # No-match guard: NEVER dispatch or spawn anything when no allowlist/discovered app matched
+        if not in_allowlist and resolved_name is None:
+            not_found_msg = f"I couldn't find an installed application matching '{app_id}'."
+            record_app_audit_event(
+                event="launch_blocked",
+                outcome="not_found",
+                raw_trigger=prompt,
+                route=route,
+                requested_target=app_id,
+                resolved_app=None,
+                resolved_target=None,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=False,
+                dry_run=dry_run,
+                detail=not_found_msg,
+                audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+            )
+            plan_res = {
+                "action": "open_app",
+                "args": {"app_name": app_id, "app_id": app_id, "target_app": app_id},
+                "app_id": app_id,
+                "target_app": app_id,
+                "status": "not_found",
+                "fuzzy_score": round(fuzzy_score, 4),
+                "match_type": match_type,
+                "is_game": False,
+                "voice_response": not_found_msg,
+            }
+            return self._process_response(plan_res, prompt, dry_run=dry_run)
+
+        # Only trigger Game Mode when launching an actual game, not generic utilities/unresolved queries
+        if is_game and (in_allowlist or resolved_name):
+            self.model_mgr.set_game_mode(True, dry_run=dry_run)
+
+        self.last_context["app"] = app_id
+        plan_res = {
+            "action": "open_app",
+            "args": {"app_name": app_id, "app_id": app_id, "target_app": app_id},
+            "app_id": app_id,
+            "target_app": app_id,
+            "fuzzy_score": round(fuzzy_score, 4),
+            "match_type": match_type,
+            "is_game": is_game,
+        }
+        success, msg = self.dispatcher.launch_app(
+            matched_key if confirmed else app_id,
+            dry_run=dry_run,
+            raw_trigger=prompt,
+            route=route,
+            confirmed=confirmed,
+        )
+        plan_res["status"] = "success" if success else "error"
+        if not dry_run and success:
+            if app_id not in self.session_state["active_apps"]:
+                self.session_state["active_apps"].append(app_id)
+            self.session_state["last_target"] = app_id
+            self.session_state["last_action"] = "open_app"
+        plan_res["voice_response"] = normalize_for_tts(msg) if not dry_run else msg
+        return self._process_response(plan_res, prompt, dry_run=dry_run)
+
+    def plan(
+        self,
+        prompt: str,
+        dry_run: bool = True,
+        client_scope: str = "local_desktop",
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+    ) -> dict:
         """
         Plans the action for a given user prompt.
         If dry_run=True, guarantees that:
@@ -1283,6 +1568,62 @@ class LocalLLM:
           - No databases are mutated
           - No outbound web search requests are made
         """
+        # 0.0 Active Pending App-Launch Confirmation ("Did you mean Roblox?")
+        if self.pending_app_launch_confirmation is not None:
+            pending_app = self.pending_app_launch_confirmation
+            age_sec = time.time() - float(pending_app.get("created_at", 0.0) or 0.0)
+            p_low = (prompt or "").lower().strip().rstrip(".?!")
+            # Always clear so confirmation can never leak into later unrelated commands
+            self.pending_app_launch_confirmation = None
+
+            if age_sec <= 60.0 and client_scope == "local_desktop":
+                sugg_name = str(pending_app.get("suggested_app") or "")
+                sugg_key = str(pending_app.get("suggested_key") or sugg_name.lower())
+                confirm_yes = bool(
+                    re.match(
+                        r"^(?:yes|yeah|yep|yup|sure|confirm|go\s+ahead|do\s+it|open\s+it|launch\s+it)"
+                        r"(?:[\s,]+(?:open|launch|start)\s+" + re.escape(sugg_name.lower()) + r")?$",
+                        p_low,
+                    )
+                    or p_low == f"open {sugg_name.lower()}"
+                    or p_low == f"launch {sugg_name.lower()}"
+                    or p_low == f"start {sugg_name.lower()}"
+                )
+                confirm_no = bool(
+                    re.match(r"^(?:no|nope|nah|cancel|never\s*mind|stop|don'?t|do\s+not|abort)\b", p_low)
+                )
+                if confirm_yes:
+                    return self._dispatch_safe_app_launch(
+                        sugg_key,
+                        prompt=prompt,
+                        route="llm.open_app_confirmation_accepted",
+                        dry_run=dry_run,
+                        input_source=input_source,
+                        stt_meta=stt_meta,
+                        confirmed=True,
+                        allow_short_voice=True,
+                    )
+                if confirm_no:
+                    cancel_msg = f"Okay, I won't open {sugg_name}."
+                    record_app_audit_event(
+                        event="launch_blocked",
+                        outcome="cancelled_by_user",
+                        raw_trigger=prompt,
+                        route="llm.open_app_confirmation_declined",
+                        requested_target=sugg_key,
+                        resolved_app=sugg_name,
+                        match_type=str(pending_app.get("match_type") or "fuzzy"),
+                        fuzzy_score=float(pending_app.get("fuzzy_score") or 0.0),
+                        is_game=bool(pending_app.get("is_game", False)),
+                        dry_run=dry_run,
+                        detail=cancel_msg,
+                        audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                    )
+                    plan_res = {"action": "chat", "status": "cancelled", "args": {}, "voice_response": cancel_msg}
+                    if not dry_run:
+                        self._record_turn(prompt, cancel_msg)
+                    return self._process_response(plan_res, prompt, dry_run=dry_run)
+
         # 0. Active Chrome Profile Follow-Up Resolution (within continuous window)
         if self.pending_chrome_profile is not None:
             resolved_p = self.chrome_mgr.resolve_profile(prompt)
@@ -1296,6 +1637,21 @@ class LocalLLM:
                         self.session_state["active_apps"].append("chrome")
                     self.session_state["last_target"] = "chrome"
                     self.session_state["last_action"] = "open_app"
+                record_app_audit_event(
+                    event="launch",
+                    outcome="dry_run" if dry_run else "success",
+                    raw_trigger=prompt,
+                    route="llm.open_app_chrome_followup",
+                    requested_target=p_name,
+                    resolved_app=f"Google Chrome ({p_name})",
+                    resolved_target="chrome.exe",
+                    match_type="exact",
+                    fuzzy_score=1.0,
+                    is_game=False,
+                    dry_run=dry_run,
+                    detail=f"profile={p_dir}",
+                    audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                )
                 plan_res = {
                     "action": "open_app",
                     "app_id": "chrome",
@@ -1934,9 +2290,9 @@ class LocalLLM:
             return plan_res
 
         # Strip conversational filler prefixes for command intent matching
-        # e.g., "Alright, how about you...", "Okay now how about you...", "Can you please can you..."
+        # e.g., "Alright, how about you...", "Okay now how about you...", "Can you please help me..."
         cmd_query = re.sub(
-            r"^(?:(?:alright|okay\s+now|okay|ok|well|now|so|hey\s+libra|libra|first|uhh|um|nevermind|please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|how\s+about\s+you|go\s+ahead\s+and|i\s+want\s+you\s+to|i\s+want\s+to|i\s+need\s+you\s+to)[\s,]+)+",
+            r"^(?:(?:alright|okay\s+now|okay|ok|well|now|so|hey\s+libra|libra|first|uhh|um|nevermind|please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|help\s+me(?:\s+to)?|let\s+me|how\s+about\s+you|go\s+ahead\s+and|i\s+want\s+you\s+to|i\s+want\s+to|i\s+need\s+you\s+to)[\s,]+)+",
             "",
             q_lower
         ).strip()
@@ -1954,8 +2310,11 @@ class LocalLLM:
             r")\b"
         )
         show_ui_match = (
-            re.search(show_ui_patterns, q_lower)
-            or re.search(show_ui_patterns, cmd_query)
+            not self._is_close_or_negated_launch(q_lower, cmd_query)
+            and (
+                re.search(show_ui_patterns, q_lower)
+                or re.search(show_ui_patterns, cmd_query)
+            )
         )
         if show_ui_match:
             if client_scope != "local_desktop":
@@ -2011,43 +2370,46 @@ class LocalLLM:
             )
         )
         if is_awaiting_app and client_scope == "local_desktop":
-            app_cand = q_lower.strip().rstrip(".?!")
-            app_cand = re.sub(r"^(?:please\s+)?(?:launch|open|play|start|run)\s+", "", app_cand).strip()
-            app_cand = re.sub(r"\s+for\s+me$", "", app_cand).strip()
-            if app_cand in self.dispatcher.ALLOWLIST or self.dispatcher.discovery.resolve_app(app_cand):
-                self.session_state["pending_action"] = None
-                app_id = app_cand
+            # Always clear pending_action immediately so it can NEVER stick across unrelated turns
+            self.session_state["pending_action"] = None
+            if not self._is_close_or_negated_launch(q_lower, cmd_query):
+                app_cand = cmd_query.strip().rstrip(".?!")
+                app_cand = re.sub(r"^(?:please\s+)?(?:launch|open|start)\s+", "", app_cand).strip()
+                app_cand = re.sub(r"\s+for\s+me$", "", app_cand).strip()
                 if (
-                    app_id in ["valorant", "steam", "overwatch", "overwatch 2", "cs", "cs2", "apex", "lol", "dota"]
-                    or any(k in app_id for k in ["valo", "overwatch", "counter-strike", "strike", "legends"])
-                    or (self.dispatcher.discovery and self.dispatcher.discovery.resolve_app(app_id))
+                    app_cand
+                    and len(app_cand.split()) <= 4
+                    and not GameDiscoveryEngine.CLOSE_OR_NEGATION_PREFIX_RE.match(app_cand)
                 ):
-                    self.model_mgr.set_game_mode(True, dry_run=dry_run)
+                    meta_cand = (
+                        {"app": {"name": app_cand.title()}, "requires_confirmation": False}
+                        if app_cand in self.dispatcher.ALLOWLIST
+                        else self.dispatcher.discovery.resolve_app_with_metadata(app_cand, allow_fuzzy=True)
+                    )
+                    if meta_cand.get("app") is not None:
+                        return self._dispatch_safe_app_launch(
+                            app_cand,
+                            prompt=prompt,
+                            route="llm.open_app_pending_slot",
+                            dry_run=dry_run,
+                            input_source=input_source,
+                            stt_meta=stt_meta,
+                            allow_short_voice=True,
+                        )
 
-                plan_res = {
-                    "action": "open_app",
-                    "args": {"app_id": app_id, "target_app": app_id},
-                    "app_id": app_id,
-                    "target_app": app_id
-                }
-                if not dry_run:
-                    success, msg = self.dispatcher.launch_app(app_id, dry_run=False)
-                    if success:
-                        if app_id not in self.session_state["active_apps"]:
-                            self.session_state["active_apps"].append(app_id)
-                        self.session_state["last_target"] = app_id
-                        self.session_state["last_action"] = "open_app"
-                    plan_res["voice_response"] = normalize_for_tts(msg)
-                    self._record_turn(prompt, plan_res["voice_response"])
-                else:
-                    plan_res["voice_response"] = f"Allowlisted launch prepared for {app_id}."
-                return plan_res
-
-        # Incomplete launch prompt detection
-        incomplete_launch = re.search(r"^(?:alright,?\s*|okay\s+now,?\s*|can\s+you\s+|please\s+)?(?:launch|open|play|start)[\s\.\?!]*$", q_lower)
+        # Incomplete launch prompt detection (never arm pending_action on noisy/short voice hallucinations)
+        incomplete_launch = re.search(r"^(?:alright,?\s*|okay\s+now,?\s*|can\s+you\s+|please\s+)?(?:launch|open|start)[\s\.\?!]*$", q_lower)
         if incomplete_launch and not any(k in q_lower for k in ["folder", "window", "terminal", "powershell"]):
             if client_scope != "local_desktop":
                 return self._sandbox_blocked_response("open_app", client_scope=client_scope)
+            if self._check_stt_hallucination_guard(prompt, input_source=input_source, stt_meta=stt_meta):
+                return {
+                    "action": "chat",
+                    "status": "stt_guard_ignored",
+                    "blocked_by_stt_guard": True,
+                    "args": {},
+                    "voice_response": "I didn't catch that clearly—please specify the app name if you wanted me to open something.",
+                }
             self.session_state["pending_action"] = "open_app"
             msg = "What application or game would you like me to launch?"
             plan_res = {
@@ -2360,18 +2722,119 @@ class LocalLLM:
             return self._process_response(plan_res, prompt, dry_run=dry_run)
 
         # -------------------------------------------------------------
-        # 8.2 APP CONTROL (Dynamic Game Discovery + Static Allowlist)
+        # 8.2 APP CONTROL (Close Evaluated Strictly BEFORE Open)
         # -------------------------------------------------------------
+        # 8.2A CLOSE APP — Must NEVER fall through to launching any app
+        _NON_APP_CLOSE_TARGETS = {
+            "you", "me", "him", "her", "them", "us", "myself", "yourself",
+            "himself", "herself", "themselves", "everyone", "everybody",
+            "someone", "somebody", "anyone", "anybody", "nobody", "no one",
+            "time", "some time", "it up", "vibe", "mood",
+        }
+        close_app_match = not any(w in q_lower for w in ["skill", "learn", "teach", "how to"]) and (
+            re.search(r"^(?:(?:okay|alright|now|first|please|can\s+you(?:\s+please)?|i\s+want\s+you\s+to|i\s+want\s+to)\s+)*\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?(.+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", cmd_query)
+            or re.search(r"\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", cmd_query)
+            or re.search(r"\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", q_lower)
+        )
+        close_target = ""
+        if close_app_match:
+            close_target = close_app_match.group(1).strip()
+            close_target = re.sub(r"[\.\?!]+$", "", close_target).strip()
+            close_target = re.sub(r"\s+(?:for\s+me|thank\s+you|thanks|please|right\s+now|now|immediately|asap)$", "", close_target, flags=re.IGNORECASE).strip()
+            close_target = re.sub(r"\s+(?:for\s+me|thank\s+you|thanks|please|right\s+now|now|immediately|asap)$", "", close_target, flags=re.IGNORECASE).strip()
+            close_target = re.sub(r"^(?:my|the)\s+", "", close_target, flags=re.IGNORECASE).strip()
+            ct_low = close_target.lower()
+            # Ignore conversational expressions like "I'm gonna kill you" or "kill time"
+            if (
+                not ct_low
+                or ct_low in _NON_APP_CLOSE_TARGETS
+                or ct_low.startswith("you ")
+                or re.search(r"\b(?:gonna|going\s+to|wanna|want\s+to)\s+kill\s+(?:you|me|him|her|them|us)\b", q_lower)
+            ):
+                close_app_match = False
+
+        if close_app_match:
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("close_app", client_scope=client_scope)
+            # STT hallucination guard for voice close commands
+            stt_close_block = self._check_stt_hallucination_guard(
+                prompt,
+                input_source=input_source,
+                stt_meta=stt_meta,
+                is_fuzzy=False,
+            )
+            if stt_close_block:
+                record_app_audit_event(
+                    event="close_blocked",
+                    outcome="blocked",
+                    raw_trigger=prompt,
+                    route="llm.close_app",
+                    requested_target=close_target,
+                    resolved_app=None,
+                    match_type="stt_blocked",
+                    fuzzy_score=0.0,
+                    dry_run=dry_run,
+                    detail=f"stt_hallucination_guard:{stt_close_block}",
+                    audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                )
+                return {
+                    "action": "chat",
+                    "status": "stt_guard_ignored",
+                    "blocked_by_stt_guard": True,
+                    "stt_guard_reason": stt_close_block,
+                    "args": {},
+                    "voice_response": "I didn't catch a clear close command—please repeat which app you want me to close.",
+                }
+
+            target = close_target
+            t_low = target.lower()
+            if any(k in t_low for k in ["this card", "this cord", "dis card", "discord"]):
+                target = "discord"
+            elif t_low in ["this", "this app", "this window", "active", "it", "current window", "active window", "process", "the process"]:
+                target = "active"
+            plan_res = {"action": "close_app", "args": {"app_name": target, "target": target, "target_app": target}, "target": target, "target_app": target}
+            if not dry_run:
+                success = False
+                msg = ""
+                if target == "active":
+                    success, msg = self.dispatcher.close_app("active", dry_run=False, raw_trigger=prompt, route="llm.close_app")
+                    if not success and self.session_state.get("last_target"):
+                        fallback_t = self.session_state["last_target"]
+                        success, msg = self.dispatcher.close_app(fallback_t, dry_run=False, raw_trigger=prompt, route="llm.close_app_fallback")
+                else:
+                    actual_target = self.session_state.get("last_target") if target == "it" else target
+                    success, msg = self.dispatcher.close_app(actual_target or target, dry_run=False, raw_trigger=prompt, route="llm.close_app")
+                if success and target != "active" and target in self.session_state["active_apps"]:
+                    self.session_state["active_apps"].remove(target)
+                plan_res["status"] = (
+                    "success"
+                    if success
+                    else ("blocked" if "protected" in (msg or "").lower() else "not_found")
+                )
+                plan_res["voice_response"] = normalize_for_tts(msg)
+            else:
+                ok_dry, dry_msg = self.dispatcher.close_app(target, dry_run=True, raw_trigger=prompt, route="llm.close_app")
+                plan_res["status"] = "dry_run" if ok_dry else "blocked"
+                plan_res["voice_response"] = (
+                    dry_msg
+                    if not ok_dry
+                    else (f"Terminated {target}." if target != "active" else "Process terminated immediately.")
+                )
+            return self._process_response(plan_res, prompt, dry_run=dry_run)
+
+        # 8.2B OPEN APP — Requires explicit anchored launch intent ("open/launch/start <app>")
         open_app_match = (
-            re.search(r"^(?:please\s+)?(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", cmd_query)
-            or re.search(r"\b(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", cmd_query)
-            or re.search(r"^(?:please\s+)?(?:launch|open|start|run|play|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", q_lower)
+            not self._is_close_or_negated_launch(q_lower, cmd_query)
+            and (
+                re.search(r"^(?:please\s+)?(?:launch|open|start|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", cmd_query)
+                or re.search(r"^(?:please\s+)?(?:launch|open|start|fire\s+up|boot\s+up|spin\s+up)\s+(.+?)[\.\?!]*$", q_lower)
+            )
         )
         if open_app_match:
             raw_app = open_app_match.group(1).strip()
             # Strip trailing conversational politeness / suffixes (e.g. ", can you", "for me", "please", "now")
             raw_app = re.sub(
-                r"(?:[,\s]+(?:can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|if\s+you\s+can|for\s+me|please|thanks|thank\s+you|right\s+now|now|immediately|asap|again))+\s*[\.\?!]*$",
+                r"(?:[,\s]+(?:on\s+(?:my\s+|the\s+)?(?:pc|computer)|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|if\s+you\s+can|for\s+me|please|thanks|thank\s+you|right\s+now|now|immediately|asap|again))+\s*[\.\?!]*$",
                 "",
                 raw_app,
                 flags=re.IGNORECASE,
@@ -2443,6 +2906,35 @@ class LocalLLM:
                 )
             )
             if chrome_profile_match:
+                stt_chrome_block = self._check_stt_hallucination_guard(
+                    prompt,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                    is_fuzzy=False,
+                )
+                if stt_chrome_block:
+                    record_app_audit_event(
+                        event="launch_blocked",
+                        outcome="blocked",
+                        raw_trigger=prompt,
+                        route="llm.open_app_chrome",
+                        requested_target=raw_app,
+                        resolved_app="Google Chrome",
+                        match_type="stt_blocked",
+                        fuzzy_score=1.0,
+                        dry_run=dry_run,
+                        detail=f"stt_hallucination_guard:{stt_chrome_block}",
+                        audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                    )
+                    return {
+                        "action": "chat",
+                        "status": "stt_guard_ignored",
+                        "blocked_by_stt_guard": True,
+                        "stt_guard_reason": stt_chrome_block,
+                        "args": {},
+                        "voice_response": "I didn't catch a clear launch command—please repeat if you want me to open Chrome.",
+                    }
+
                 chrome_profiles = self.chrome_mgr.get_profiles()
                 specific_profile = None
                 if len(chrome_profiles) >= 1:
@@ -2465,6 +2957,21 @@ class LocalLLM:
                             self.session_state["active_apps"].append("chrome")
                         self.session_state["last_target"] = "chrome"
                         self.session_state["last_action"] = "open_app"
+                    record_app_audit_event(
+                        event="launch",
+                        outcome="dry_run" if dry_run else "success",
+                        raw_trigger=prompt,
+                        route="llm.open_app_chrome",
+                        requested_target=raw_app,
+                        resolved_app=f"Google Chrome ({p_name})",
+                        resolved_target="chrome.exe",
+                        match_type="exact",
+                        fuzzy_score=1.0,
+                        is_game=False,
+                        dry_run=dry_run,
+                        detail=f"profile={p_dir}",
+                        audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                    )
                     plan_res = {
                         "action": "open_app",
                         "app_id": "chrome",
@@ -2485,6 +2992,21 @@ class LocalLLM:
                             self.session_state["active_apps"].append("chrome")
                         self.session_state["last_target"] = "chrome"
                         self.session_state["last_action"] = "open_app"
+                    record_app_audit_event(
+                        event="launch",
+                        outcome="dry_run" if dry_run else "success",
+                        raw_trigger=prompt,
+                        route="llm.open_app_chrome",
+                        requested_target=raw_app,
+                        resolved_app="Google Chrome",
+                        resolved_target="chrome.exe",
+                        match_type="exact",
+                        fuzzy_score=1.0,
+                        is_game=False,
+                        dry_run=dry_run,
+                        detail="multi_profile_prompt",
+                        audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                    )
                     plan_res = {
                         "action": "open_app",
                         "app_id": "chrome",
@@ -2502,6 +3024,21 @@ class LocalLLM:
                             self.session_state["active_apps"].append("chrome")
                         self.session_state["last_target"] = "chrome"
                         self.session_state["last_action"] = "open_app"
+                    record_app_audit_event(
+                        event="launch",
+                        outcome="dry_run" if dry_run else "success",
+                        raw_trigger=prompt,
+                        route="llm.open_app_chrome",
+                        requested_target=raw_app,
+                        resolved_app="Google Chrome",
+                        resolved_target="chrome.exe",
+                        match_type="exact",
+                        fuzzy_score=1.0,
+                        is_game=False,
+                        dry_run=dry_run,
+                        detail="default_profile",
+                        audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                    )
                     plan_res = {
                         "action": "open_app",
                         "args": {"app_name": "chrome", "app_id": "chrome", "target_app": "chrome"},
@@ -2515,66 +3052,14 @@ class LocalLLM:
 
             # Guard: workspace mode or game mode commands are delegated to their dedicated sections
             if not (re.search(r"\b(?:coding|study|gaming)\s+(?:mode|workspace)\b", raw_app) or raw_app in ["game mode", "mode"]):
-                app_id = raw_app
-                self.last_context["app"] = app_id
-                # AUTO GAME MODE HOOK: Free VRAM for competitive gaming
-                if (
-                    app_id in ["valorant", "steam", "overwatch", "overwatch 2", "cs", "cs2", "apex", "lol", "dota"]
-                    or any(k in app_id for k in ["valo", "overwatch", "counter-strike", "strike", "legends"])
-                    or (self.dispatcher.discovery and self.dispatcher.discovery.resolve_app(app_id))
-                ):
-                    self.model_mgr.set_game_mode(True, dry_run=dry_run)
-
-                plan_res = {"action": "open_app", "args": {"app_name": app_id, "app_id": app_id, "target_app": app_id}, "app_id": app_id, "target_app": app_id}
-                if not dry_run:
-                    success, msg = self.dispatcher.launch_app(app_id, dry_run=False)
-                    if success:
-                        if app_id not in self.session_state["active_apps"]:
-                            self.session_state["active_apps"].append(app_id)
-                        self.session_state["last_target"] = app_id
-                        self.session_state["last_action"] = "open_app"
-                    plan_res["voice_response"] = normalize_for_tts(msg)
-                    self._record_turn(prompt, plan_res["voice_response"])
-                else:
-                    plan_res["voice_response"] = f"Allowlisted launch prepared for {app_id}."
-                return self._process_response(plan_res, prompt, dry_run=dry_run)
-
-        close_app_match = not any(w in q_lower for w in ["skill", "learn", "teach", "how to"]) and (
-            re.search(r"^(?:(?:okay|alright|now|first|please|can\s+you(?:\s+please)?|i\s+want\s+you\s+to|i\s+want\s+to)\s+)*\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?(.+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", cmd_query)
-            or re.search(r"\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", cmd_query)
-            or re.search(r"\b(?:close|shut\s+down|exit|kill|terminate)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)(?:\s+for\s+me|\s+right\s+now|\s+now|\s+immediately|\s+asap|\s+thank\s+you)*[\.\?!]*$", q_lower)
-        )
-        if close_app_match:
-            if client_scope != "local_desktop":
-                return self._sandbox_blocked_response("close_app", client_scope=client_scope)
-            target = close_app_match.group(1).strip()
-            target = re.sub(r"[\.\?!]+$", "", target).strip()
-            target = re.sub(r"\s+(?:for\s+me|thank\s+you|thanks|please|right\s+now|now|immediately|asap)$", "", target, flags=re.IGNORECASE).strip()
-            target = re.sub(r"\s+(?:for\s+me|thank\s+you|thanks|please|right\s+now|now|immediately|asap)$", "", target, flags=re.IGNORECASE).strip()
-            target = re.sub(r"^(?:my|the)\s+", "", target, flags=re.IGNORECASE).strip()
-            t_low = target.lower()
-            if any(k in t_low for k in ["this card", "this cord", "dis card", "discord"]):
-                target = "discord"
-            elif t_low in ["this", "this app", "this window", "active", "it", "current window", "active window", "process", "the process"]:
-                target = "active"
-            plan_res = {"action": "close_app", "args": {"app_name": target, "target": target, "target_app": target}, "target": target, "target_app": target}
-            if not dry_run:
-                success = False
-                msg = ""
-                if target == "active":
-                    success, msg = self.dispatcher.close_app("active", dry_run=False)
-                    if not success and self.session_state.get("last_target"):
-                        fallback_t = self.session_state["last_target"]
-                        success, msg = self.dispatcher.close_app(fallback_t, dry_run=False)
-                else:
-                    actual_target = self.session_state.get("last_target") if target == "it" else target
-                    success, msg = self.dispatcher.close_app(actual_target or target, dry_run=False)
-                if success and target != "active" and target in self.session_state["active_apps"]:
-                    self.session_state["active_apps"].remove(target)
-                plan_res["voice_response"] = normalize_for_tts(msg)
-            else:
-                plan_res["voice_response"] = f"Terminated {target}." if target != "active" else "Process terminated immediately."
-            return self._process_response(plan_res, prompt, dry_run=dry_run)
+                return self._dispatch_safe_app_launch(
+                    raw_app,
+                    prompt=prompt,
+                    route="llm.open_app_explicit",
+                    dry_run=dry_run,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                )
 
         # -------------------------------------------------------------
         # 8.5 SYSTEM TELEMETRY & WINDOW INSPECTION
@@ -3469,23 +3954,45 @@ class LocalLLM:
             elif s_intent == "open_app" and s_slot:
                 if client_scope != "local_desktop":
                     return self._sandbox_blocked_response("open_app", client_scope=client_scope)
-                self.last_context["app"] = s_slot
-                plan_res = {
-                    "action": "open_app",
-                    "args": {"app_id": s_slot, "target_app": s_slot},
-                    "app_id": s_slot,
-                    "target_app": s_slot,
-                }
-                if not dry_run:
-                    success, msg = self.dispatcher.launch_app(s_slot, dry_run=False)
-                    plan_res["voice_response"] = normalize_for_tts(msg)
-                    self._record_turn(prompt, plan_res["voice_response"])
-                else:
-                    plan_res["voice_response"] = f"Allowlisted launch prepared for {s_slot}."
-                return self._process_response(plan_res, prompt, dry_run=dry_run)
+                return self._dispatch_safe_app_launch(
+                    s_slot,
+                    prompt=prompt,
+                    route="llm.open_app_semantic_slang",
+                    dry_run=dry_run,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                )
             elif s_intent == "close_app" and s_slot:
                 if client_scope != "local_desktop":
                     return self._sandbox_blocked_response("close_app", client_scope=client_scope)
+                stt_close_block = self._check_stt_hallucination_guard(
+                    prompt,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                    is_fuzzy=False,
+                )
+                if stt_close_block:
+                    record_app_audit_event(
+                        event="close_blocked",
+                        outcome="blocked",
+                        raw_trigger=prompt,
+                        route="llm.close_app_semantic_slang",
+                        requested_target=s_slot,
+                        resolved_app=None,
+                        match_type="stt_blocked",
+                        fuzzy_score=0.0,
+                        dry_run=dry_run,
+                        detail=f"stt_hallucination_guard:{stt_close_block}",
+                        audit_log_path=getattr(self.dispatcher, "audit_log_path", None),
+                    )
+                    return {
+                        "action": "chat",
+                        "status": "stt_guard_ignored",
+                        "blocked_by_stt_guard": True,
+                        "stt_guard_reason": stt_close_block,
+                        "args": {},
+                        "voice_response": "I didn't catch a clear close command—please repeat which app you want me to close.",
+                    }
                 plan_res = {
                     "action": "close_app",
                     "args": {"target": s_slot, "target_app": s_slot},
@@ -3493,10 +4000,17 @@ class LocalLLM:
                     "target_app": s_slot,
                 }
                 if not dry_run:
-                    _, msg = self.dispatcher.close_app(s_slot, dry_run=False)
+                    ok_c, msg = self.dispatcher.close_app(s_slot, dry_run=False, raw_trigger=prompt, route="llm.close_app_semantic_slang")
+                    plan_res["status"] = (
+                        "success"
+                        if ok_c
+                        else ("blocked" if "protected" in (msg or "").lower() else "not_found")
+                    )
                     plan_res["voice_response"] = normalize_for_tts(msg)
                 else:
-                    plan_res["voice_response"] = f"Terminated {s_slot}."
+                    ok_dry, dry_msg = self.dispatcher.close_app(s_slot, dry_run=True, raw_trigger=prompt, route="llm.close_app_semantic_slang")
+                    plan_res["status"] = "dry_run" if ok_dry else "blocked"
+                    plan_res["voice_response"] = dry_msg if not ok_dry else f"Terminated {s_slot}."
                 return self._process_response(plan_res, prompt, dry_run=dry_run)
 
         # -------------------------------------------------------------
@@ -3705,23 +4219,30 @@ class LocalLLM:
                     loc_slot = raw_loc
             return {"intent": "weather", "slot": loc_slot, "score": 0.88}
 
-        # 2. Casual App Launch Exemplars ("fire up Roblox", "hop on Overwatch", "boot up Valorant")
-        launch_slang = re.search(
-            r"\b(?:fire\s+up|boot\s+up|spin\s+up|hop\s+on|jump\s+into|load\s+up)\s+([a-zA-Z0-9_\-\s]+?)[\.\?!]*$",
-            q_low,
-        )
-        if launch_slang:
-            app_slot = launch_slang.group(1).strip()
-            return {"intent": "open_app", "slot": app_slot, "score": 0.90}
-
-        # 3. Casual App Close Exemplars ("shut off Discord", "nuke Notepad", "force quit Roblox")
+        # 2. Casual App Close Exemplars — checked BEFORE launch slang ("shut off Discord", "nuke Notepad", "force quit Roblox")
         close_slang = re.search(
             r"\b(?:shut\s+off|nuke|force\s+quit|quit\s+out\s+of|end\s+task\s+on)\s+([a-zA-Z0-9_\-\s]+?)[\.\?!]*$",
             q_low,
         )
         if close_slang:
             app_slot = close_slang.group(1).strip()
-            return {"intent": "close_app", "slot": app_slot, "score": 0.89}
+            if app_slot and app_slot not in {"you", "me", "him", "her", "them", "us", "it"}:
+                return {"intent": "close_app", "slot": app_slot, "score": 0.89}
+
+        # 3. Casual App Launch Exemplars — strictly anchored & blocked on close/negation ("fire up Roblox", "boot up Valorant")
+        stripped_cmd = re.sub(
+            r"^(?:(?:hey\s+libra|libra|please|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|go\s+ahead\s+and)[\s,]+)+",
+            "",
+            q_low,
+        ).strip()
+        if not self._is_close_or_negated_launch(q_low, stripped_cmd):
+            launch_slang = re.search(
+                r"^(?:please\s+)?(?:fire\s+up|boot\s+up|spin\s+up)\s+([a-zA-Z0-9_\-\s]+?)[\.\?!]*$",
+                stripped_cmd,
+            )
+            if launch_slang:
+                app_slot = launch_slang.group(1).strip()
+                return {"intent": "open_app", "slot": app_slot, "score": 0.90}
 
         return None
 

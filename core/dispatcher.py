@@ -11,6 +11,7 @@ PSUTIL_AVAILABLE = True
 
 from core.game_discovery import GameDiscoveryEngine
 from core.trust_guard import get_trust_guard, RiskTier
+from core.app_audit import record_app_audit_event
 
 
 class SafeOSDispatcher:
@@ -52,8 +53,10 @@ class SafeOSDispatcher:
         "cmd", "powershell", "pwsh", "regedit", "format", "malicious_app.exe"
     }
 
-    def __init__(self, discovery: GameDiscoveryEngine | None = None):
+    def __init__(self, discovery: GameDiscoveryEngine | None = None, audit_log_path: str | None = None):
         self.discovery = discovery if discovery is not None else GameDiscoveryEngine()
+        self.audit_log_path = audit_log_path
+        self.last_launch_result: dict = {}
 
     @staticmethod
     def _find_riot_client() -> str:
@@ -232,31 +235,172 @@ class SafeOSDispatcher:
 
         return False, f"Failed to dispatch {norm}."
 
-    def launch_app(self, app_id: str, dry_run: bool = False) -> tuple[bool, str]:
+    def launch_app(
+        self,
+        app_id: str,
+        dry_run: bool = False,
+        *,
+        raw_trigger: str = "",
+        route: str = "dispatcher.direct",
+        allow_fuzzy: bool = True,
+        confirmed: bool = False,
+    ) -> tuple[bool, str]:
         """
         Launches an application or game.
         Checks static allowlist first, then queries the Autonomous Game & App Discovery Engine.
-        Enforces security blocking on dangerous shell binaries and isolates processes outside Python venv.
+        Enforces security blocking on dangerous shell binaries, confirmation on low-score fuzzy
+        or fuzzy game matches, audit logging on every attempt, and isolates processes outside venv.
         """
-        norm = app_id.lower().strip()
+        norm = (app_id or "").lower().strip()
+        trigger_text = raw_trigger or app_id or ""
+        self.last_launch_result = {}
+
+        def _finish(
+            ok: bool,
+            msg: str,
+            *,
+            event: str = "launch",
+            outcome: str | None = None,
+            resolved_app: str | None = None,
+            resolved_target: str | None = None,
+            match_type: str = "none",
+            fuzzy_score: float = 0.0,
+            is_game: bool = False,
+            requires_confirmation: bool = False,
+            suggested_key: str | None = None,
+        ) -> tuple[bool, str]:
+            final_outcome = outcome or (
+                "confirmation_required"
+                if requires_confirmation
+                else ("dry_run" if (dry_run and ok) else ("success" if ok else "error"))
+            )
+            self.last_launch_result = {
+                "ok": ok,
+                "status": final_outcome,
+                "message": msg,
+                "requires_confirmation": requires_confirmation,
+                "suggested_app": resolved_app if requires_confirmation else None,
+                "suggested_key": suggested_key if requires_confirmation else None,
+                "resolved_app": resolved_app,
+                "match_type": match_type,
+                "fuzzy_score": round(float(fuzzy_score or 0.0), 4),
+                "is_game": bool(is_game),
+                "route": route,
+            }
+            record_app_audit_event(
+                event=event,
+                outcome=final_outcome,
+                raw_trigger=trigger_text,
+                route=route,
+                requested_target=app_id,
+                resolved_app=resolved_app,
+                resolved_target=resolved_target,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=is_game,
+                dry_run=dry_run,
+                detail=msg,
+                audit_log_path=self.audit_log_path,
+            )
+            return ok, msg
+
+        if not norm:
+            return _finish(
+                False,
+                "No application name specified.",
+                event="launch_blocked",
+                outcome="blocked",
+            )
+
+        # Hard safety guard: close/negation strings must NEVER launch anything
+        if GameDiscoveryEngine.CLOSE_OR_NEGATION_PREFIX_RE.match(norm):
+            return _finish(
+                False,
+                f"Blocked launch for close or negated request '{app_id}'.",
+                event="launch_blocked",
+                outcome="blocked",
+                match_type="blocked_close_or_negation",
+            )
 
         # Blocked dangerous system binaries
         if any(norm == b or norm.endswith(f"\\{b}") or norm.endswith(f"/{b}") for b in self.BLOCKED_BINARIES):
-            return False, f"Application '{app_id}' is not in the approved safety allowlist."
+            return _finish(
+                False,
+                f"Application '{app_id}' is not in the approved safety allowlist.",
+                event="launch_blocked",
+                outcome="blocked",
+            )
 
-        # 1. Check static ALLOWLIST first
+        # 1. Check static ALLOWLIST first (exact match only)
         if norm in self.ALLOWLIST:
             spec = self.get_launch_spec(norm)
             if not spec:
-                return False, f"Application '{app_id}' could not be resolved in the allowlist."
+                return _finish(
+                    False,
+                    f"Application '{app_id}' could not be resolved in the allowlist.",
+                    event="launch_blocked",
+                    outcome="not_found",
+                    match_type="allowlist",
+                    fuzzy_score=1.0,
+                )
+
+            app_display = spec.get("name") or norm.title()
+            spec_target = spec.get("target") or spec.get("executable") or spec.get("uri")
+            is_game = GameDiscoveryEngine.is_protected_game(norm, spec)
 
             if dry_run:
-                return True, f"Allowlisted launch prepared for {norm}."
+                return _finish(
+                    True,
+                    f"Allowlisted launch prepared for {norm}.",
+                    event="launch",
+                    outcome="dry_run",
+                    resolved_app=app_display,
+                    resolved_target=spec_target,
+                    match_type="allowlist",
+                    fuzzy_score=1.0,
+                    is_game=is_game,
+                )
 
-            return self._execute_spec(norm, spec)
+            ok, msg = self._execute_spec(norm, spec)
+            return _finish(
+                ok,
+                msg,
+                event="launch",
+                outcome="success" if ok else "error",
+                resolved_app=app_display,
+                resolved_target=spec_target,
+                match_type="allowlist",
+                fuzzy_score=1.0,
+                is_game=is_game,
+            )
 
-        # 2. Check Autonomous Game & App Discovery Engine
-        resolved = self.discovery.resolve_app(norm)
+        # 2. Check Autonomous Game & App Discovery Engine with match score metadata
+        meta = self.discovery.resolve_app_with_metadata(norm, allow_fuzzy=allow_fuzzy)
+        resolved = meta.get("app")
+        match_type = meta.get("match_type", "none")
+        fuzzy_score = float(meta.get("fuzzy_score", 0.0) or 0.0)
+        is_game = bool(meta.get("is_game", False))
+        requires_conf = bool(meta.get("requires_confirmation", False))
+        matched_key = meta.get("matched_key")
+
+        if resolved and requires_conf and not confirmed:
+            app_name = resolved.get("name", (matched_key or norm).title())
+            target = resolved.get("target")
+            prompt_msg = f"Did you mean {app_name}? Say 'yes' if you want me to open {app_name}."
+            return _finish(
+                False,
+                prompt_msg,
+                event="launch_confirm_requested",
+                outcome="confirmation_required",
+                resolved_app=app_name,
+                resolved_target=target,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=is_game,
+                requires_confirmation=True,
+                suggested_key=matched_key or app_name.lower(),
+            )
+
         if resolved:
             app_name = resolved.get("name", norm.title())
             target = resolved.get("target")
@@ -265,10 +409,30 @@ class SafeOSDispatcher:
             if target:
                 t_lower = target.lower()
                 if any(t_lower.endswith(b) for b in self.BLOCKED_BINARIES):
-                    return False, f"Application '{app_id}' is not in the approved safety allowlist."
+                    return _finish(
+                        False,
+                        f"Application '{app_id}' is not in the approved safety allowlist.",
+                        event="launch_blocked",
+                        outcome="blocked",
+                        resolved_app=app_name,
+                        resolved_target=target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
 
             if dry_run:
-                return True, f"Discovered launch prepared for {app_name} via {launch_type}."
+                return _finish(
+                    True,
+                    f"Discovered launch prepared for {app_name} via {launch_type}.",
+                    event="launch",
+                    outcome="dry_run",
+                    resolved_app=app_name,
+                    resolved_target=target,
+                    match_type=match_type,
+                    fuzzy_score=fuzzy_score,
+                    is_game=is_game,
+                )
 
             try:
                 clean_env = self._get_clean_env()
@@ -280,8 +444,24 @@ class SafeOSDispatcher:
                 if launch_type == "uwp" or (target and target.startswith("shell:AppsFolder")):
                     if sys.platform == "win32":
                         subprocess.Popen(["explorer.exe", target], close_fds=True)
-                        return True, f"Launching {app_name}."
-                    return False, f"UWP launch is only supported on Windows."
+                        return _finish(
+                            True,
+                            f"Launching {app_name}.",
+                            resolved_app=app_name,
+                            resolved_target=target,
+                            match_type=match_type,
+                            fuzzy_score=fuzzy_score,
+                            is_game=is_game,
+                        )
+                    return _finish(
+                        False,
+                        "UWP launch is only supported on Windows.",
+                        resolved_app=app_name,
+                        resolved_target=target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
 
                 # 1. Steam URI or URI protocols (Detached via explorer.exe)
                 elif launch_type == "uri" or (target and target.startswith("steam://")) or (target and target.endswith(".url")):
@@ -298,23 +478,46 @@ class SafeOSDispatcher:
 
                     # Never launch broken ms-windows-store or bare roblox URIs
                     if uri_target.lower().startswith(("ms-windows-store:", "roblox:", "roblox-player:")):
-                        return (
+                        return _finish(
                             False,
                             f"I searched your Start Menu, Steam, and AppData folders, but {app_name} doesn't appear to be installed on this PC.",
+                            event="launch_blocked",
+                            outcome="not_found",
+                            resolved_app=app_name,
+                            resolved_target=uri_target,
+                            match_type=match_type,
+                            fuzzy_score=fuzzy_score,
+                            is_game=is_game,
                         )
 
                     if sys.platform == "win32":
                         subprocess.Popen(["explorer.exe", uri_target], close_fds=True)
                     else:
                         webbrowser.open(uri_target)
-                    return True, f"Launching {app_name}."
+                    return _finish(
+                        True,
+                        f"Launching {app_name}.",
+                        resolved_app=app_name,
+                        resolved_target=uri_target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
 
                 # 2. Executable targets with CLI arguments
                 elif launch_type == "executable" and resolved.get("args"):
                     cmd = [target] + resolved["args"]
                     cwd = os.path.dirname(target) if os.path.exists(target) else None
                     subprocess.Popen(cmd, cwd=cwd, env=clean_env, creationflags=creationflags, close_fds=True)
-                    return True, f"Launching {app_name}."
+                    return _finish(
+                        True,
+                        f"Launching {app_name}.",
+                        resolved_app=app_name,
+                        resolved_target=target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
 
                 # 3. Direct .lnk shortcuts
                 elif (target and target.endswith(".lnk")) or launch_type == "lnk":
@@ -323,22 +526,59 @@ class SafeOSDispatcher:
                     else:
                         cwd = os.path.dirname(target) if os.path.exists(target) else None
                         subprocess.Popen([target], cwd=cwd, env=clean_env, close_fds=True)
-                    return True, f"Launching {app_name}."
+                    return _finish(
+                        True,
+                        f"Launching {app_name}.",
+                        resolved_app=app_name,
+                        resolved_target=target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
 
                 # 4. Direct .exe targets
                 elif (target and target.endswith(".exe")) or launch_type == "executable":
                     cmd = [target]
                     cwd = os.path.dirname(target) if os.path.exists(target) else None
                     subprocess.Popen(cmd, cwd=cwd, env=clean_env, creationflags=creationflags, close_fds=True)
-                    return True, f"Launching {app_name}."
+                    return _finish(
+                        True,
+                        f"Launching {app_name}.",
+                        resolved_app=app_name,
+                        resolved_target=target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
                 else:
-                    return False, f"Unknown launch target for {app_name}."
+                    return _finish(
+                        False,
+                        f"Unknown launch target for {app_name}.",
+                        resolved_app=app_name,
+                        resolved_target=target,
+                        match_type=match_type,
+                        fuzzy_score=fuzzy_score,
+                        is_game=is_game,
+                    )
             except Exception as e:
-                return False, f"Failed to launch {app_name}: {e}"
+                return _finish(
+                    False,
+                    f"Failed to launch {app_name}: {e}",
+                    resolved_app=app_name,
+                    resolved_target=target,
+                    match_type=match_type,
+                    fuzzy_score=fuzzy_score,
+                    is_game=is_game,
+                )
 
-        return (
+        return _finish(
             False,
-            f"Application '{app_id}' is not in the approved safety allowlist or was not found in your Start Menu, Steam, or AppData folders.",
+            f"I couldn't find an installed application matching '{app_id}'.",
+            event="launch_blocked",
+            outcome="not_found",
+            match_type=match_type,
+            fuzzy_score=fuzzy_score,
+            is_game=is_game,
         )
 
     def close_active_window(self, dry_run: bool = False) -> tuple[bool, str]:
@@ -399,29 +639,93 @@ class SafeOSDispatcher:
         except Exception as e:
             return False, f"Error closing active window: {e}"
 
-    def close_app(self, target: str, dry_run: bool = False) -> tuple[bool, str]:
+    def close_app(
+        self,
+        target: str,
+        dry_run: bool = False,
+        *,
+        raw_trigger: str = "",
+        route: str = "dispatcher.direct",
+    ) -> tuple[bool, str]:
         """
         Closes any named user application via psutil process matching or closes the active foreground window,
         while strictly protecting critical Windows and Python system processes.
+        Never launches any application and records every close attempt to the local audit log.
         """
-        raw_norm = target.lower().strip()
+        raw_norm = (target or "").lower().strip()
         raw_norm = re.sub(r"^(?:my|the)\s+", "", raw_norm).strip()
         norm = raw_norm.replace(".exe", "").strip()
+        trigger_text = raw_trigger or target or ""
+
+        def _finish_close(
+            ok: bool,
+            msg: str,
+            *,
+            event: str = "close",
+            outcome: str | None = None,
+            resolved_app: str | None = None,
+            resolved_target: str | None = None,
+            match_type: str = "exact",
+            fuzzy_score: float = 1.0,
+        ) -> tuple[bool, str]:
+            final_outcome = outcome or ("dry_run" if (dry_run and ok) else ("success" if ok else "not_found"))
+            record_app_audit_event(
+                event=event,
+                outcome=final_outcome,
+                raw_trigger=trigger_text,
+                route=route,
+                requested_target=target,
+                resolved_app=resolved_app or (norm.title() if norm else None),
+                resolved_target=resolved_target,
+                match_type=match_type,
+                fuzzy_score=fuzzy_score,
+                is_game=GameDiscoveryEngine.is_protected_game(norm),
+                dry_run=dry_run,
+                detail=msg,
+                audit_log_path=self.audit_log_path,
+            )
+            return ok, msg
 
         # Handle Whisper acoustic slip for Discord ("this card", "this cord")
         if norm in ["this card", "this cord", "dis card", "discord"]:
             norm = "discord"
 
         if norm in ["active", "close_active", "window", "it", "current window", "active window", "this", "this window", "this app"]:
-            return self.close_active_window(dry_run=dry_run)
+            ok, msg = self.close_active_window(dry_run=dry_run)
+            return _finish_close(
+                ok,
+                msg,
+                outcome="dry_run" if (dry_run and ok) else ("success" if ok else "error"),
+                resolved_app="Active Window",
+                resolved_target="foreground_window",
+                match_type="exact",
+                fuzzy_score=1.0,
+            )
 
         # Protect critical Windows & Python system processes
         candidate_exe = f"{norm}.exe"
         if raw_norm in self.PROTECTED_SYSTEM_PROCESSES or candidate_exe in self.PROTECTED_SYSTEM_PROCESSES or norm in self.PROTECTED_SYSTEM_PROCESSES:
-            return False, f"Process '{target}' is a protected critical system process and cannot be terminated."
+            return _finish_close(
+                False,
+                f"Process '{target}' is a protected critical system process and cannot be terminated.",
+                event="close_blocked",
+                outcome="blocked",
+                resolved_app=target,
+                resolved_target=candidate_exe,
+                match_type="exact",
+                fuzzy_score=1.0,
+            )
 
         if dry_run:
-            return True, f"Termination signal prepared for {norm}."
+            return _finish_close(
+                True,
+                f"Termination signal prepared for {norm}.",
+                outcome="dry_run",
+                resolved_app=norm.title(),
+                resolved_target=candidate_exe,
+                match_type="exact",
+                fuzzy_score=1.0,
+            )
 
         aliases = {
             "valorant": ["valorant.exe", "valorant-win64-shipping.exe"],
@@ -437,19 +741,28 @@ class SafeOSDispatcher:
             "calculator": ["calculatorapp.exe", "calc.exe"],
         }
         target_names = set(aliases.get(norm, [candidate_exe, norm]))
+        resolved_app_name = norm.title() if norm else None
+        resolved_exe_hint = candidate_exe
+        close_match_type = "exact" if norm in aliases else "direct"
+        close_score = 1.0 if norm in aliases else 0.0
 
-        # Dynamically inspect discovery engine to resolve target executable
+        # Dynamically inspect discovery engine WITHOUT fuzzy matching (never guess unrelated apps on close)
         if self.discovery:
             try:
-                resolved = self.discovery.resolve_app(norm)
+                meta = self.discovery.resolve_app_with_metadata(norm, allow_fuzzy=False)
+                resolved = meta.get("app") if not meta.get("requires_confirmation") else None
                 if resolved:
+                    close_match_type = meta.get("match_type", "exact")
+                    close_score = float(meta.get("fuzzy_score", 1.0) or 1.0)
                     t_path = resolved.get("target") or ""
                     if t_path.lower().endswith(".exe"):
                         exe_name = os.path.basename(t_path).lower()
                         target_names.add(exe_name)
                         target_names.add(exe_name.replace(".exe", ""))
+                        resolved_exe_hint = exe_name
                     name_str = (resolved.get("name") or "").lower()
                     if name_str:
+                        resolved_app_name = resolved.get("name")
                         target_names.add(f"{name_str}.exe")
                         target_names.add(name_str)
             except Exception:
@@ -494,11 +807,46 @@ class SafeOSDispatcher:
                         except Exception:
                             pass
         except Exception as e:
-            return False, f"Failed to close {target}: {e}"
+            return _finish_close(
+                False,
+                f"Failed to close {target}: {e}",
+                outcome="error",
+                resolved_app=resolved_app_name,
+                resolved_target=resolved_exe_hint,
+                match_type=close_match_type,
+                fuzzy_score=close_score,
+            )
 
         if terminated_count > 0:
-            return True, f"Closed {target.title()} ({terminated_count} process{'es' if terminated_count > 1 else ''} terminated)."
-        return False, f"No active running process found for {target.title()}."
+            return _finish_close(
+                True,
+                f"Closed {target.title()} ({terminated_count} process{'es' if terminated_count > 1 else ''} terminated).",
+                outcome="success",
+                resolved_app=resolved_app_name,
+                resolved_target=resolved_exe_hint,
+                match_type=close_match_type,
+                fuzzy_score=close_score,
+            )
+        return _finish_close(
+            False,
+            f"No active running process found for {target.title()}.",
+            outcome="not_found",
+            resolved_app=resolved_app_name,
+            resolved_target=resolved_exe_hint,
+            match_type=close_match_type,
+            fuzzy_score=close_score,
+        )
+
+    def terminate_app(
+        self,
+        target: str,
+        dry_run: bool = False,
+        *,
+        raw_trigger: str = "",
+        route: str = "dispatcher.terminate_app",
+    ) -> tuple[bool, str]:
+        """Backward-compatible alias for close_app()."""
+        return self.close_app(target, dry_run=dry_run, raw_trigger=raw_trigger, route=route)
 
     def request_shutdown(self, confirmed: bool = False, dry_run: bool = False) -> tuple[bool, str]:
         """

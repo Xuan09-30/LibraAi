@@ -1,0 +1,50 @@
+Date : 2026-12-03 02:43:49
+Directory : c:\Users\chenx\Desktop\LIBRA\LibraAi\tools
+Total : 24 files,  9228 codes, 1458 comments, 1054 blanks, all 11740 lines
+
+Languages
++----------+------------+------------+------------+------------+------------+
+| language | files      | code       | comment    | blank      | total      |
++----------+------------+------------+------------+------------+------------+
+| Python   |         24 |      9,228 |      1,458 |      1,054 |     11,740 |
++----------+------------+------------+------------+------------+------------+
+
+Directories
++-----------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| path                                                                        | files      | code       | comment    | blank      | total      |
++-----------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| .                                                                           |         24 |      9,228 |      1,458 |      1,054 |     11,740 |
+| . (Files)                                                                   |         19 |      7,323 |      1,293 |        862 |      9,478 |
+| connectors                                                                  |          5 |      1,905 |        165 |        192 |      2,262 |
++-----------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+
+Files
++-----------------------------------------------------------------------------+----------+------------+------------+------------+------------+
+| filename                                                                    | language | code       | comment    | blank      | total      |
++-----------------------------------------------------------------------------+----------+------------+------------+------------+------------+
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\chrome_agent.py                  | Python   |         98 |         18 |         21 |        137 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\clipboard_agent.py               | Python   |        366 |         39 |         49 |        454 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\computer_use_agent.py            | Python   |        882 |        161 |        110 |      1,153 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\connectors\__init__.py           | Python   |         84 |          2 |         10 |         96 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\connectors\base.py               | Python   |        658 |         85 |         97 |        840 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\connectors\discord_connector.py  | Python   |        434 |         25 |         29 |        488 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\connectors\spotify_connector.py  | Python   |        315 |         34 |         30 |        379 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\connectors\whatsapp_connector.py | Python   |        414 |         19 |         26 |        459 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\data_scientist.py                | Python   |        711 |         68 |         89 |        868 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\document_rag.py                  | Python   |        375 |        319 |         18 |        712 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\file_manager.py                  | Python   |        521 |         66 |         84 |        671 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\free_utilities.py                | Python   |        649 |         47 |         42 |        738 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\gui_control.py                   | Python   |        242 |         30 |         40 |        312 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\knowledge_agent.py               | Python   |         37 |          8 |         10 |         55 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\media_controller.py              | Python   |        134 |         23 |         25 |        182 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\places_engine.py                 | Python   |        378 |         25 |         28 |        431 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\repl_runner.py                   | Python   |        161 |        193 |         25 |        379 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\search_agent.py                  | Python   |         24 |          6 |          8 |         38 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\security_scanner.py              | Python   |        264 |         46 |         35 |        345 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\spotify_agent.py                 | Python   |      1,149 |        132 |        116 |      1,397 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\system_actions.py                | Python   |         80 |         10 |         21 |        111 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\system_monitor.py                | Python   |        121 |         20 |         19 |        160 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\weather.py                       | Python   |        297 |         15 |         35 |        347 |
+| c:\Users\chenx\Desktop\LIBRA\LibraAi\tools\window_context.py                | Python   |        834 |         67 |         87 |        988 |
+| Total                                                                       |          |      9,228 |      1,458 |      1,054 |     11,740 |
++-----------------------------------------------------------------------------+----------+------------+------------+------------+------------+

@@ -219,6 +219,7 @@ class VoiceAssistantWorker(QThread):
     notification_signal = pyqtSignal(str, str)
     game_state_changed = pyqtSignal(bool)
     ui_visibility_signal = pyqtSignal(str)  # 'show', 'hide', 'toggle'
+    STARTUP_WAKE_GRACE_SEC = 2.0
 
     def __init__(self, raw_chime_pcm: bytes = b""):
         super().__init__()
@@ -684,6 +685,19 @@ class VoiceAssistantWorker(QThread):
         in_followup_mode = False
         followup_turn_count = 0
 
+        # Flush buffered startup/chime audio from the mic and enforce a short grace window
+        # so boot noises or the startup chime cannot falsely trigger the wake word.
+        try:
+            if self.input_stream:
+                while self.input_stream.get_read_available() > 0:
+                    self.input_stream.read(self.input_stream.get_read_available(), exception_on_overflow=False)
+        except Exception:
+            pass
+        oww_model.reset()
+        ww_booster.reset()
+        startup_grace_sec = float(getattr(self, "STARTUP_WAKE_GRACE_SEC", 2.0))
+        startup_grace_until = time.time() + startup_grace_sec
+
         while self.running:
             # Drain any proactive background announcements (e.g. timers, alarms)
             while not self.proactive_speech_queue.empty():
@@ -696,9 +710,13 @@ class VoiceAssistantWorker(QThread):
                     break
 
             user_text = None
+            input_source = "voice"
+            stt_meta = None
             if not self.text_input_queue.empty():
                 try:
                     user_text = self.text_input_queue.get_nowait()
+                    if user_text:
+                        input_source = "text"
                 except queue.Empty:
                     user_text = None
 
@@ -756,6 +774,7 @@ class VoiceAssistantWorker(QThread):
                             except queue.Empty:
                                 user_text = None
                             if user_text:
+                                input_source = "text"
                                 break
 
                         # Dynamic 1.0s game detection poll during standby listening
@@ -803,6 +822,7 @@ class VoiceAssistantWorker(QThread):
                                     )
                                     self.pa = test_pa
                                     self.input_stream = stream
+                                    startup_grace_until = time.time() + 1.0
                                     self.status_changed.emit("Ready")
                                     self.telemetry_update.emit("AUDIO_STATUS", "MICROPHONE ACTIVE")
                                     self.notification_signal.emit("Microphone Connected", "Libra voice listening is now online! Say 'Hey Libra' anytime.")
@@ -835,6 +855,12 @@ class VoiceAssistantWorker(QThread):
                         audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(audio_np ** 2)))
                         self.mic_level.emit(min(1.0, rms * 10.0))
+
+                        # Startup / reconnect grace window: discard chime/boot audio before wake-word scoring
+                        if time.time() < startup_grace_until:
+                            oww_model.reset()
+                            ww_booster.reset()
+                            continue
 
                         # 1280-sample frame alignment & AGC via WakeWordBooster
                         frames_1280 = ww_booster.process_chunk(audio_data, apply_agc=True)
@@ -910,6 +936,7 @@ class VoiceAssistantWorker(QThread):
                             except queue.Empty:
                                 user_text = None
                             if user_text:
+                                input_source = "text"
                                 break
 
                         now = time.time()
@@ -950,16 +977,19 @@ class VoiceAssistantWorker(QThread):
 
                         self.status_changed.emit("Transcribing...")
                         try:
+                            input_source = "voice"
                             with profiler.measure("STT_LATENCY"):
                                 user_text = stt.transcribe(full_audio)
+                            stt_meta = getattr(stt, "last_transcription_meta", None)
                             stt_latency = profiler.current_turn.get("STT_LATENCY", 0.0)
                             self.telemetry_update.emit("STT_LATENCY", f"{stt_latency:.0f} ms")
                         except Exception as stt_err:
                             print(f"[STT Worker Guard]: {stt_err}")
                             self.log_received.emit("ERROR", f"Speech-to-Text Transcription Error: {stt_err}")
                             user_text = None
+                            stt_meta = None
 
-            if not user_text or not user_text.strip():
+            if not user_text or not user_text.strip() or (input_source == "voice" and isinstance(stt_meta, dict) and stt_meta.get("rejected")):
                 ww_booster.clear_followup_window()
                 in_followup_mode = False
                 self.status_changed.emit("Ready")
@@ -1046,7 +1076,11 @@ class VoiceAssistantWorker(QThread):
 
             try:
                 with profiler.measure("LLM_LATENCY"):
-                    response_data = supervisor.execute(user_text)
+                    response_data = supervisor.execute(
+                        user_text,
+                        input_source=input_source,
+                        stt_meta=stt_meta,
+                    )
                 llm_latency = profiler.current_turn.get("LLM_LATENCY", 0.0)
                 self.telemetry_update.emit("LLM_LATENCY", f"{llm_latency:.0f} ms")
                 route_label = response_data.get("action") or ("compound" if response_data.get("compound") else "chat")
@@ -1163,7 +1197,9 @@ class VoiceAssistantWorker(QThread):
 
                 is_question = (
                     voice_msg.strip().endswith("?")
-                    or response_data.get("status") == "clarification_needed"
+                    or response_data.get("status") in ("clarification_needed", "confirmation_required")
+                    or bool(response_data.get("requires_confirmation"))
+                    or getattr(llm, "pending_app_launch_confirmation", None) is not None
                     or getattr(llm, "pending_chrome_profile", None) is not None
                     or getattr(llm, "pending_clarification", None) is not None
                 )

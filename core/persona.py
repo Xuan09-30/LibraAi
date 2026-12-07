@@ -211,7 +211,37 @@ class PersonaEngine:
 
         chosen = None
 
-        if action_type in pools and (target or action_type in ["show_ui", "hide_ui", "media_control"]):
+        status_val = str(ctx.get("status") or "").lower().strip()
+        raw_low = (raw_response or "").lower()
+        is_error_or_refusal = (
+            status_val in {
+                "error", "failed", "not_found", "blocked", "cancelled",
+                "confirmation_required", "clarification_needed", "stt_guard_ignored",
+                "deferred_for_gaming",
+            }
+            or any(
+                marker in raw_low
+                for marker in (
+                    "couldn't find",
+                    "could not find",
+                    "was not found",
+                    "not found",
+                    "not in the approved",
+                    "no active running process",
+                    "protected critical system process",
+                    "cannot be terminated",
+                    "failed to launch",
+                    "failed to close",
+                    "blocked launch",
+                    "did you mean ",
+                    "i won't open",
+                    "didn't catch a clear",
+                    "doesn't appear to be installed",
+                )
+            )
+        )
+
+        if not is_error_or_refusal and action_type in pools and (target or action_type in ["show_ui", "hide_ui", "media_control"]):
             candidates = pools[action_type]
             # Filter out responses that appear in recent responses
             unseen = [c for c in candidates if c not in self.recent_responses]
