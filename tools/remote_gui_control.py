@@ -337,6 +337,7 @@ class RemoteGUIControlAgent:
 
         self._session = session or requests.Session()
         self._last_screen_size: Tuple[int, int] = (1280, 720)
+        self._caps_cache: Optional[Dict[str, Any]] = None
         self.on_action_callback: Optional[Callable[[Dict[str, Any]], None]] = on_action_callback
         self.active_job_id: Optional[str] = None
 
@@ -362,6 +363,27 @@ class RemoteGUIControlAgent:
             cb(event)
         except Exception:
             pass
+
+    def _sanitize_error(self, message: Any) -> str:
+        text = str(message or "")
+        if self._token and self._token in text:
+            text = text.replace(self._token, "[REDACTED]")
+        return text
+
+    def _error_response(self, action: str, exc: Exception, **extra: Any) -> Dict[str, Any]:
+        status_code = getattr(exc, "status_code", None)
+        out: Dict[str, Any] = {
+            "status": "error",
+            "action": action,
+            "remote": True,
+            "message": self._sanitize_error(exc),
+        }
+        if status_code is not None:
+            out["status_code"] = int(status_code)
+            if int(status_code) == 409:
+                out["paused_by_gate"] = True
+        out.update(extra)
+        return out
 
     def _headers(self, job_id: Optional[str] = None) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -398,14 +420,29 @@ class RemoteGUIControlAgent:
                 detail = body.get("detail") or str(body)
             except Exception:
                 detail = (resp.text or "")[:200]
-            err = RuntimeError(f"Remote executor HTTP {resp.status_code}: {detail}")
+            err = RuntimeError(self._sanitize_error(f"Remote executor HTTP {resp.status_code}: {detail}"))
             setattr(err, "status_code", resp.status_code)
             raise err
         return resp.json()
 
     # ------------------------------------------------------------------
-    # Health, Screen Capture & Public Sanitized Status
+    # Health, Capabilities, Screen Capture & Public Sanitized Status
     # ------------------------------------------------------------------
+
+    def get_capabilities(self, force_refresh: bool = False, timeout: float = 3.0) -> Dict[str, Any]:
+        if not force_refresh and isinstance(self._caps_cache, dict):
+            return dict(self._caps_cache)
+        try:
+            data = self._request_json("GET", "/capabilities", timeout=timeout)
+            if isinstance(data, dict):
+                sz = data.get("screen_size")
+                if isinstance(sz, list) and len(sz) == 2:
+                    self._last_screen_size = (int(sz[0]), int(sz[1]))
+                self._caps_cache = dict(data)
+                return dict(data)
+        except Exception:
+            pass
+        return {}
 
     def health_check(self, timeout: float = 2.5) -> Dict[str, Any]:
         try:
@@ -415,7 +452,7 @@ class RemoteGUIControlAgent:
                 self._last_screen_size = (int(sz[0]), int(sz[1]))
             return {"healthy": True, **data}
         except Exception as e:
-            return {"healthy": False, "error": str(e)}
+            return {"healthy": False, "error": self._sanitize_error(e)}
 
     def is_available(self) -> bool:
         return bool(self.health_check(timeout=2.0).get("healthy"))
@@ -452,6 +489,7 @@ class RemoteGUIControlAgent:
         fmt: str = "png",
         quality: int = 80,
         max_width: int = 0,
+        bbox: Optional[Tuple[int, int, int, int]] = None,
     ) -> Optional[Any]:
         """Fetches a live PIL RGB screenshot from the remote Ubuntu X11 display."""
         if not PIL_AVAILABLE or not self.base_url:
@@ -460,6 +498,8 @@ class RemoteGUIControlAgent:
             params: Dict[str, Any] = {"fmt": fmt, "quality": quality}
             if max_width > 0:
                 params["max_width"] = max_width
+            if bbox is not None and len(bbox) == 4:
+                params["x"], params["y"], params["w"], params["h"] = [int(v) for v in bbox]
             resp = self._session.request(
                 method="GET",
                 url=f"{self.base_url}/screenshot",
@@ -470,7 +510,13 @@ class RemoteGUIControlAgent:
             if resp.status_code != 200 or not resp.content:
                 return None
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-            self._last_screen_size = img.size
+            hdrs = getattr(resp, "headers", None) or {}
+            sw_hdr = hdrs.get("X-Screen-Width") or hdrs.get("x-screen-width")
+            sh_hdr = hdrs.get("X-Screen-Height") or hdrs.get("x-screen-height")
+            if sw_hdr and sh_hdr and str(sw_hdr).isdigit() and str(sh_hdr).isdigit():
+                self._last_screen_size = (int(sw_hdr), int(sh_hdr))
+            elif bbox is None and max_width <= 0:
+                self._last_screen_size = img.size
             return img
         except Exception:
             return None
@@ -519,16 +565,163 @@ class RemoteGUIControlAgent:
         }
 
     def move(self, x: int, y: int, duration: float = 0.0, dry_run: bool = False) -> Dict[str, Any]:
+        dur = max(0.0, float(duration or 0.0))
         if dry_run:
-            return {"status": "success", "action": "move", "x": x, "y": y, "dry_run": True, "remote": True}
+            return {
+                "status": "success",
+                "action": "move",
+                "x": x,
+                "y": y,
+                "duration": dur,
+                "dry_run": True,
+                "remote": True,
+            }
         try:
-            res = self._request_json("POST", "/move", {"x": int(x), "y": int(y), "duration": float(duration)})
+            res = self._request_json(
+                "POST",
+                "/move",
+                {"x": int(x), "y": int(y), "duration": dur},
+                timeout=max(self.timeout_sec, dur + 4.0),
+            )
             res["remote"] = True
             self._emit_action("move", f"Moved cursor to ({int(x)}, {int(y)})", res.get("status", "success") != "error")
             return res
         except Exception as e:
-            self._emit_action("move", f"Move to ({x}, {y}) failed: {e}", False)
-            return {"status": "error", "action": "move", "remote": True, "message": str(e)}
+            msg = self._sanitize_error(e)
+            self._emit_action("move", f"Move to ({x}, {y}) failed: {msg}", False)
+            return self._error_response("move", e, x=x, y=y)
+
+    def hover(
+        self,
+        x: int,
+        y: int,
+        duration: float = 0.35,
+        dwell_sec: float = 0.25,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        dur = max(0.0, float(duration or 0.0))
+        dwell = max(0.0, float(dwell_sec or 0.0))
+        if dry_run:
+            return {
+                "status": "success",
+                "action": "hover",
+                "x": x,
+                "y": y,
+                "duration": dur,
+                "dwell_sec": dwell,
+                "dry_run": True,
+                "remote": True,
+                "voice_response": f"Prepared remote hover at ({x}, {y}).",
+            }
+        try:
+            res = self._request_json(
+                "POST",
+                "/hover",
+                {"x": int(x), "y": int(y), "duration": dur, "dwell_sec": dwell},
+                timeout=max(self.timeout_sec, dur + dwell + 4.0),
+            )
+            res["remote"] = True
+            self._emit_action("hover", f"Hovered cursor at ({int(x)}, {int(y)})", res.get("status", "success") != "error")
+            return res
+        except Exception as e:
+            if getattr(e, "status_code", None) in (404, 405, 501):
+                mv = self.move(int(x), int(y), duration=dur, dry_run=False)
+                if mv.get("status") == "error":
+                    return mv
+                if dwell > 0:
+                    time.sleep(min(dwell, 5.0))
+                self._emit_action("hover", f"Hovered cursor at ({int(x)}, {int(y)}) (fallback)", True)
+                return {
+                    "status": "success",
+                    "action": "hover",
+                    "x": int(x),
+                    "y": int(y),
+                    "duration": dur,
+                    "dwell_sec": dwell,
+                    "remote": True,
+                    "fallback": True,
+                }
+            msg = self._sanitize_error(e)
+            self._emit_action("hover", f"Hover at ({x}, {y}) failed: {msg}", False)
+            return self._error_response("hover", e, x=x, y=y)
+
+    def hover_mark(
+        self,
+        mark_id: int,
+        mark_dict: Dict[int, Dict[str, Any]],
+        duration: float = 0.35,
+        dwell_sec: float = 0.25,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        if mark_id not in mark_dict:
+            self._emit_action("hover_mark", f"Mark [{mark_id}] not found in Set-of-Mark index", False)
+            return {
+                "status": "error",
+                "action": "hover_mark",
+                "remote": True,
+                "message": f"Mark [{mark_id}] not found in Set-of-Mark index.",
+                "voice_response": f"I could not locate element {mark_id} on the remote screen.",
+            }
+        target = mark_dict[mark_id]
+        cx = target.get("center_x")
+        cy = target.get("center_y")
+        name = target.get("name") or f"element [{mark_id}]"
+        res = self.hover(x=cx, y=cy, duration=duration, dwell_sec=dwell_sec, dry_run=dry_run)
+        res["mark_id"] = mark_id
+        res["target_name"] = name
+        if res.get("status") == "success":
+            res["voice_response"] = f"Hovered over {name}."
+        return res
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration: float = 0.3,
+        button: str = "left",
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        dur = max(0.0, float(duration or 0.0))
+        if dry_run:
+            return {
+                "status": "success",
+                "action": "drag",
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "duration": dur,
+                "button": button,
+                "dry_run": True,
+                "remote": True,
+            }
+        try:
+            res = self._request_json(
+                "POST",
+                "/drag",
+                {
+                    "x1": int(x1),
+                    "y1": int(y1),
+                    "x2": int(x2),
+                    "y2": int(y2),
+                    "duration": dur,
+                    "button": button,
+                },
+                timeout=max(self.timeout_sec, dur + 4.0),
+            )
+            res["remote"] = True
+            self._emit_action(
+                "drag",
+                f"Dragged {button} from ({int(x1)}, {int(y1)}) to ({int(x2)}, {int(y2)})",
+                res.get("status", "success") != "error",
+            )
+            return res
+        except Exception as e:
+            msg = self._sanitize_error(e)
+            self._emit_action("drag", f"Drag failed: {msg}", False)
+            return self._error_response("drag", e, x1=x1, y1=y1, x2=x2, y2=y2)
 
     def scroll(
         self,
@@ -549,8 +742,9 @@ class RemoteGUIControlAgent:
             self._emit_action("scroll", f"Scrolled {int(clicks)} steps", res.get("status", "success") != "error")
             return res
         except Exception as e:
-            self._emit_action("scroll", f"Scroll failed: {e}", False)
-            return {"status": "error", "action": "scroll", "remote": True, "message": str(e)}
+            msg = self._sanitize_error(e)
+            self._emit_action("scroll", f"Scroll failed: {msg}", False)
+            return self._error_response("scroll", e, clicks=clicks, x=x, y=y)
 
     def click(
         self,
@@ -559,7 +753,11 @@ class RemoteGUIControlAgent:
         button: str = "left",
         clicks: int = 1,
         dry_run: bool = False,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
     ) -> Dict[str, Any]:
+        move_dur = max(0.0, float(move_duration or 0.0))
+        hover_dly = max(0.0, float(hover_delay or 0.0))
         if dry_run:
             return {
                 "status": "success",
@@ -567,6 +765,9 @@ class RemoteGUIControlAgent:
                 "x": x,
                 "y": y,
                 "button": button,
+                "clicks": int(clicks),
+                "move_duration": move_dur,
+                "hover_delay": hover_dly,
                 "dry_run": True,
                 "remote": True,
                 "verified_change": True,
@@ -581,7 +782,16 @@ class RemoteGUIControlAgent:
             if x is not None and y is not None:
                 payload["x"] = int(x)
                 payload["y"] = int(y)
-            res = self._request_json("POST", "/click", payload)
+            if move_dur > 0:
+                payload["move_duration"] = move_dur
+            if hover_dly > 0:
+                payload["hover_delay"] = hover_dly
+            res = self._request_json(
+                "POST",
+                "/click",
+                payload,
+                timeout=max(self.timeout_sec, move_dur + hover_dly + 4.0),
+            )
             res["remote"] = True
             coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position"
             self._emit_action(
@@ -591,23 +801,106 @@ class RemoteGUIControlAgent:
             )
             return res
         except Exception as e:
-            self._emit_action("click", f"Click failed: {e}", False)
+            msg = self._sanitize_error(e)
+            self._emit_action("click", f"Click failed: {msg}", False)
+            return self._error_response(
+                "click",
+                e,
+                x=x,
+                y=y,
+                verified_change=False,
+                voice_response=f"Remote click failed: {msg}",
+            )
+
+    def double_click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        dry_run: bool = False,
+        *,
+        button: str = "left",
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
+    ) -> Dict[str, Any]:
+        move_dur = max(0.0, float(move_duration or 0.0))
+        hover_dly = max(0.0, float(hover_delay or 0.0))
+        if dry_run:
             return {
-                "status": "error",
-                "action": "click",
+                "status": "success",
+                "action": "double_click",
                 "x": x,
                 "y": y,
+                "button": button,
+                "clicks": 2,
+                "move_duration": move_dur,
+                "hover_delay": hover_dly,
+                "dry_run": True,
                 "remote": True,
-                "verified_change": False,
-                "message": str(e),
-                "voice_response": f"Remote click failed: {e}",
+                "verified_change": True,
+                "voice_response": f"Prepared remote double click at {x or 'current'}, {y or 'current'}.",
             }
+        try:
+            payload: Dict[str, Any] = {
+                "button": button,
+                "verify_change": True,
+            }
+            if x is not None and y is not None:
+                payload["x"] = int(x)
+                payload["y"] = int(y)
+            if move_dur > 0:
+                payload["move_duration"] = move_dur
+            if hover_dly > 0:
+                payload["hover_delay"] = hover_dly
+            res = self._request_json(
+                "POST",
+                "/double_click",
+                payload,
+                timeout=max(self.timeout_sec, move_dur + hover_dly + 4.0),
+            )
+            res["remote"] = True
+            coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position"
+            self._emit_action("double_click", f"{button} double_click at {coords}", res.get("status", "success") != "error")
+            return res
+        except Exception as e:
+            if getattr(e, "status_code", None) in (404, 405, 501):
+                return self.click(
+                    x=x,
+                    y=y,
+                    button=button,
+                    clicks=2,
+                    dry_run=False,
+                    move_duration=move_dur,
+                    hover_delay=hover_dly,
+                )
+            msg = self._sanitize_error(e)
+            self._emit_action("double_click", f"Double click failed: {msg}", False)
+            return self._error_response(
+                "double_click",
+                e,
+                x=x,
+                y=y,
+                verified_change=False,
+                voice_response=f"Remote double click failed: {msg}",
+            )
 
-    def double_click(self, x: Optional[int] = None, y: Optional[int] = None, dry_run: bool = False) -> Dict[str, Any]:
-        return self.click(x=x, y=y, button="left", clicks=2, dry_run=dry_run)
-
-    def right_click(self, x: Optional[int] = None, y: Optional[int] = None, dry_run: bool = False) -> Dict[str, Any]:
-        return self.click(x=x, y=y, button="right", clicks=1, dry_run=dry_run)
+    def right_click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        dry_run: bool = False,
+        *,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
+    ) -> Dict[str, Any]:
+        return self.click(
+            x=x,
+            y=y,
+            button="right",
+            clicks=1,
+            dry_run=dry_run,
+            move_duration=move_duration,
+            hover_delay=hover_delay,
+        )
 
     def press_key(self, key_name: str, dry_run: bool = False) -> Dict[str, Any]:
         clean_key = (key_name or "").lower().strip()
@@ -626,15 +919,14 @@ class RemoteGUIControlAgent:
             self._emit_action("press_key", f"Pressed key '{clean_key}'", res.get("status", "success") != "error")
             return res
         except Exception as e:
-            self._emit_action("press_key", f"Key press '{clean_key}' failed: {e}", False)
-            return {
-                "status": "error",
-                "action": "press_key",
-                "key": clean_key,
-                "remote": True,
-                "message": str(e),
-                "voice_response": f"Remote key press failed: {e}",
-            }
+            msg = self._sanitize_error(e)
+            self._emit_action("press_key", f"Key press '{clean_key}' failed: {msg}", False)
+            return self._error_response(
+                "press_key",
+                e,
+                key=clean_key,
+                voice_response=f"Remote key press failed: {msg}",
+            )
 
     def hotkey(self, *keys, dry_run: bool = False) -> Dict[str, Any]:
         clean_keys = [str(k).lower().strip() for k in keys if k]
@@ -653,40 +945,47 @@ class RemoteGUIControlAgent:
             self._emit_action("hotkey", f"Pressed hotkey {'+'.join(clean_keys)}", res.get("status", "success") != "error")
             return res
         except Exception as e:
-            self._emit_action("hotkey", f"Hotkey {'+'.join(clean_keys)} failed: {e}", False)
-            return {
-                "status": "error",
-                "action": "hotkey",
-                "keys": clean_keys,
-                "remote": True,
-                "message": str(e),
-                "voice_response": f"Remote hotkey failed: {e}",
-            }
+            msg = self._sanitize_error(e)
+            self._emit_action("hotkey", f"Hotkey {'+'.join(clean_keys)} failed: {msg}", False)
+            return self._error_response(
+                "hotkey",
+                e,
+                keys=clean_keys,
+                voice_response=f"Remote hotkey failed: {msg}",
+            )
 
     def type_text(self, text: str, interval: float = 0.01, dry_run: bool = False) -> Dict[str, Any]:
+        text_val = str(text or "")
+        iv = max(0.0, float(interval or 0.0))
         if dry_run:
             return {
                 "status": "success",
                 "action": "type_text",
-                "text": text,
+                "text": text_val,
                 "dry_run": True,
                 "remote": True,
-                "voice_response": f"Prepared to type remotely: {text[:20]}.",
+                "voice_response": f"Prepared to type remotely: {text_val[:20]}.",
             }
+        if not text_val:
+            return {"status": "success", "action": "type_text", "text": "", "remote": True, "skipped": True}
         try:
-            res = self._request_json("POST", "/type", {"text": text, "interval": float(interval)})
+            res = self._request_json(
+                "POST",
+                "/type",
+                {"text": text_val, "interval": iv},
+                timeout=max(self.timeout_sec, len(text_val) * iv + 4.0),
+            )
             res["remote"] = True
-            self._emit_action("type_text", f"Typed {len(text or '')} chars", res.get("status", "success") != "error")
+            self._emit_action("type_text", f"Typed {len(text_val)} chars", res.get("status", "success") != "error")
             return res
         except Exception as e:
-            self._emit_action("type_text", f"Typing {len(text or '')} chars failed: {e}", False)
-            return {
-                "status": "error",
-                "action": "type_text",
-                "remote": True,
-                "message": str(e),
-                "voice_response": f"Remote typing failed: {e}",
-            }
+            msg = self._sanitize_error(e)
+            self._emit_action("type_text", f"Typing {len(text_val)} chars failed: {msg}", False)
+            return self._error_response(
+                "type_text",
+                e,
+                voice_response=f"Remote typing failed: {msg}",
+            )
 
     def focus_window_by_title(self, title_substring: str) -> bool:
         try:
@@ -695,7 +994,7 @@ class RemoteGUIControlAgent:
             self._emit_action("focus_window", f"Focus window '{title_substring}'", focused)
             return focused
         except Exception as e:
-            self._emit_action("focus_window", f"Focus window '{title_substring}' failed: {e}", False)
+            self._emit_action("focus_window", f"Focus window '{title_substring}' failed: {self._sanitize_error(e)}", False)
             return False
 
     def select_chrome_profile_ui(self, profile_index: int = 0, dry_run: bool = False) -> Dict[str, Any]:
@@ -733,6 +1032,8 @@ class RemoteGUIControlAgent:
         button: str = "left",
         clicks: int = 1,
         dry_run: bool = False,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
     ) -> Dict[str, Any]:
         if mark_id not in mark_dict:
             self._emit_action("click_mark", f"Mark [{mark_id}] not found in Set-of-Mark index", False)
@@ -747,7 +1048,15 @@ class RemoteGUIControlAgent:
         cy = target.get("center_y")
         name = target.get("name") or f"element [{mark_id}]"
 
-        res = self.click(x=cx, y=cy, button=button, clicks=clicks, dry_run=dry_run)
+        res = self.click(
+            x=cx,
+            y=cy,
+            button=button,
+            clicks=clicks,
+            dry_run=dry_run,
+            move_duration=move_duration,
+            hover_delay=hover_delay,
+        )
         res["mark_id"] = mark_id
         res["target_name"] = name
         if res.get("status") == "success":
@@ -769,8 +1078,46 @@ class RemoteGUIControlAgent:
             self._emit_action("launch_browser", f"Launched remote browser{target_desc}", res.get("status", "success") != "error")
             return res
         except Exception as e:
-            self._emit_action("launch_browser", f"Launch remote browser failed: {e}", False)
-            return {"status": "error", "remote": True, "message": str(e)}
+            msg = self._sanitize_error(e)
+            self._emit_action("launch_browser", f"Launch remote browser failed: {msg}", False)
+            return self._error_response("launch_browser", e)
+
+    def navigate_browser(self, url: str, dry_run: bool = False) -> Dict[str, Any]:
+        clean_url = str(url or "").strip()
+        if clean_url and "://" not in clean_url and not clean_url.startswith("javascript:") and not clean_url.startswith("data:"):
+            clean_url = f"https://{clean_url}"
+        if not clean_url:
+            return {"status": "error", "action": "open_url", "remote": True, "message": "URL is required."}
+        if dry_run:
+            return {
+                "status": "success",
+                "action": "open_url",
+                "url": clean_url,
+                "dry_run": True,
+                "remote": True,
+            }
+        try:
+            res = self._request_json(
+                "POST",
+                "/browser/navigate",
+                {"url": clean_url},
+                timeout=max(self.timeout_sec, 10.0),
+            )
+            res["remote"] = True
+            self._emit_action("open_url", f"Opened URL {clean_url}", res.get("status", "success") != "error")
+            return res
+        except Exception as e:
+            if getattr(e, "status_code", None) in (404, 405, 501):
+                fallback = self.launch_remote_browser(url=clean_url)
+                if fallback.get("status") != "error":
+                    fallback["fallback"] = True
+                return fallback
+            msg = self._sanitize_error(e)
+            self._emit_action("open_url", f"Open URL '{clean_url}' failed: {msg}", False)
+            return self._error_response("open_url", e, url=clean_url)
+
+    def open_url(self, url: str, dry_run: bool = False) -> Dict[str, Any]:
+        return self.navigate_browser(url=url, dry_run=dry_run)
 
     def get_browser_status(self, cdp_port: Optional[int] = None) -> Dict[str, Any]:
         try:

@@ -133,6 +133,7 @@ class SemanticMemory:
         self._is_syncing_from_disk = False
         self._vault_write_lock = threading.RLock()
         self._recent_vault_writes: Dict[str, List[Tuple[float, str]]] = {}
+        self._recent_vault_deletes: Dict[str, float] = {}
 
         self._vault_observer = None
 
@@ -785,6 +786,60 @@ class SemanticMemory:
             )
 
         """)
+
+        # 17. Ubuntu Learned UI Skills Table (Project Libra M6)
+
+        cursor.execute("""
+
+            CREATE TABLE IF NOT EXISTS ubuntu_skills (
+
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                slug TEXT UNIQUE NOT NULL,
+
+                title TEXT NOT NULL,
+
+                goal_pattern TEXT NOT NULL,
+
+                keywords TEXT DEFAULT '[]',
+
+                target_app TEXT DEFAULT '',
+
+                target_domain TEXT DEFAULT '',
+
+                steps_json TEXT NOT NULL DEFAULT '[]',
+
+                post_condition_json TEXT NOT NULL DEFAULT '{}',
+
+                failure_lessons_json TEXT NOT NULL DEFAULT '[]',
+
+                fallback_tips_json TEXT NOT NULL DEFAULT '[]',
+
+                success_count INTEGER DEFAULT 0,
+
+                fail_count INTEGER DEFAULT 0,
+
+                source TEXT DEFAULT 'autonomous',
+
+                pinned INTEGER DEFAULT 0,
+
+                markdown_path TEXT DEFAULT '',
+
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                last_used_at TIMESTAMP NULL
+
+            )
+
+        """)
+
+        cursor.execute(
+
+            "CREATE INDEX IF NOT EXISTS idx_ubuntu_skills_app_domain ON ubuntu_skills(target_app, target_domain)"
+
+        )
 
         conn.commit()
 
@@ -2631,7 +2686,13 @@ class SemanticMemory:
 
                     try:
 
-                        os.remove(os.path.join(self.vault_dir, f))
+                        old_path = os.path.join(self.vault_dir, f)
+
+                        with self._vault_write_lock:
+
+                            self._recent_vault_deletes[os.path.abspath(old_path)] = time.monotonic()
+
+                        os.remove(old_path)
 
                     except Exception:
 
@@ -2723,11 +2784,23 @@ class SemanticMemory:
 
                     return
 
+                norm_path = str(getattr(event, "src_path", "") or "").replace("\\", "/")
+
+                if "/ubuntu_skills/" in norm_path or norm_path.endswith("/ubuntu_skills"):
+
+                    return
+
                 parent._handle_vault_file_change(event.src_path)
 
             def on_created(self, event):
 
                 if event.is_directory or not event.src_path.endswith(".md"):
+
+                    return
+
+                norm_path = str(getattr(event, "src_path", "") or "").replace("\\", "/")
+
+                if "/ubuntu_skills/" in norm_path or norm_path.endswith("/ubuntu_skills"):
 
                     return
 
@@ -2739,13 +2812,50 @@ class SemanticMemory:
 
                     return
 
+                norm_path = str(getattr(event, "src_path", "") or "").replace("\\", "/")
+
+                if "/ubuntu_skills/" in norm_path or norm_path.endswith("/ubuntu_skills"):
+
+                    return
+
+                abs_path = os.path.abspath(event.src_path)
+
+                now = time.monotonic()
+
+                with parent._vault_write_lock:
+
+                    parent._recent_vault_deletes = {
+                        k: ts for k, ts in parent._recent_vault_deletes.items() if (now - ts) < 5.0
+                    }
+
+                    if abs_path in parent._recent_vault_deletes:
+
+                        return
+
                 base = os.path.basename(event.src_path)
 
                 m = re.match(r"^fact_(\d+)_", base)
 
                 if m and not parent._is_syncing_from_disk:
 
-                    parent._handle_vault_file_delete(int(m.group(1)))
+                    fid = int(m.group(1))
+
+                    try:
+
+                        if parent.vault_dir and os.path.isdir(parent.vault_dir):
+
+                            if any(
+                                fn.startswith(f"fact_{fid}_") and fn.endswith(".md")
+                                for fn in os.listdir(parent.vault_dir)
+                            ):
+
+                                return
+
+                    except Exception:
+
+                        pass
+
+                    parent._handle_vault_file_delete(fid)
 
         try:
             if getattr(SemanticMemory, "_ACTIVE_VAULT_OBSERVER", None) is not None:

@@ -16,6 +16,7 @@ Security model:
 from __future__ import annotations
 
 import hmac
+import inspect
 import io
 import json
 import os
@@ -78,6 +79,11 @@ XDOTOOL_KEY_MAP = {
     "control": "Control_L",
     "alt": "Alt_L",
     "shift": "Shift_L",
+    "win": "Super_L",
+    "lwin": "Super_L",
+    "rwin": "Super_R",
+    "super": "Super_L",
+    "meta": "Meta_L",
     "enter": "Return",
     "return": "Return",
     "esc": "Escape",
@@ -97,6 +103,7 @@ XDOTOOL_KEY_MAP = {
     "pagedown": "Next",
     "pgup": "Prior",
     "pgdn": "Next",
+    **{f"f{i}": f"F{i}" for i in range(1, 13)},
 }
 
 
@@ -122,12 +129,21 @@ class MoveRequest(BaseModel):
     duration: float = Field(0.0, ge=0.0, le=3.0)
 
 
+class HoverRequest(BaseModel):
+    x: int = Field(..., ge=0)
+    y: int = Field(..., ge=0)
+    duration: float = Field(0.35, ge=0.0, le=3.0)
+    dwell_sec: float = Field(0.25, ge=0.0, le=5.0)
+
+
 class ClickRequest(BaseModel):
     x: Optional[int] = Field(None, ge=0)
     y: Optional[int] = Field(None, ge=0)
     button: str = Field("left")
     clicks: int = Field(1, ge=1, le=3)
     verify_change: bool = Field(True)
+    move_duration: float = Field(0.0, ge=0.0, le=3.0)
+    hover_delay: float = Field(0.0, ge=0.0, le=5.0)
 
     @field_validator("button")
     @classmethod
@@ -136,6 +152,52 @@ class ClickRequest(BaseModel):
         if low not in ALLOWED_BUTTONS:
             raise ValueError(f"Unsupported mouse button '{v}'. Must be one of {sorted(ALLOWED_BUTTONS)}.")
         return low
+
+
+class DoubleClickRequest(BaseModel):
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
+    button: str = Field("left")
+    verify_change: bool = Field(True)
+    move_duration: float = Field(0.0, ge=0.0, le=3.0)
+    hover_delay: float = Field(0.0, ge=0.0, le=5.0)
+
+    @field_validator("button")
+    @classmethod
+    def validate_dc_button(cls, v: str) -> str:
+        low = (v or "left").strip().lower()
+        if low not in ALLOWED_BUTTONS:
+            raise ValueError(f"Unsupported mouse button '{v}'. Must be one of {sorted(ALLOWED_BUTTONS)}.")
+        return low
+
+
+class DragRequest(BaseModel):
+    x1: int = Field(..., ge=0)
+    y1: int = Field(..., ge=0)
+    x2: int = Field(..., ge=0)
+    y2: int = Field(..., ge=0)
+    duration: float = Field(0.3, ge=0.0, le=5.0)
+    button: str = Field("left")
+
+    @field_validator("button")
+    @classmethod
+    def validate_drag_button(cls, v: str) -> str:
+        low = (v or "left").strip().lower()
+        if low not in ALLOWED_BUTTONS:
+            raise ValueError(f"Unsupported mouse button '{v}'. Must be one of {sorted(ALLOWED_BUTTONS)}.")
+        return low
+
+
+class BrowserNavigateRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def validate_nav_url(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise ValueError("URL must start with http:// or https://")
+        return cleaned
 
 
 class ScrollRequest(BaseModel):
@@ -420,19 +482,57 @@ class ExecutorBackend:
 
     def move(self, x: int, y: int, duration: float = 0.0) -> Dict[str, Any]:
         cx, cy = self.clamp_coordinates(x, y)
+        dur = max(0.0, min(3.0, float(duration or 0.0)))
         pg = self._get_pyautogui()
         if pg is not None:
-            pg.moveTo(cx, cy, duration=duration)
-            return {"status": "success", "action": "move", "x": cx, "y": cy}
+            pg.moveTo(cx, cy, duration=dur)
+            return {"status": "success", "action": "move", "x": cx, "y": cy, "duration": dur}
         if self.has_xdotool():
+            if dur > 0.02:
+                try:
+                    sx, sy = self.get_mouse_position()
+                except Exception:
+                    sx, sy = cx, cy
+                steps = max(4, min(36, int(round(dur / 0.025))))
+                t0 = time.monotonic()
+                for idx in range(1, steps + 1):
+                    t = idx / float(steps)
+                    s = t * t * (3.0 - 2.0 * t)  # smoothstep ease-in-out
+                    ix = int(round(sx + (cx - sx) * s))
+                    iy = int(round(sy + (cy - sy) * s))
+                    subprocess.run(
+                        ["xdotool", "mousemove", str(ix), str(iy)],
+                        env=self._x11_env(),
+                        check=False,
+                        timeout=1.5,
+                    )
+                    target_elapsed = t * dur
+                    rem = target_elapsed - (time.monotonic() - t0)
+                    if rem > 0.002:
+                        time.sleep(min(0.08, rem))
             subprocess.run(
-                ["xdotool", "mousemove", str(cx), str(cy)],
+                ["xdotool", "mousemove", "--sync", str(cx), str(cy)],
                 env=self._x11_env(),
                 check=True,
                 timeout=3.0,
             )
-            return {"status": "success", "action": "move", "x": cx, "y": cy}
+            return {"status": "success", "action": "move", "x": cx, "y": cy, "duration": dur}
         raise RuntimeError("Neither pyautogui nor xdotool is available.")
+
+    def hover(self, x: int, y: int, duration: float = 0.35, dwell_sec: float = 0.25) -> Dict[str, Any]:
+        dur = max(0.0, min(3.0, float(duration or 0.0)))
+        dwell = max(0.0, min(5.0, float(dwell_sec or 0.0)))
+        move_res = self.move(x, y, duration=dur)
+        if dwell > 0.0:
+            time.sleep(dwell)
+        return {
+            "status": "ok",
+            "action": "hover",
+            "x": move_res.get("x", int(x)),
+            "y": move_res.get("y", int(y)),
+            "duration": dur,
+            "dwell_sec": dwell,
+        }
 
     def click(
         self,
@@ -441,10 +541,17 @@ class ExecutorBackend:
         button: str = "left",
         clicks: int = 1,
         verify_change: bool = True,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
     ) -> Dict[str, Any]:
         cx, cy = (None, None)
         if x is not None and y is not None:
             cx, cy = self.clamp_coordinates(x, y)
+
+        if cx is not None and cy is not None and float(move_duration or 0.0) > 0.0:
+            self.move(cx, cy, duration=float(move_duration))
+            if float(hover_delay or 0.0) > 0.0:
+                time.sleep(min(5.0, float(hover_delay)))
 
         pre_pixels: List[int] = []
         if verify_change and cx is not None and cy is not None:
@@ -492,6 +599,61 @@ class ExecutorBackend:
             "verified_change": verified_change,
             "voice_response": "Clicked.",
         }
+
+    def double_click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        button: str = "left",
+        verify_change: bool = True,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "x": x,
+            "y": y,
+            "button": button,
+            "clicks": 2,
+            "verify_change": verify_change,
+        }
+        try:
+            sig = inspect.signature(self.click)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_var_kw or "move_duration" in sig.parameters:
+                kwargs["move_duration"] = move_duration
+            if has_var_kw or "hover_delay" in sig.parameters:
+                kwargs["hover_delay"] = hover_delay
+        except Exception:
+            pass
+        return self.click(**kwargs)
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration: float = 0.3,
+        button: str = "left",
+    ) -> Dict[str, Any]:
+        sx, sy = self.clamp_coordinates(x1, y1)
+        ex, ey = self.clamp_coordinates(x2, y2)
+        dur = max(0.05, min(5.0, float(duration or 0.3)))
+        pg = self._get_pyautogui()
+        if pg is not None:
+            pg.moveTo(sx, sy)
+            pg.dragTo(ex, ey, duration=dur, button=button)
+            return {"status": "success", "action": "drag", "x1": sx, "y1": sy, "x2": ex, "y2": ey, "button": button}
+        if self.has_xdotool():
+            btn_num = {"left": "1", "middle": "2", "right": "3"}.get(button, "1")
+            subprocess.run(["xdotool", "mousemove", "--sync", str(sx), str(sy)], env=self._x11_env(), check=True, timeout=3.0)
+            subprocess.run(["xdotool", "mousedown", btn_num], env=self._x11_env(), check=True, timeout=3.0)
+            try:
+                self.move(ex, ey, duration=dur)
+            finally:
+                subprocess.run(["xdotool", "mouseup", btn_num], env=self._x11_env(), check=False, timeout=3.0)
+            return {"status": "success", "action": "drag", "x1": sx, "y1": sy, "x2": ex, "y2": ey, "button": button}
+        raise RuntimeError("Neither pyautogui nor xdotool is available.")
 
     def scroll(self, clicks: int, x: Optional[int] = None, y: Optional[int] = None) -> Dict[str, Any]:
         cx, cy = (None, None)
@@ -565,19 +727,22 @@ class ExecutorBackend:
         raise RuntimeError("Neither pyautogui nor xdotool is available.")
 
     def type_text(self, text: str, interval: float = 0.01) -> Dict[str, Any]:
+        clean = str(text or "")
+        if not clean:
+            return {"status": "success", "action": "type_text", "length": 0, "voice_response": "Typed text."}
         pg = self._get_pyautogui()
         if pg is not None:
-            pg.write(text, interval=interval)
-            return {"status": "success", "action": "type_text", "voice_response": "Typed text."}
+            pg.write(clean, interval=interval)
+            return {"status": "success", "action": "type_text", "length": len(clean), "voice_response": "Typed text."}
         if self.has_xdotool():
             delay_ms = max(1, int(interval * 1000))
             subprocess.run(
-                ["xdotool", "type", "--clearmodifiers", "--delay", str(delay_ms), "--", text],
+                ["xdotool", "type", "--clearmodifiers", "--delay", str(delay_ms), "--", clean],
                 env=self._x11_env(),
                 check=True,
-                timeout=max(5.0, len(text) * max(interval, 0.02) + 3.0),
+                timeout=max(5.0, len(clean) * max(interval, 0.02) + 3.0),
             )
-            return {"status": "success", "action": "type_text", "voice_response": "Typed text."}
+            return {"status": "success", "action": "type_text", "length": len(clean), "voice_response": "Typed text."}
         raise RuntimeError("Neither pyautogui nor xdotool is available.")
 
     def focus_window(self, title: str) -> bool:
@@ -641,16 +806,62 @@ class ExecutorBackend:
             proc_alive = bool(self._browser_proc is not None and self._browser_proc.poll() is None)
             return {"running": proc_alive, "cdp_port": port, "tabs_count": 0}
 
+    def navigate_browser(self, url: str, cdp_port: Optional[int] = None) -> Dict[str, Any]:
+        """Navigates an open Chrome/Chromium browser to `url` (or launches Chrome to `url`)."""
+        clean_url = str(url or "").strip()
+        if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+            raise ValueError("URL must start with http:// or https://")
+
+        status = self.get_browser_status(cdp_port=cdp_port)
+        if not status.get("running"):
+            res = self.launch_browser(url=clean_url, cdp_port=cdp_port)
+            res["action"] = "browser_navigate"
+            res["url"] = clean_url
+            return res
+
+        self.focus_window("Chrome") or self.focus_window("Chromium")
+        binary = self.find_browser_binary()
+        if binary:
+            try:
+                subprocess.Popen(
+                    [binary, f"--user-data-dir={self.browser_profile_dir}", clean_url],
+                    env=self._x11_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                time.sleep(0.35)
+                return {"status": "success", "action": "browser_navigate", "url": clean_url, "method": "open_tab"}
+            except Exception:
+                pass
+
+        # Fallback: Ctrl+L -> paste/type URL -> Enter
+        self.hotkey(["ctrl", "l"])
+        time.sleep(0.08)
+        self.set_clipboard(clean_url)
+        self.hotkey(["ctrl", "v"])
+        time.sleep(0.05)
+        self.press_key("enter")
+        return {"status": "success", "action": "browser_navigate", "url": clean_url, "method": "address_bar"}
+
     def launch_browser(self, url: Optional[str] = None, cdp_port: Optional[int] = None) -> Dict[str, Any]:
         port = int(cdp_port or self.default_cdp_port)
         status = self.get_browser_status(cdp_port=port)
         if status.get("running"):
             self.focus_window("Chrome") or self.focus_window("Chromium")
+            nav_info = {}
+            if url:
+                try:
+                    nav_info = self.navigate_browser(url, cdp_port=port)
+                except Exception:
+                    pass
             return {
                 "status": "success",
                 "already_running": True,
                 "cdp_port": port,
                 "tabs_count": status.get("tabs_count", 0),
+                "navigated_url": url or "",
+                "method": nav_info.get("method", "focus"),
             }
 
         binary = self.find_browser_binary()
@@ -836,12 +1047,20 @@ class ExecutorBackend:
                 w_cls = str(win.get("wm_class") or "")
                 if low in w_title.lower() or low in w_cls.lower():
                     self.focus_window(w_title or clean)
+                    nav_info: Dict[str, Any] = {}
+                    if url and low in ("chrome", "chromium", "google-chrome", "browser"):
+                        try:
+                            nav_info = self.navigate_browser(url)
+                        except Exception:
+                            pass
                     return {
                         "status": "success",
                         "already_running": True,
                         "pid": win.get("pid", 0),
                         "app": clean,
                         "window_title": w_title,
+                        "navigated_url": url or "",
+                        "method": nav_info.get("method", "focus"),
                     }
 
         # 2. Browser special-case (keeps CDP debug port)
@@ -1043,6 +1262,12 @@ class ExecutorBackend:
             "shell_exec_enabled": shell_enabled,
             "pause_gate_supported": True,
             "task_offload_ready": True,
+            "smooth_move": True,
+            "hover": True,
+            "double_click": True,
+            "smooth_click": True,
+            "drag": True,
+            "browser_navigate": True,
             "supported_targets": targets,
         }
 
@@ -1257,6 +1482,10 @@ def create_app(
             bbox = (x, y, w, h) if None not in (x, y, w, h) else None
             img = exec_backend.capture_image(bbox=bbox)
             orig_w, orig_h = img.size
+            if bbox is not None:
+                screen_w, screen_h = exec_backend.get_screen_size()
+            else:
+                screen_w, screen_h = orig_w, orig_h
             if max_width > 0 and orig_w > max_width:
                 scale = max_width / float(orig_w)
                 new_h = max(1, int(orig_h * scale))
@@ -1276,8 +1505,8 @@ def create_app(
                 content=buf.getvalue(),
                 media_type=media_type,
                 headers={
-                    "X-Screen-Width": str(orig_w),
-                    "X-Screen-Height": str(orig_h),
+                    "X-Screen-Width": str(screen_w),
+                    "X-Screen-Height": str(screen_h),
                 },
             )
         except Exception as e:
@@ -1290,16 +1519,89 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
+    @app.post("/hover", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def hover(req: HoverRequest) -> Dict[str, Any]:
+        try:
+            return exec_backend.hover(req.x, req.y, duration=req.duration, dwell_sec=req.dwell_sec)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    def _call_backend_click(
+        *,
+        x: Optional[int],
+        y: Optional[int],
+        button: str,
+        clicks: int,
+        verify_change: bool,
+        move_duration: float,
+        hover_delay: float,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "x": x,
+            "y": y,
+            "button": button,
+            "clicks": clicks,
+            "verify_change": verify_change,
+        }
+        try:
+            sig = inspect.signature(exec_backend.click)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_var_kw or "move_duration" in sig.parameters:
+                kwargs["move_duration"] = move_duration
+            if has_var_kw or "hover_delay" in sig.parameters:
+                kwargs["hover_delay"] = hover_delay
+        except Exception:
+            pass
+        return exec_backend.click(**kwargs)
+
     @app.post("/click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def click(req: ClickRequest) -> Dict[str, Any]:
         try:
-            return exec_backend.click(
+            return _call_backend_click(
                 x=req.x,
                 y=req.y,
                 button=req.button,
                 clicks=req.clicks,
                 verify_change=req.verify_change,
+                move_duration=req.move_duration,
+                hover_delay=req.hover_delay,
             )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/double_click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def double_click(req: DoubleClickRequest) -> Dict[str, Any]:
+        try:
+            if hasattr(exec_backend, "double_click"):
+                sig = inspect.signature(exec_backend.double_click)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                dc_kwargs: Dict[str, Any] = {
+                    "x": req.x,
+                    "y": req.y,
+                    "button": req.button,
+                    "verify_change": req.verify_change,
+                }
+                if has_var_kw or "move_duration" in sig.parameters:
+                    dc_kwargs["move_duration"] = req.move_duration
+                if has_var_kw or "hover_delay" in sig.parameters:
+                    dc_kwargs["hover_delay"] = req.hover_delay
+                return exec_backend.double_click(**dc_kwargs)
+            return _call_backend_click(
+                x=req.x,
+                y=req.y,
+                button=req.button,
+                clicks=2,
+                verify_change=req.verify_change,
+                move_duration=req.move_duration,
+                hover_delay=req.hover_delay,
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/drag", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def drag(req: DragRequest) -> Dict[str, Any]:
+        try:
+            return exec_backend.drag(req.x1, req.y1, req.x2, req.y2, duration=req.duration, button=req.button)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -1343,6 +1645,15 @@ def create_app(
     def launch_browser(req: BrowserLaunchRequest) -> Dict[str, Any]:
         try:
             return exec_backend.launch_browser(url=req.url, cdp_port=req.cdp_port)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/browser/navigate", dependencies=[Depends(require_auth), Depends(check_job_gate)])
+    def navigate_browser(req: BrowserNavigateRequest) -> Dict[str, Any]:
+        try:
+            return exec_backend.navigate_browser(url=req.url)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 

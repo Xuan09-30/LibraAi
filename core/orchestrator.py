@@ -64,6 +64,13 @@ BLOCKED_REMOTE_ACTIONS = {
     "hide_ui",
     "persona_update",
     "update_personality",
+    "ubuntu_offload",
+    "ubuntu_offload_proposal",
+    "ubuntu_task_control",
+    "ubuntu_approval",
+    "schedule_ubuntu_task",
+    "ubuntu_skills_list",
+    "ubuntu_skill_delete",
 }
 
 REMOTE_WEB_ALLOWED_TOOLS = {
@@ -605,6 +612,28 @@ class SupervisorHub:
         fast-path single dispatch, or multi-step coordination backed by AgentScratchpad.
         When client_scope == "remote_web", enforces strict sandboxing restricting desktop OS tools.
         """
+        try:
+            return self._plan_or_execute_impl(
+                prompt,
+                dry_run=dry_run,
+                client_scope=client_scope,
+                session_id=session_id,
+                input_source=input_source,
+                stt_meta=stt_meta,
+            )
+        finally:
+            if hasattr(self.llm, "_bypass_ubuntu_proposal_once"):
+                self.llm._bypass_ubuntu_proposal_once = False
+
+    def _plan_or_execute_impl(
+        self,
+        prompt: str,
+        dry_run: bool = False,
+        client_scope: str = "local_desktop",
+        session_id: Optional[str] = None,
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         if client_scope != "local_desktop":
             for pat in REMOTE_SANDBOX_PATTERNS:
                 if re.search(pat, prompt, re.IGNORECASE):
@@ -649,6 +678,21 @@ class SupervisorHub:
                     self.llm.last_token_metrics = dict(fast_tm)
                 return res
 
+        # M6 / F21: Owner-Only Ubuntu Multi-Step GUI/Web/Teach/Skill Routing BEFORE local Windows intercept
+        if hasattr(self.llm, "_handle_ubuntu_conversation_flow"):
+            ubuntu_pre = self.llm._handle_ubuntu_conversation_flow(
+                prompt,
+                dry_run=dry_run,
+                client_scope=client_scope,
+            )
+            if ubuntu_pre is not None:
+                if "_continue_local_prompt" in ubuntu_pre:
+                    prompt = str(ubuntu_pre["_continue_local_prompt"])
+                    if hasattr(self.llm, "_bypass_ubuntu_proposal_once"):
+                        self.llm._bypass_ubuntu_proposal_once = True
+                else:
+                    return ubuntu_pre
+
         # PHASE 12: AUTONOMOUS COMPUTER-USE REACT LOOP EXECUTION
         if AutonomousComputerUseAgent.is_computer_use_prompt(prompt):
             if client_scope != "local_desktop":
@@ -690,6 +734,7 @@ class SupervisorHub:
             "recall_memory", "document_rag", "close_app", "confirm_app_launch",
             "ubuntu_offload", "ubuntu_offload_proposal", "ubuntu_task_control",
             "ubuntu_approval", "schedule_ubuntu_task",
+            "ubuntu_skills_list", "ubuntu_skill_delete",
         }
         if not has_pending_followup and len(sub_steps) == 1 and hasattr(self.llm, "memory") and hasattr(self.llm.memory, "get_action_macro"):
             cached_macro = self.llm.memory.get_action_macro(scoped_trigger) or self.llm.memory.get_action_macro(intent_signature)

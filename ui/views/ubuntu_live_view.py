@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -258,6 +259,7 @@ class UbuntuLiveView(QWidget):
         self._loaded_novnc_origin: Optional[str] = None
         self._offline_strikes: int = 0
         self._pending_approval: Optional[Dict[str, Any]] = None
+        self._verification_tone: str = "muted"
 
         self._init_ui()
         self._connect_signals()
@@ -328,6 +330,12 @@ class UbuntuLiveView(QWidget):
         self.pause_after_step_chk.setToolTip("Automatically pause after each autonomous step so you can inspect or steer")
         cmd_row.addWidget(self.pause_after_step_chk)
 
+        self.train_mode_chk = QCheckBox("Train Mode")
+        self.train_mode_chk.setToolTip("Practice deliberate visual steps, record trial-and-error reflections, and save reusable UI skills")
+        self.train_mode_chk.setChecked(self.controller.is_train_mode())
+        self.train_mode_chk.toggled.connect(self._on_train_mode_checkbox_toggled)
+        cmd_row.addWidget(self.train_mode_chk)
+
         self.run_task_btn = QPushButton("Run on Ubuntu")
         self.run_task_btn.setObjectName("primary")
         self.run_task_btn.clicked.connect(self._on_run_autonomous_task)
@@ -369,6 +377,19 @@ class UbuntuLiveView(QWidget):
         self.stop_task_btn.clicked.connect(self._on_stop_task)
         ctrl_row.addWidget(self.stop_task_btn)
         cmd_outer.addLayout(ctrl_row)
+
+        # Live Perceptual Verification & Trial-and-Error Reflection Strip (M6)
+        verify_row = QHBoxLayout()
+        verify_row.setSpacing(8)
+        self.verification_pill = QLabel("Idle")
+        self.verification_pill.setProperty("role", "mono")
+        verify_row.addWidget(self.verification_pill, stretch=0)
+
+        self.reflection_label = QLabel("")
+        self.reflection_label.setWordWrap(True)
+        self.reflection_label.setProperty("role", "muted")
+        verify_row.addWidget(self.reflection_label, stretch=1)
+        cmd_outer.addLayout(verify_row)
 
         root.addWidget(cmd_frame)
 
@@ -712,11 +733,18 @@ class UbuntuLiveView(QWidget):
     def _build_activity_drawer(self) -> QFrame:
         drawer = QFrame()
         drawer.setProperty("card", True)
-        layout = QVBoxLayout(drawer)
-        layout.setContentsMargins(14, 14, 14, 14)
+        outer = QVBoxLayout(drawer)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+
+        self.drawer_tabs = QTabWidget()
+
+        # Tab 0: AI Offload Queue & Live Action Telemetry Feed
+        queue_page = QWidget()
+        layout = QVBoxLayout(queue_page)
+        layout.setContentsMargins(4, 8, 4, 4)
         layout.setSpacing(10)
 
-        # Top: AI Offload Queue (Upcoming Main PC -> Ubuntu AI task offloading runway)
         offload_head = QHBoxLayout()
         offload_eyebrow = QLabel("AI OFFLOAD QUEUE")
         offload_eyebrow.setProperty("role", "eyebrow")
@@ -736,7 +764,7 @@ class UbuntuLiveView(QWidget):
 
         self.jobs_scroll = QScrollArea()
         self.jobs_scroll.setWidgetResizable(True)
-        self.jobs_scroll.setMinimumHeight(150)
+        self.jobs_scroll.setMinimumHeight(140)
         self.jobs_container = QWidget()
         self.jobs_layout = QVBoxLayout(self.jobs_container)
         self.jobs_layout.setContentsMargins(0, 0, 2, 0)
@@ -748,7 +776,6 @@ class UbuntuLiveView(QWidget):
         div.setProperty("divider", True)
         layout.addWidget(div)
 
-        # Bottom: Live Action Telemetry Feed
         act_head = QHBoxLayout()
         act_eyebrow = QLabel("LIVE ACTION FEED")
         act_eyebrow.setProperty("role", "eyebrow")
@@ -768,8 +795,54 @@ class UbuntuLiveView(QWidget):
         self.actions_scroll.setWidget(self.actions_container)
         layout.addWidget(self.actions_scroll, stretch=1)
 
+        self.drawer_tabs.addTab(queue_page, "Queue && Feed")
+
+        # Tab 1: Learned Ubuntu UI Skills
+        skills_page = QWidget()
+        sk_layout = QVBoxLayout(skills_page)
+        sk_layout.setContentsMargins(4, 8, 4, 4)
+        sk_layout.setSpacing(8)
+
+        sk_head = QHBoxLayout()
+        sk_eyebrow = QLabel("LEARNED SKILLS")
+        sk_eyebrow.setProperty("role", "eyebrow")
+        sk_head.addWidget(sk_eyebrow)
+        sk_head.addStretch()
+        self.skills_count_lbl = QLabel("0 skills")
+        self.skills_count_lbl.setProperty("role", "mono")
+        sk_head.addWidget(self.skills_count_lbl)
+        sk_layout.addLayout(sk_head)
+
+        self.skills_hint = QLabel(
+            "One-by-one Ubuntu UI playbooks distilled from autonomous runs, Train Mode, and owner demonstrations."
+        )
+        self.skills_hint.setWordWrap(True)
+        self.skills_hint.setProperty("role", "muted")
+        sk_layout.addWidget(self.skills_hint)
+
+        sk_btn_row = QHBoxLayout()
+        self.save_last_skill_btn = QPushButton("Save Last Run as Skill")
+        self.save_last_skill_btn.setToolTip("Persist the most recent completed Ubuntu run into Learned Skills")
+        self.save_last_skill_btn.clicked.connect(self._on_save_last_skill)
+        sk_btn_row.addWidget(self.save_last_skill_btn)
+        sk_btn_row.addStretch()
+        sk_layout.addLayout(sk_btn_row)
+
+        self.skills_scroll = QScrollArea()
+        self.skills_scroll.setWidgetResizable(True)
+        self.skills_container = QWidget()
+        self.skills_layout = QVBoxLayout(self.skills_container)
+        self.skills_layout.setContentsMargins(0, 0, 2, 0)
+        self.skills_layout.setSpacing(8)
+        self.skills_scroll.setWidget(self.skills_container)
+        sk_layout.addWidget(self.skills_scroll, stretch=1)
+
+        self.drawer_tabs.addTab(skills_page, "Learned Skills")
+        outer.addWidget(self.drawer_tabs, stretch=1)
+
         self._render_jobs(self.controller.list_jobs())
         self._render_actions(self.controller.get_recent_actions())
+        self._render_skills(self.controller.list_learned_skills())
         return drawer
 
     # ------------------------------------------------------------------
@@ -787,6 +860,8 @@ class UbuntuLiveView(QWidget):
         self.controller.task_paused_changed.connect(self._on_task_paused_changed)
         self.controller.test_connection_finished.connect(self._on_test_connection_result)
         self.controller.browser_launched.connect(self._on_browser_launched)
+        self.controller.skills_updated.connect(self._render_skills)
+        self.controller.train_mode_changed.connect(self._on_train_mode_changed)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -809,7 +884,31 @@ class UbuntuLiveView(QWidget):
             f"border-radius: 9px; }}"
             f"QFrame#UbuntuApprovalBanner QLabel {{ background: transparent; border: none; color: {p['text_primary']}; }}"
         )
+        self.drawer_tabs.setStyleSheet(
+            f"QTabWidget::pane {{ border: 1px solid {p['border_subtle']}; border-radius: 8px; background: {p['bg_surface']}; }}"
+            f"QTabBar::tab {{ background: {p['bg_input']}; color: {p['text_secondary']}; border: 1px solid {p['border_subtle']}; "
+            f"border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; padding: 5px 10px; margin-right: 4px; font-size: 11.5px; }}"
+            f"QTabBar::tab:selected {{ background: {p['bg_surface']}; color: {p['accent']}; font-weight: 600; }}"
+        )
+        self._style_verification_pill(self.verification_pill.text() or "Idle", self._verification_tone)
         self._style_status_badge(self.controller.get_last_status())
+
+    def _style_verification_pill(self, text: str, tone: str = "muted"):
+        self._verification_tone = tone
+        p = get_palette(self.theme)
+        tone_map = {
+            "ok": (p["ok"], p["ok_soft"]),
+            "warn": (p["warn"], p["warn_soft"]),
+            "danger": (p["danger"], p["danger_soft"]),
+            "accent": (p["accent"], p["bg_input"]),
+            "muted": (p["text_muted"], p["bg_input"]),
+        }
+        fg, bg = tone_map.get(tone, (p["text_muted"], p["bg_input"]))
+        self.verification_pill.setText(text)
+        self.verification_pill.setStyleSheet(
+            f"color: {fg}; background: {bg}; border: 1px solid {p['border_subtle']}; "
+            f"border-radius: 6px; padding: 2px 8px; font-family: {FONT_MONO}; font-size: 10.5px; font-weight: 600;"
+        )
 
     def _style_status_badge(self, status: Dict[str, Any]):
         p = get_palette(self.theme)
@@ -1036,18 +1135,61 @@ class UbuntuLiveView(QWidget):
     # Autonomous Task Command Bar & Live Task Control Slots (F24)
     # ------------------------------------------------------------------
 
+    def _on_train_mode_checkbox_toggled(self, checked: bool):
+        self.controller.set_train_mode(bool(checked))
+
+    def _on_train_mode_changed(self, enabled: bool):
+        val = bool(enabled)
+        if hasattr(self, "train_mode_chk") and self.train_mode_chk.isChecked() != val:
+            self.train_mode_chk.blockSignals(True)
+            self.train_mode_chk.setChecked(val)
+            self.train_mode_chk.blockSignals(False)
+
+    def _on_save_last_skill(self):
+        res = self.controller.save_last_run_as_skill()
+        if res.get("status") == "saved":
+            sk = res.get("skill") or {}
+            self.snapshot_meta_label.setText(f"Saved learned skill: {sk.get('title') or sk.get('slug', '')}")
+            self._render_skills(self.controller.list_learned_skills())
+        else:
+            self.snapshot_meta_label.setText(str(res.get("error") or "No completed run to save yet."))
+
+    def _on_run_skill(self, slug: str):
+        self.reflection_label.clear()
+        self._style_verification_pill("Running", "accent")
+        self.snapshot_meta_label.setText(f"Replaying learned skill: {slug}")
+        res = self.controller.run_learned_skill(
+            slug,
+            train_mode=bool(self.train_mode_chk.isChecked()),
+            async_call=True,
+        )
+        if isinstance(res, dict) and res.get("status") == "error":
+            self._style_verification_pill("Failed", "danger")
+            self.snapshot_meta_label.setText(str(res.get("error") or f"Failed to run skill: {slug}"))
+
+    def _on_forget_skill(self, slug: str):
+        res = self.controller.delete_learned_skill(slug)
+        if res.get("deleted"):
+            self.snapshot_meta_label.setText(f"Forgot Ubuntu skill: {slug}")
+        self._render_skills(self.controller.list_learned_skills())
+
     def _on_run_autonomous_task(self):
         goal = self.task_input.text().strip()
         if not goal:
             return
         pause_after = bool(self.pause_after_step_chk.isChecked())
+        train_mode = bool(self.train_mode_chk.isChecked())
         self.task_input.clear()
+        self.reflection_label.clear()
+        self._style_verification_pill("Running", "accent")
         self.snapshot_meta_label.setText(f"Dispatching to Ubuntu: {goal[:90]}")
-        self.controller.submit_autonomous_task(
-            goal,
-            pause_after_step=pause_after,
-            async_call=True,
-        )
+        submit_kwargs: Dict[str, Any] = {
+            "pause_after_step": pause_after,
+            "async_call": True,
+        }
+        if train_mode:
+            submit_kwargs["train_mode"] = True
+        self.controller.submit_autonomous_task(goal, **submit_kwargs)
 
     def _on_pause_immediate(self):
         self.controller.pause_task(after_current_step=False)
@@ -1091,6 +1233,7 @@ class UbuntuLiveView(QWidget):
             self.takeover_btn.setText("Take Over")
             self.takeover_btn.blockSignals(False)
         self.controller.emergency_stop()
+        self._style_verification_pill("Stopped", "danger")
         self.snapshot_meta_label.setText("Stopped active Ubuntu tasks and released all inputs.")
 
     def _on_approval_requested(self, req: Dict[str, Any]):
@@ -1118,11 +1261,35 @@ class UbuntuLiveView(QWidget):
         if thought:
             self.snapshot_meta_label.setText(f"Step {step_rec.get('step', '?')}: {thought[:120]}")
 
+        ver = str(step_rec.get("verification") or "").lower()
+        status = str(step_rec.get("status") or "").lower()
+        if ver == "no_change":
+            self._style_verification_pill("Retrying (no screen change)", "warn")
+        elif ver == "error" or status == "error":
+            self._style_verification_pill("Step Error", "danger")
+        elif ver == "verified":
+            self._style_verification_pill("Verified ✓", "ok")
+        else:
+            self._style_verification_pill("Running", "accent")
+
+        ref_txt = str(step_rec.get("reflection") or step_rec.get("retry_reason") or "").strip()
+        self.reflection_label.setText(ref_txt[:180])
+
     def _on_job_completed(self, outcome: Dict[str, Any]):
         self.approval_banner.hide()
         self._pending_approval = None
         summary = str(outcome.get("summary") or outcome.get("status") or "Task finished.")
         self.snapshot_meta_label.setText(f"Ubuntu task finished: {summary[:120]}")
+        status_low = str(outcome.get("status") or "").lower()
+        if status_low == "failed":
+            self._style_verification_pill("Failed", "danger")
+        elif status_low in ("cancelled", "stopped"):
+            self._style_verification_pill("Stopped", "danger")
+        elif status_low in ("needs_help", "paused"):
+            self._style_verification_pill("Needs Attention", "warn")
+        else:
+            self._style_verification_pill("Completed ✓", "ok")
+        self._render_skills(self.controller.list_learned_skills())
 
     def _on_task_paused_changed(self, paused: bool):
         self.pause_btn.setText("Paused" if paused else "Pause")
@@ -1345,3 +1512,79 @@ class UbuntuLiveView(QWidget):
 
                 self.jobs_layout.addWidget(card)
         self.jobs_layout.addStretch()
+
+    def _render_skills(self, skills: List[Dict[str, Any]]):
+        while self.skills_layout.count():
+            item = self.skills_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        p = get_palette(self.theme)
+        items = list(skills or [])
+        self.skills_count_lbl.setText(f"{len(items)} skills")
+        if not items:
+            empty = QLabel(
+                "No learned Ubuntu UI skills yet. Run a task with Train Mode enabled or click 'Save Last Run as Skill'."
+            )
+            empty.setWordWrap(True)
+            empty.setProperty("role", "muted")
+            self.skills_layout.addWidget(empty)
+        else:
+            for sk in items[:25]:
+                slug = str(sk.get("slug") or sk.get("id") or "")
+                title = str(sk.get("title") or slug)
+                app_dom = str(sk.get("target_app") or sk.get("target_domain") or "desktop")
+                wins = int(sk.get("success_count") or 0)
+                step_cnt = len(sk.get("steps") or [])
+                card = QFrame()
+                card.setObjectName("SkillCard")
+                card.setStyleSheet(
+                    f"QFrame#SkillCard {{ background: {p['bg_input']}; border: 1px solid {p['border_subtle']}; "
+                    f"border-left: 3px solid {p['accent']}; border-radius: 7px; }}"
+                    f"QFrame#SkillCard QLabel {{ background: transparent; border: none; }}"
+                )
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(10, 8, 10, 8)
+                cl.setSpacing(4)
+
+                t_lbl = QLabel(title)
+                t_lbl.setWordWrap(True)
+                t_lbl.setStyleSheet(f"color: {p['text_primary']}; font-weight: 600; font-size: 12px;")
+                cl.addWidget(t_lbl)
+
+                meta_lbl = QLabel(f"{app_dom} · {wins} wins · {step_cnt} steps")
+                meta_lbl.setStyleSheet(f"color: {p['text_muted']}; font-family: {FONT_MONO}; font-size: 10.5px;")
+                cl.addWidget(meta_lbl)
+
+                raw_steps = sk.get("steps") or []
+                step_parts = [
+                    str(s.get("target_label") or s.get("action") or "").strip()
+                    for s in raw_steps[:5]
+                    if isinstance(s, dict) and (s.get("target_label") or s.get("action"))
+                ]
+                if step_parts:
+                    steps_summary = " → ".join(step_parts)
+                    if len(raw_steps) > 5:
+                        steps_summary += " → …"
+                    summary_lbl = QLabel(steps_summary)
+                    summary_lbl.setObjectName("SkillStepSummary")
+                    summary_lbl.setWordWrap(True)
+                    summary_lbl.setStyleSheet(f"color: {p['text_secondary']}; font-size: 11px;")
+                    cl.addWidget(summary_lbl)
+
+                btn_row = QHBoxLayout()
+                btn_row.setSpacing(6)
+                run_btn = QPushButton("Run Skill")
+                run_btn.setObjectName("primary")
+                run_btn.clicked.connect(lambda _c=False, s=slug: self._on_run_skill(s))
+                forget_btn = QPushButton("Forget")
+                forget_btn.clicked.connect(lambda _c=False, s=slug: self._on_forget_skill(s))
+                btn_row.addWidget(run_btn)
+                btn_row.addWidget(forget_btn)
+                btn_row.addStretch()
+                cl.addLayout(btn_row)
+
+                self.skills_layout.addWidget(card)
+        self.skills_layout.addStretch()

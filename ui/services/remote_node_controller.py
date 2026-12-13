@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+import inspect
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
@@ -29,6 +30,7 @@ from tools.remote_gui_control import (
     load_remote_executor_config,
     save_remote_executor_config,
 )
+from tools.ubuntu_skill_memory import UbuntuSkillMemory
 
 
 def _utc_now_iso() -> str:
@@ -49,6 +51,8 @@ class RemoteNodeController(QObject):
     config_saved = pyqtSignal(dict)
     browser_launched = pyqtSignal(dict)
     test_connection_finished = pyqtSignal(dict)
+    skills_updated = pyqtSignal(list)
+    train_mode_changed = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -58,6 +62,8 @@ class RemoteNodeController(QObject):
         on_reload_callback: Optional[Callable[[], Any]] = None,
         task_client: Optional[RemoteTaskClient] = None,
         autonomous_runner: Optional[Any] = None,
+        skill_memory: Optional[Any] = None,
+        train_mode: bool = False,
         snapshot_interval_ms: int = 1500,
         status_interval_ms: int = 12000,
         auto_poll: bool = False,
@@ -77,6 +83,10 @@ class RemoteNodeController(QObject):
         self._status_inflight = False
         self._snapshot_inflight = False
         self._stopped = False
+        self._train_mode = bool(train_mode)
+        self._skill_memory = skill_memory
+        self._skill_memory_injected = skill_memory is not None
+        self._last_completed_outcome: Optional[Dict[str, Any]] = None
 
         self.task_client = task_client or RemoteTaskClient(
             project_root=project_root,
@@ -135,12 +145,62 @@ class RemoteNodeController(QObject):
                 self._agent = RemoteGUIControlAgent(config=self.get_config(), on_action_callback=self.record_action)
             return self._agent
 
+    def get_skill_memory(self) -> UbuntuSkillMemory:
+        with self._lock:
+            if self._skill_memory is not None:
+                return self._skill_memory
+        llm = self._llm_provider() if callable(self._llm_provider) else None
+        llm_sk = getattr(llm, "ubuntu_skill_memory", None) if llm is not None else None
+        if llm_sk is not None:
+            with self._lock:
+                self._skill_memory = llm_sk
+            return llm_sk
+        mem = getattr(llm, "memory", None) if llm is not None else None
+        sk = UbuntuSkillMemory(memory=mem)
+        with self._lock:
+            self._skill_memory = sk
+        return sk
+
     def attach_llm_provider(self, llm_provider: Callable[[], Any]) -> None:
         self._llm_provider = llm_provider
-        llm = llm_provider()
+        llm = llm_provider() if callable(llm_provider) else None
         gui = getattr(llm, "gui_control", None) if llm is not None else None
         if gui is not None and getattr(gui, "is_remote", False) and hasattr(gui, "set_on_action_callback"):
             gui.set_on_action_callback(self.record_action)
+        spatial = getattr(llm, "spatial", None) if llm is not None else None
+        model_mgr = (getattr(llm, "model_mgr", None) or getattr(llm, "model_manager", None)) if llm is not None else None
+        mem = getattr(llm, "memory", None) if llm is not None else None
+        llm_existing_sk = getattr(llm, "ubuntu_skill_memory", None) if llm is not None else None
+        if llm_existing_sk is not None and not self._skill_memory_injected:
+            with self._lock:
+                self._skill_memory = llm_existing_sk
+            sk_mem = llm_existing_sk
+        else:
+            sk_mem = self.get_skill_memory()
+            if llm is not None and hasattr(llm, "set_ubuntu_skill_memory"):
+                try:
+                    llm.set_ubuntu_skill_memory(sk_mem)
+                except Exception:
+                    pass
+        if spatial is not None and gui is not None and getattr(gui, "is_remote", False):
+            if hasattr(spatial, "set_remote_frame_provider") and hasattr(gui, "capture_screenshot"):
+                try:
+                    spatial.set_remote_frame_provider(gui.capture_screenshot)
+                except Exception:
+                    pass
+        if self._runner is not None:
+            if getattr(self._runner, "gui", None) is None:
+                self._runner.gui = self._get_agent()
+            if getattr(self._runner, "spatial", None) is None and spatial is not None:
+                self._runner.spatial = spatial
+            if getattr(self._runner, "model_mgr", None) is None and model_mgr is not None:
+                self._runner.model_mgr = model_mgr
+            if getattr(self._runner, "memory", None) is None and mem is not None:
+                self._runner.memory = mem
+            if getattr(self._runner, "skill_memory", None) is None:
+                self._runner.skill_memory = sk_mem
+            if getattr(self._runner, "connector_registry", None) is None and llm is not None:
+                self._runner.connector_registry = getattr(llm, "connector_registry", None)
 
     # ------------------------------------------------------------------
     # Visibility-Aware Snapshot & Status Polling
@@ -408,6 +468,9 @@ class RemoteNodeController(QObject):
             except Exception as exc:
                 reload_info = {"error": str(exc)}
 
+        if self._runner is not None:
+            self._runner.gui = self._get_agent()
+
         if callable(self._on_reload_callback):
             try:
                 self._on_reload_callback()
@@ -534,16 +597,120 @@ class RemoteNodeController(QObject):
         from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
 
         llm = self._llm_provider() if callable(self._llm_provider) else None
+        gui = self._get_agent()
+        spatial = getattr(llm, "spatial", None) if llm is not None else None
+        model_mgr = (getattr(llm, "model_mgr", None) or getattr(llm, "model_manager", None)) if llm is not None else None
+        mem = getattr(llm, "memory", None) if llm is not None else None
+        sk_mem = self.get_skill_memory()
+        if spatial is not None and gui is not None and getattr(gui, "is_remote", False):
+            if hasattr(spatial, "set_remote_frame_provider") and hasattr(gui, "capture_screenshot"):
+                try:
+                    spatial.set_remote_frame_provider(gui.capture_screenshot)
+                except Exception:
+                    pass
         runner = UbuntuAutonomousAgent(
-            gui_control=self._get_agent(),
-            spatial=getattr(llm, "spatial", None) if llm is not None else None,
-            model_mgr=getattr(llm, "model_mgr", None) if llm is not None else None,
+            gui_control=gui,
+            spatial=spatial,
+            model_mgr=model_mgr,
+            memory=mem,
+            skill_memory=sk_mem,
+            train_mode=self._train_mode,
             task_client=self.task_client,
             connector_registry=getattr(llm, "connector_registry", None) if llm is not None else None,
         )
         with self._lock:
             self._runner = runner
         return runner
+
+    # ------------------------------------------------------------------
+    # Train Mode & Learned Ubuntu Skills (M6)
+    # ------------------------------------------------------------------
+
+    def set_train_mode(self, enabled: bool) -> bool:
+        val = bool(enabled)
+        self._train_mode = val
+        if self._runner is not None and hasattr(self._runner, "set_train_mode"):
+            try:
+                self._runner.set_train_mode(val)
+            except Exception:
+                pass
+        if not self._stopped:
+            self.train_mode_changed.emit(val)
+        return val
+
+    def is_train_mode(self) -> bool:
+        return bool(self._train_mode)
+
+    def list_learned_skills(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
+        try:
+            return self.get_skill_memory().list_skills(query=query)
+        except Exception:
+            return []
+
+    def delete_learned_skill(self, slug_or_id: Any) -> Dict[str, Any]:
+        try:
+            res = self.get_skill_memory().delete_skill(slug_or_id)
+            if res.get("deleted") and not self._stopped:
+                self.skills_updated.emit(self.list_learned_skills())
+            return res
+        except Exception as exc:
+            return {"deleted": False, "message": str(exc)}
+
+    def run_learned_skill(
+        self,
+        slug_or_id: Any,
+        *,
+        async_call: bool = True,
+        train_mode: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        sk_mem = self.get_skill_memory()
+        sk = sk_mem.get_skill(slug_or_id)
+        if sk is None:
+            return {"status": "error", "error": f"Learned Ubuntu skill '{slug_or_id}' not found."}
+        goal = str(sk.get("goal_pattern") or sk.get("title") or "").strip()
+        if not goal:
+            return {"status": "error", "error": "Skill has no goal pattern."}
+        return self.submit_autonomous_task(
+            goal,
+            train_mode=train_mode,
+            matched_skill=sk,
+            async_call=async_call,
+        )
+
+    def save_last_run_as_skill(self, title: str = "") -> Dict[str, Any]:
+        last = copy.deepcopy(self._last_completed_outcome)
+        if last is None and self._runner is not None and hasattr(self._runner, "get_last_run_result"):
+            try:
+                last = self._runner.get_last_run_result()
+            except Exception:
+                last = None
+        if not isinstance(last, dict):
+            return {"status": "error", "error": "No completed Ubuntu run available to save yet."}
+        raw_steps = last.get("steps") or []
+        distilled = [
+            s
+            for s in raw_steps
+            if isinstance(s, dict)
+            and s.get("action") not in ("done", "wait", "needs_help")
+            and s.get("status", "success") == "success"
+            and s.get("verification") != "no_change"
+        ]
+        if not distilled:
+            return {"status": "error", "error": "Last Ubuntu run had no verified GUI steps to save."}
+        was_ok = str(last.get("status") or "").lower() == "completed"
+        goal = str(last.get("goal") or title or "Ubuntu UI workflow").strip()
+        saved = self.get_skill_memory().save_skill(
+            goal=goal,
+            steps=distilled,
+            title=str(title or "").strip() or None,
+            failure_lessons=list(last.get("failure_lessons") or []),
+            source="train_mode" if last.get("train_mode") else "autonomous",
+            success=was_ok,
+            pinned=True,
+        )
+        if not self._stopped:
+            self.skills_updated.emit(self.list_learned_skills())
+        return {"status": "saved", "skill": saved}
 
     def _resolve_active_job_id(self, job_id: Optional[str] = None) -> Optional[str]:
         if job_id:
@@ -596,6 +763,8 @@ class RemoteNodeController(QObject):
         pause_after_step: bool = False,
         pre_approval_grant: Optional[Dict[str, Any]] = None,
         unattended: bool = False,
+        train_mode: Optional[bool] = None,
+        matched_skill: Optional[Dict[str, Any]] = None,
         source_session_id: str = "default",
         scheduled_task_id: Optional[str] = None,
         async_call: bool = True,
@@ -604,11 +773,12 @@ class RemoteNodeController(QObject):
         clean_goal = str(goal or "").strip()
         if not clean_goal:
             return {"status": "error", "error": "Goal cannot be empty."}
+        eff_train = self._train_mode if train_mode is None else bool(train_mode)
 
         rec = self.task_client.create_job(
             title=clean_goal[:90],
             target=ExecutionTarget.UBUNTU_REMOTE,
-            payload={"goal": clean_goal, "unattended": bool(unattended)},
+            payload={"goal": clean_goal, "unattended": bool(unattended), "train_mode": eff_train},
             goal=clean_goal,
             kind=kind,
             pause_after_step=bool(pause_after_step),
@@ -670,30 +840,43 @@ class RemoteNodeController(QObject):
                 self.task_paused_changed.emit(True)
 
         def _run_job() -> Dict[str, Any]:
-            outcome = runner.run_goal(
-                rec.id,
-                clean_goal,
-                max_steps=rec.max_steps,
-                pause_after_step=bool(pause_after_step),
-                pre_approval_grant=pre_approval_grant,
-                unattended=bool(unattended),
-                on_step_callback=_on_step,
-                on_approval_callback=_on_approval,
-            )
+            run_kwargs: Dict[str, Any] = {
+                "max_steps": rec.max_steps,
+                "pause_after_step": bool(pause_after_step),
+                "pre_approval_grant": pre_approval_grant,
+                "unattended": bool(unattended),
+                "on_step_callback": _on_step,
+                "on_approval_callback": _on_approval,
+            }
+            try:
+                sig = inspect.signature(runner.run_goal)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if has_var_kw or "train_mode" in sig.parameters:
+                    run_kwargs["train_mode"] = eff_train
+                if matched_skill is not None and (has_var_kw or "matched_skill" in sig.parameters):
+                    run_kwargs["matched_skill"] = matched_skill
+            except Exception:
+                pass
+            outcome = runner.run_goal(rec.id, clean_goal, **run_kwargs)
             outcome_out = dict(outcome) if isinstance(outcome, dict) else {"job_id": rec.id, "status": "completed"}
             outcome_out.setdefault("job_id", rec.id)
             outcome_out.setdefault("goal", clean_goal)
+            outcome_out.setdefault("train_mode", eff_train)
             outcome_out.setdefault("source_session_id", source_session_id)
             outcome_out.setdefault("scheduled_task_id", scheduled_task_id)
+            with self._lock:
+                self._last_completed_outcome = copy.deepcopy(outcome_out)
             if not self._stopped:
                 self.task_paused_changed.emit(False)
                 self.job_completed.emit(outcome_out)
                 self.jobs_updated.emit(self.list_jobs())
+                if outcome_out.get("learned_skill") is not None:
+                    self.skills_updated.emit(self.list_learned_skills())
             return outcome_out
 
         if async_call:
             threading.Thread(target=_run_job, daemon=True, name=f"UbuntuAuto-{rec.id}").start()
-            return {"job_id": rec.id, "status": JobStatus.RUNNING.value, "goal": clean_goal}
+            return {"job_id": rec.id, "status": JobStatus.RUNNING.value, "goal": clean_goal, "train_mode": eff_train}
 
         return _run_job()
 

@@ -168,6 +168,8 @@ class LocalLLM:
         self.remote_task_client: Optional[Any] = None
         self.ubuntu_autonomous_runner: Optional[Any] = None
         self.ubuntu_offload_callback: Optional[Any] = None
+        self.ubuntu_skill_memory: Optional[Any] = None
+        self._bypass_ubuntu_proposal_once: bool = False
         self.chrome_mgr = ChromeProfileManager()
         self.vram_governor = get_vram_governor()
         self._gaming_abort_event = threading.Event()
@@ -215,16 +217,30 @@ class LocalLLM:
         if submit_callback is not None:
             self.ubuntu_offload_callback = submit_callback
 
+    def set_ubuntu_skill_memory(self, skill_memory: Any) -> None:
+        """Binds the owner-only UbuntuSkillMemory manager."""
+        self.ubuntu_skill_memory = skill_memory
+
+    def _get_ubuntu_skill_memory(self) -> Any:
+        if self.ubuntu_skill_memory is not None:
+            return self.ubuntu_skill_memory
+        runner_sk = getattr(self.ubuntu_autonomous_runner, "skill_memory", None)
+        if runner_sk is not None:
+            self.ubuntu_skill_memory = runner_sk
+            return runner_sk
+        from tools.ubuntu_skill_memory import UbuntuSkillMemory
+        self.ubuntu_skill_memory = UbuntuSkillMemory(memory=getattr(self, "memory", None))
+        return self.ubuntu_skill_memory
+
     def _is_ubuntu_offload_available(self, client_scope: str) -> bool:
         """Returns True ONLY on Owner Desktop when an Ubuntu node or runner is configured."""
         if client_scope != "local_desktop":
             return False
         if self.remote_task_client is not None and hasattr(self.remote_task_client, "is_configured"):
             try:
-                if self.remote_task_client.is_configured():
-                    return True
+                return bool(self.remote_task_client.is_configured())
             except Exception:
-                pass
+                return False
         if self.ubuntu_autonomous_runner is not None:
             return True
         return bool(getattr(self.gui_control, "is_remote", False))
@@ -246,9 +262,12 @@ class LocalLLM:
         *,
         dry_run: bool = False,
         pause_after_step: bool = False,
+        train_mode: bool = False,
         pre_approval_grant: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Dispatches an autonomous goal to the configured Ubuntu runner / controller / task client."""
+        import inspect
+
         clean_goal = str(goal or "").strip()
         session_id = getattr(self, "active_session_id", "default") or "default"
         if dry_run:
@@ -256,6 +275,7 @@ class LocalLLM:
                 "action": "ubuntu_offload",
                 "status": "dry_run",
                 "goal": clean_goal,
+                "train_mode": bool(train_mode),
                 "target": "ubuntu_remote",
                 "voice_response": f"Prepared to run on your Ubuntu server: {clean_goal}",
             }
@@ -271,18 +291,26 @@ class LocalLLM:
         # Preferred path: Desktop RemoteNodeController async callback (keeps Ubuntu Live UI & queue in sync)
         if callable(self.ubuntu_offload_callback):
             try:
-                res = self.ubuntu_offload_callback(
-                    clean_goal,
-                    pause_after_step=pause_after_step,
-                    source_session_id=session_id,
-                    pre_approval_grant=pre_approval_grant,
-                )
+                cb_kwargs: Dict[str, Any] = {
+                    "pause_after_step": pause_after_step,
+                    "source_session_id": session_id,
+                    "pre_approval_grant": pre_approval_grant,
+                }
+                try:
+                    sig = inspect.signature(self.ubuntu_offload_callback)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if has_var_kw or "train_mode" in sig.parameters:
+                        cb_kwargs["train_mode"] = bool(train_mode)
+                except Exception:
+                    pass
+                res = self.ubuntu_offload_callback(clean_goal, **cb_kwargs)
                 jid = res.get("job_id") if isinstance(res, dict) else (getattr(res, "id", None) or "")
                 return {
                     "action": "ubuntu_offload",
                     "status": "submitted",
                     "job_id": jid,
                     "goal": clean_goal,
+                    "train_mode": bool(train_mode),
                     "target": "ubuntu_remote",
                     "voice_response": f"On it — I've started running that on your Ubuntu server: {clean_goal}. You can watch live in Ubuntu Live or say 'pause' anytime.",
                 }
@@ -309,13 +337,19 @@ class LocalLLM:
 
         if self.ubuntu_autonomous_runner is not None:
             def _run_bg():
-                self.ubuntu_autonomous_runner.run_goal(
-                    job_id,
-                    clean_goal,
-                    pause_after_step=pause_after_step,
-                    pre_approval_grant=pre_approval_grant,
-                    on_approval_callback=lambda req: setattr(self, "pending_ubuntu_approval", {**req, "created_at": time.time()}),
-                )
+                run_kw: Dict[str, Any] = {
+                    "pause_after_step": pause_after_step,
+                    "pre_approval_grant": pre_approval_grant,
+                    "on_approval_callback": lambda req: setattr(self, "pending_ubuntu_approval", {**req, "created_at": time.time()}),
+                }
+                try:
+                    sig = inspect.signature(self.ubuntu_autonomous_runner.run_goal)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if has_var_kw or "train_mode" in sig.parameters:
+                        run_kw["train_mode"] = bool(train_mode)
+                except Exception:
+                    pass
+                self.ubuntu_autonomous_runner.run_goal(job_id, clean_goal, **run_kw)
 
             threading.Thread(target=_run_bg, daemon=True, name=f"UbuntuGoal-{job_id}").start()
 
@@ -324,6 +358,7 @@ class LocalLLM:
             "status": "submitted",
             "job_id": job_id,
             "goal": clean_goal,
+            "train_mode": bool(train_mode),
             "target": "ubuntu_remote",
             "voice_response": f"On it — I've started that on your Ubuntu server: {clean_goal}. Say 'pause', 'pause after this step', or 'stop' anytime.",
         }
@@ -337,7 +372,7 @@ class LocalLLM:
     ) -> Optional[Dict[str, Any]]:
         """
         Owner-only (`local_desktop`) conversational Ubuntu offload, proactive proposal,
-        scheduled Ubuntu tasks, and mid-task voice/text controls (F21 / F22).
+        scheduled Ubuntu tasks, learned skill management, Train Mode, and mid-task controls.
         Strictly blocked on remote_web / guest scopes (F5 invariance).
         """
         raw = (prompt or "").strip()
@@ -345,9 +380,12 @@ class LocalLLM:
         if not raw:
             return None
 
-        # F5 Invariance: Never allow web/guest clients to trigger or inspect Ubuntu server controls
+        # F5 Invariance: Never allow web/guest clients to trigger or inspect Ubuntu server controls or skills
         if client_scope != "local_desktop":
-            if re.search(r"\b(?:ubuntu\s+(?:server|node|live)|on\s+(?:my\s+)?ubuntu|remote\s+executor)\b", p_low):
+            if re.search(
+                r"\b(?:ubuntu\s+(?:server|node|live|skill|skills|status|task)|(?:on|in|inside)\s+(?:my\s+)?ubuntu|remote\s+executor|(?:teach|train|practice|learn|pause|resume|stop|cancel)\b.+\bubuntu)\b",
+                p_low,
+            ):
                 return self._sandbox_blocked_response("ubuntu_offload", client_scope=client_scope)
             return None
 
@@ -407,6 +445,7 @@ class LocalLLM:
                         self._record_turn(prompt, msg)
                     return {"action": "ubuntu_offload", "status": "cancelled", "goal": saved_goal, "voice_response": msg}
                 if re.match(r"^(?:local|locally|here|on\s+this\s+pc|on\s+my\s+pc|main\s+pc|no,?\s*local(?:ly)?)$", p_low):
+                    self._bypass_ubuntu_proposal_once = True
                     return {"_continue_local_prompt": saved_goal}
 
         # 3. Mid-task voice/text controls when an active Ubuntu job exists
@@ -521,6 +560,90 @@ class LocalLLM:
                 "voice_response": "No Ubuntu task is currently running.",
             }
 
+        # 4b. Learned Ubuntu UI Skills Inspection & Deletion Commands (M6, local_desktop ONLY)
+        raw_clean = raw.rstrip(".?!").strip()
+        if re.search(
+            r"^(?:please\s+)?(?:what\s+(?:ubuntu\s+skills|skills\s+have\s+you\s+learned\s+on\s+ubuntu|have\s+you\s+learned\s+on\s+ubuntu)|(?:list|show)\s+(?:my\s+|learned\s+)?ubuntu\s+skills)\b",
+            p_low,
+        ):
+            sk_mem = self._get_ubuntu_skill_memory()
+            skills = sk_mem.list_skills()
+            if not skills:
+                msg = "You don't have any saved Ubuntu skills yet. Turn on Train Mode in Ubuntu Live or tell me 'teach Libra on Ubuntu to ...'."
+            else:
+                preview_items = [
+                    f"{s.get('title', s.get('slug'))} ({s.get('success_count', 0)} wins)"
+                    for s in skills[:6]
+                ]
+                msg = f"Learned {len(skills)} Ubuntu skill(s): " + "; ".join(preview_items) + "."
+            if not dry_run:
+                self._record_turn(prompt, msg)
+            return {
+                "action": "ubuntu_skills_list",
+                "status": "success",
+                "skills": skills,
+                "voice_response": msg,
+            }
+
+        m_forget = (
+            re.match(
+                r"^(?:please\s+)?(?:forget|delete|remove)\s+(?:the\s+)?(.+?)\s+ubuntu\s+skill[s]?$",
+                raw_clean,
+                re.IGNORECASE,
+            )
+            or re.match(
+                r"^(?:please\s+)?(?:forget|delete|remove)\s+(?:the\s+)?ubuntu\s+skill\s+(.+)$",
+                raw_clean,
+                re.IGNORECASE,
+            )
+            or re.match(
+                r"^(?:please\s+)?(?:forget|delete|remove)\s+(?:the\s+)?(.+?)\s+skill\s+on\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?$",
+                raw_clean,
+                re.IGNORECASE,
+            )
+        )
+        if m_forget:
+            target_q = m_forget.group(1).strip().strip("\"'")
+            sk_mem = self._get_ubuntu_skill_memory()
+            if dry_run:
+                match = sk_mem.get_skill(target_q)
+                if match is None:
+                    matches = sk_mem.retrieve_matching_skills(target_q, limit=1)
+                    match = matches[0] if matches else None
+                if match is None:
+                    listed = sk_mem.list_skills(target_q)
+                    match = listed[0] if listed else None
+                title = (match or {}).get("title") or target_q
+                msg = (
+                    f"[Dry Run] Would forget the Ubuntu skill '{title}'."
+                    if match is not None
+                    else f"[Dry Run] No learned Ubuntu skill matching '{target_q}' was found."
+                )
+                return {
+                    "action": "ubuntu_skill_delete",
+                    "status": "dry_run",
+                    "target": target_q,
+                    "deleted": False,
+                    "would_delete": bool(match is not None),
+                    "voice_response": msg,
+                }
+            del_res = sk_mem.delete_skill(target_q)
+            if del_res.get("deleted"):
+                title = (del_res.get("skill") or {}).get("title") or target_q
+                msg = f"Forgot the Ubuntu skill '{title}'."
+                status = "deleted"
+            else:
+                msg = del_res.get("message") or f"No learned Ubuntu skill matching '{target_q}' was found."
+                status = "not_found"
+            self._record_turn(prompt, msg)
+            return {
+                "action": "ubuntu_skill_delete",
+                "status": status,
+                "target": target_q,
+                "deleted": bool(del_res.get("deleted")),
+                "voice_response": msg,
+            }
+
         # 5. Scheduled tasks targeting Ubuntu server (F22)
         if hasattr(self.scheduler, "parse_scheduled_task_request"):
             parsed_sched = self.scheduler.parse_scheduled_task_request(raw)
@@ -549,6 +672,22 @@ class LocalLLM:
                     "voice_response": msg,
                 }
 
+        # 5b. Teach / Train Mode on Ubuntu ("teach Libra on Ubuntu to open YouTube and search Python")
+        teach_pats = (
+            r"^(?:please\s+)?(?:teach|train)\s+(?:libra\s+|yourself\s+)?(?:on|in)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?(?:\s+to|[,:\s]+)(.+)$",
+            r"^(?:please\s+)?(?:teach|train)\s+(?:libra\s+|yourself\s+)?to\s+(.+?)\s+(?:on|in)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?$",
+            r"^(?:please\s+)?(?:practice|learn\s+how\s+to)\s+(.+?)\s+(?:on|in)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?$",
+        )
+        for tpat in teach_pats:
+            m_teach = re.match(tpat, raw_clean, re.IGNORECASE)
+            if m_teach:
+                goal_txt = m_teach.group(1).strip().strip(":,-")
+                if len(goal_txt) >= 3:
+                    res = self._dispatch_ubuntu_offload(goal_txt, dry_run=dry_run, train_mode=True)
+                    if not dry_run:
+                        self._record_turn(prompt, res.get("voice_response", ""))
+                    return res
+
         # 6. Explicit Ubuntu offload command ("on my Ubuntu server, open Discord and type hi")
         explicit_ubuntu_pats = (
             r"^(?:please\s+)?(?:on|in)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)?[,:\s]+(.+)$",
@@ -556,7 +695,7 @@ class LocalLLM:
             r"^(.+?)\s+(?:on|in|inside)\s+(?:my\s+)?ubuntu(?:\s+server|\s+node)$",
         )
         for pat in explicit_ubuntu_pats:
-            m_exp = re.search(pat, raw, re.IGNORECASE)
+            m_exp = re.search(pat, raw_clean, re.IGNORECASE)
             if m_exp:
                 goal_txt = m_exp.group(1).strip().strip(":,-")
                 if len(goal_txt) >= 3:
@@ -565,14 +704,16 @@ class LocalLLM:
                         self._record_turn(prompt, res.get("voice_response", ""))
                     return res
 
-        # 7. Proactive offload proposal when Ubuntu IS configured & user asks a multi-step messaging/GUI automation task
-        if self._is_ubuntu_offload_available(client_scope):
+        # 7. Proactive offload proposal when Ubuntu IS configured & user asks a multi-step messaging/browser/GUI automation task
+        bypass_once = bool(getattr(self, "_bypass_ubuntu_proposal_once", False))
+        self._bypass_ubuntu_proposal_once = False
+        if not bypass_once and self._is_ubuntu_offload_available(client_scope):
             from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
 
             is_msg_task = UbuntuAutonomousAgent.parse_messaging_goal(raw) is not None
             is_multi_gui_task = bool(
                 re.search(
-                    r"\b(?:open|go\s+to|launch)\s+(?:discord|whatsapp|slack|telegram|firefox|vscode|terminal)\b.+\b(?:and|then)\b",
+                    r"\b(?:open|go\s+to|launch|visit|navigate\s+to)\s+(?:my\s+|the\s+)?(?:browser|discord|whatsapp|slack|telegram|firefox|chrome|chromium|youtube|google|github|reddit|gmail|spotify|vscode|terminal)\b.+\b(?:and|then|search|find|click|play|watch|reply|send|type)\b",
                     p_low,
                 )
             )

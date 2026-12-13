@@ -2204,6 +2204,11 @@ class FuturisticVoiceAssistantUI(QMainWindow):
 
         self.assistant_view.set_worker_ready_state("ready", "Ready — Say 'Hey Libra' or type below")
         self.remote_controller.attach_llm_provider(self._get_llm)
+        if llm is not None and hasattr(llm, "set_ubuntu_skill_memory") and hasattr(self.remote_controller, "get_skill_memory"):
+            try:
+                llm.set_ubuntu_skill_memory(self.remote_controller.get_skill_memory())
+            except Exception as exc:
+                print(f"[Desktop Ubuntu Skill Memory Warning]: {exc}")
         if llm is not None and hasattr(llm, "set_remote_task_client"):
             try:
                 llm.set_remote_task_client(
