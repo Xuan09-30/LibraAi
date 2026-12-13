@@ -151,7 +151,7 @@ CANONICAL_FASTPATH_INTENTS = {
     },
     "pause_media": {
         "action": "media_action", "args": {"sub_action": "pause"}, "voice": "Paused playback.",
-        "phrases": ["pause music", "pause spotify", "stop playing", "hold playback", "pause song", "freeze music"]
+        "phrases": ["pause music", "stop playing", "hold playback", "pause song", "freeze music"]
     },
     "resume_media": {
         "action": "media_action", "args": {"sub_action": "resume"}, "voice": "Resumed playback.",
@@ -262,6 +262,9 @@ class SupervisorHub:
         if re.search(r"open\s+(?:my\s+)?(?:google|chrome|browser)\s+and\s+search", prompt, re.IGNORECASE):
             return [prompt]
         if re.search(r"\b(?:open|launch|start|play)\s+(?:my\s+)?spotify\s+(?:and|to)\s+(?:play|place)\b", prompt, re.IGNORECASE):
+            return [prompt]
+        if re.search(r"\b(?:search|find|look\s+up)\b.*\bspotify\b.*\band\s+(?:play|start|put|queue)\b", prompt, re.IGNORECASE) or \
+           re.search(r"\b(?:search|find|look\s+up)\b.*\band\s+(?:play|start|put|queue)\b.*\bspotify\b", prompt, re.IGNORECASE):
             return [prompt]
         if re.search(r"\b(?:find\s+(?:me\s+)?(?:valid\s+)?data\s+(?:on|about|for)|analyze\s+(?:the\s+)?dataset|make\s+(?:it\s+into\s+)?a\s+visualization)\b", prompt, re.IGNORECASE):
             return [prompt]
@@ -728,10 +731,16 @@ class SupervisorHub:
 
         # PREACT DETERMINISTIC ACTION MACRO FAST-PATH (<5ms)
         _DYNAMIC_NO_MACRO_ACTIONS = {
-            "chat", "clarify", "error", "active_window", "weather", "world_time", "time",
-            "run_learned_skill", "lookup_entity", "web_search", "deep_research",
-            "computer_use_agent", "daily_briefing", "remember_fact", "forget_memory",
-            "recall_memory", "document_rag", "close_app", "confirm_app_launch",
+            "chat", "clarify", "error", "error_recovery", "active_window",
+            "weather", "world_time", "time", "run_learned_skill", "lookup_entity",
+            "web_search", "deep_research", "computer_use_agent", "daily_briefing",
+            "remember_fact", "forget_memory", "recall_memory", "document_rag",
+            "close_app", "confirm_app_launch",
+            "play", "pause", "queue", "search", "volume", "spotify_play",
+            "spotify_control", "spotify_now_playing", "spotify_login",
+            "spotify_health_check", "send_discord_message", "send_whatsapp_message",
+            "discord_health_check", "whatsapp_health_check", "discord_login",
+            "whatsapp_login", "toggle_game_mode", "game_mode",
             "ubuntu_offload", "ubuntu_offload_proposal", "ubuntu_task_control",
             "ubuntu_approval", "schedule_ubuntu_task",
             "ubuntu_skills_list", "ubuntu_skill_delete",
@@ -829,7 +838,7 @@ class SupervisorHub:
                 }
             should_skip_macro = (
                 act in _DYNAMIC_NO_MACRO_ACTIONS
-                or res.get("status") in ("error", "failed", "not_found", "blocked", "confirmation_required", "stt_guard_ignored", "cancelled")
+                or res.get("status") in ("error", "failed", "not_found", "blocked", "confirmation_required", "stt_guard_ignored", "cancelled", "ambiguous")
                 or bool(res.get("requires_confirmation"))
                 or bool(res.get("blocked_by_stt_guard"))
                 or (act == "open_app" and (res.get("is_game") or res.get("match_type") in ("fuzzy", "substring", "none", "blocked_close_or_negation")))

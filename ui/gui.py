@@ -223,6 +223,7 @@ class VoiceAssistantWorker(QThread):
         self.proactive_speech_queue: "queue.Queue[str]" = queue.Queue()
         self.mute_tts = False
         self.llm = None
+        self.supervisor = None
         self.stt = None
         self.web_thread = None
         self.attached_file_path: Optional[str] = None
@@ -232,6 +233,22 @@ class VoiceAssistantWorker(QThread):
         self.is_game_active = False
         self.active_session_id: str = "default"
         self._started_once: bool = False
+        self._text_fallback_lock = threading.Lock()
+
+    @staticmethod
+    def _read_mic_nonblocking(stream, frames: int = 512) -> Optional[bytes]:
+        """
+        Non-blocking PyAudio frame reader.
+        Checks `get_read_available()` before calling `read()` so a stalled, muted,
+        or Bluetooth-suspended Windows audio endpoint can NEVER deadlock typed text input.
+        """
+        if stream is None:
+            return None
+        if hasattr(stream, "get_read_available"):
+            avail = stream.get_read_available()
+            if avail < frames:
+                return None
+        return stream.read(frames, exception_on_overflow=False)
 
     def stop(self):
         self.running = False
@@ -287,8 +304,48 @@ class VoiceAssistantWorker(QThread):
             return f"http://{ts_info['tailscale_ip']}:8765"
         return "http://127.0.0.1:8765"
 
+    def dispatch_text_fallback(self, text: str):
+        """
+        Safety-net direct execution on a daemon thread if the audio worker thread
+        is not running (e.g. crashed during audio/wakeword init), ensuring typed
+        GUI chat never silently vanishes.
+        """
+        def _run_direct():
+            with self._text_fallback_lock:
+                self.log_received.emit("USER", text)
+                self.status_changed.emit("Thinking...")
+                self.orb_state_signal.emit("reasoning")
+                try:
+                    sup = self.supervisor
+                    if sup is None:
+                        llm_inst = self.llm if self.llm is not None else LocalLLM()
+                        self.llm = llm_inst
+                        sup = SupervisorHub(llm=llm_inst)
+                        self.supervisor = sup
+                    response_data = sup.execute(text)
+                    self.core_response_signal.emit(response_data)
+                    voice_msg = response_data.get("voice_response", "Understood.")
+                    self.log_received.emit("LIBRA", voice_msg)
+                except Exception as exc:
+                    self.log_received.emit("ERROR", f"Direct text dispatch failed: {exc}")
+                finally:
+                    self.orb_state_signal.emit("idle")
+                    self.status_changed.emit("Ready")
+
+        threading.Thread(target=_run_direct, daemon=True, name="LibraTextFallback").start()
+
     def run(self):
         self._started_once = True
+        try:
+            self._run_worker_main()
+        except Exception as fatal_err:
+            import traceback
+            tb = traceback.format_exc()
+            print(f"[VoiceAssistantWorker Fatal Guard]: {fatal_err}\n{tb}")
+            self.log_received.emit("ERROR", f"Voice worker stopped unexpectedly ({type(fatal_err).__name__}: {fatal_err}). Typed chat fallback remains active.")
+            self.status_changed.emit("Ready (Text Fallback)")
+
+    def _run_worker_main(self):
         print("\n--- [WORKER THREAD INITIALIZING] ---")
         project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -956,7 +1013,7 @@ class VoiceAssistantWorker(QThread):
                                 continue
 
                             try:
-                                audio_data = self.input_stream.read(512, exception_on_overflow=False)
+                                audio_data = self._read_mic_nonblocking(self.input_stream, 512)
                             except Exception as read_err:
                                 print(f"[Mic Read Error]: {read_err}")
                                 try:
@@ -967,6 +1024,10 @@ class VoiceAssistantWorker(QThread):
                                 self.input_stream = None
                                 self.status_changed.emit("Text mode (Microphone disconnected)")
                                 self.telemetry_update.emit("AUDIO_STATUS", "TEXT MODE")
+                                continue
+
+                            if audio_data is None:
+                                time.sleep(0.01)
                                 continue
 
                             if np is not None:
@@ -1063,7 +1124,7 @@ class VoiceAssistantWorker(QThread):
                                 break
 
                             try:
-                                chunk = self.input_stream.read(512, exception_on_overflow=False)
+                                chunk = self._read_mic_nonblocking(self.input_stream, 512)
                             except Exception as vad_read_err:
                                 print(f"[VAD Mic Read Guard]: {vad_read_err}")
                                 try:
@@ -1076,6 +1137,10 @@ class VoiceAssistantWorker(QThread):
                                 self.status_changed.emit("Text mode (Microphone disconnected)")
                                 self.telemetry_update.emit("AUDIO_STATUS", "TEXT MODE")
                                 break
+
+                            if chunk is None:
+                                time.sleep(0.01)
+                                continue
 
                             if np is not None:
                                 chunk_np = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0

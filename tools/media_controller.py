@@ -13,19 +13,29 @@ VK_VOLUME_UP = 0xAF
 KEYEVENTF_KEYUP = 0x0002
 
 
+def _is_gaming_mode_active() -> bool:
+    try:
+        from core.vram_governor import get_vram_governor
+        return bool(get_vram_governor().is_gaming_lite_mode())
+    except Exception:
+        return False
+
+
 class MediaController:
     """
     Zero-Dependency Windows Media & System Volume Controller.
     Sends Windows Virtual Media Keys via user32.keybd_event for sub-millisecond,
-    zero-credential global playback and volume control across Spotify, YouTube,
-    browsers, and local media players.
+    zero-credential global playback and volume control across browsers and local
+    media players. Automatically blocked in Gaming Mode (Hard Rule 1).
     """
 
     def __init__(self):
         pass
 
     def _send_virtual_key(self, vk_code: int, dry_run: bool = False) -> bool:
-        """Sends key-down and key-up event via user32.keybd_event."""
+        """Sends key-down and key-up event via user32.keybd_event (blocked in Gaming Mode)."""
+        if _is_gaming_mode_active():
+            return False
         if dry_run or sys.platform != "win32" or not hasattr(ctypes, "windll"):
             return True
 

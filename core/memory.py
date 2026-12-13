@@ -10,23 +10,91 @@ import time
 import sqlite3
 
 try:
-
     import sqlite_vec
-
-    SQLITE_VEC_AVAILABLE = True
-
+    SQLITE_VEC_AVAILABLE = hasattr(sqlite3.Connection, "enable_load_extension")
 except ImportError:
-
     sqlite_vec = None
-
     SQLITE_VEC_AVAILABLE = False
 
 import requests
 
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from typing import Optional, List, Dict, Any, Tuple
+
+DEFAULT_PRIMARY_HOST_EMAIL = "host@libra.local"
+
+
+def _utc_now_naive() -> datetime:
+    """Returns current UTC time as a naive datetime (matching SQLite CURRENT_TIMESTAMP) without deprecation warnings."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _is_valid_config_email(val: Optional[str]) -> bool:
+    clean = (val or "").strip().lower()
+    if not clean or "@" not in clean:
+        return False
+    upper = clean.upper()
+    if upper.startswith(("YOUR_", "REPLACE_", "REDACTED")) or "REDACTED" in upper:
+        return False
+    return True
+
+
+def get_configured_host_emails() -> List[str]:
+    """
+    Loads host/admin emails dynamically (zero personal PII hardcoded in git):
+      1. Environment variable `LIBRA_ADMIN_EMAIL` (comma-separated allowed)
+      2. Untracked `config.local.json` (`web_server.admin_email`, `allowed_gmail`, `host_emails`)
+      3. `config.json` (`web_server.admin_email`, `allowed_gmail`, `host_emails`)
+    Falls back to `[DEFAULT_PRIMARY_HOST_EMAIL]` when none are configured.
+    """
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    emails: List[str] = []
+
+    def _add(val: Any):
+        if isinstance(val, list):
+            for item in val:
+                _add(item)
+        elif isinstance(val, str):
+            for part in val.split(","):
+                p = part.strip().lower()
+                if _is_valid_config_email(p) and p not in emails:
+                    emails.append(p)
+
+    _add(os.environ.get("LIBRA_ADMIN_EMAIL", ""))
+    for fname in ("config.local.json", "config.json"):
+        fpath = os.path.join(project_root, fname)
+        if os.path.exists(fpath):
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                ws = raw.get("web_server", {}) if isinstance(raw, dict) else {}
+                if isinstance(ws, dict):
+                    _add(ws.get("admin_email"))
+                    _add(ws.get("allowed_gmail"))
+                    _add(ws.get("host_emails"))
+            except Exception:
+                pass
+
+    if not emails:
+        emails.append(DEFAULT_PRIMARY_HOST_EMAIL)
+    return emails
+
+
+def get_primary_host_email() -> str:
+    return get_configured_host_emails()[0]
+
+
+def is_host_email(email: Optional[str], extra_admin_email: Optional[str] = None) -> bool:
+    clean = (email or "").strip().lower()
+    if not clean:
+        return False
+    hosts = set(get_configured_host_emails())
+    if extra_admin_email and _is_valid_config_email(extra_admin_email):
+        hosts.add(extra_admin_email.strip().lower())
+    return clean in hosts
+
 
 try:
 
@@ -976,7 +1044,7 @@ class SemanticMemory:
 
         clean_email = (user_email or "").strip().lower()
         clean_role = (role or "host").strip().lower()
-        is_host_user = (clean_role == "host") and (not clean_email or clean_email in ("REDACTED", "REDACTED"))
+        is_host_user = (clean_role == "host") and (not clean_email or is_host_email(clean_email))
         if not is_host_user:
             ns_email = clean_email or "guest@libra.local"
             clean_email = ns_email
@@ -1041,7 +1109,7 @@ class SemanticMemory:
             return []
 
         clean_email = (user_email or "").strip().lower()
-        is_host_query = (not clean_email) or (clean_email in ("REDACTED", "REDACTED"))
+        is_host_query = (not clean_email) or is_host_email(clean_email)
 
         conn = self._get_connection()
         cursor = conn.cursor()
@@ -1070,7 +1138,7 @@ class SemanticMemory:
                     fid, content, cat, created_at, dist, row_email = r[0], r[1], r[2], r[3], float(r[4]), (r[5] or "").strip().lower()
                     if not is_host_query and row_email != clean_email and not str(cat).startswith(f"user:{clean_email}:"):
                         continue
-                    if is_host_query and row_email and row_email not in ("REDACTED", "REDACTED", ""):
+                    if is_host_query and row_email and not is_host_email(row_email):
                         continue
                     if dist <= distance_threshold:
                         vec_ranks[fid] = rank_idx
@@ -1105,7 +1173,7 @@ class SemanticMemory:
                     fid, content, cat, created_at, bm25_val, row_email = r[0], r[1], r[2], r[3], float(r[4] or 0.0), (r[5] or "").strip().lower()
                     if not is_host_query and row_email != clean_email and not str(cat).startswith(f"user:{clean_email}:"):
                         continue
-                    if is_host_query and row_email and row_email not in ("REDACTED", "REDACTED", ""):
+                    if is_host_query and row_email and not is_host_email(row_email):
                         continue
                     fts_ranks[fid] = rank_idx
                     rank_idx += 1
@@ -1152,7 +1220,7 @@ class SemanticMemory:
 
         clean_email = (user_email or "").strip().lower()
         clean_role = (role or "host").strip().lower()
-        is_host_user = (clean_role == "host") and (not clean_email or clean_email in ("REDACTED", "REDACTED"))
+        is_host_user = (clean_role == "host") and (not clean_email or is_host_email(clean_email))
 
         emb = self.embed_text(clean_query) if SQLITE_VEC_AVAILABLE and sqlite_vec is not None else None
         conn = self._get_connection()
@@ -1179,7 +1247,7 @@ class SemanticMemory:
                     if not clean_email or (r_email != clean_email and not r_cat.startswith(f"user:{clean_email}:")):
                         continue
                 else:
-                    if r_email and r_email not in ("REDACTED", "REDACTED", ""):
+                    if r_email and not is_host_email(r_email):
                         continue
                 if float(dist) <= distance_threshold:
                     cursor.execute("DELETE FROM vec_facts WHERE fact_id = ?", (fact_id,))
@@ -1200,9 +1268,11 @@ class SemanticMemory:
                 else:
                     sub_match = None
             else:
+                host_emails = [""] + get_configured_host_emails()
+                placeholders = ", ".join("?" for _ in host_emails)
                 cursor.execute(
-                    "SELECT id, content FROM facts WHERE content LIKE ? AND LOWER(COALESCE(user_email, '')) IN ('', 'REDACTED', 'REDACTED') LIMIT 1",
-                    (f"%{clean_query}%",)
+                    f"SELECT id, content FROM facts WHERE content LIKE ? AND LOWER(COALESCE(user_email, '')) IN ({placeholders}) LIMIT 1",
+                    (f"%{clean_query}%", *host_emails)
                 )
                 sub_match = cursor.fetchone()
             if sub_match:
@@ -1221,7 +1291,7 @@ class SemanticMemory:
         """Returns the most recent facts stored about the user, scoped by user_email."""
         try:
             clean_email = (user_email or "").strip().lower()
-            is_host_query = (not clean_email) or (clean_email in ("REDACTED", "REDACTED"))
+            is_host_query = (not clean_email) or is_host_email(clean_email)
             conn = self._get_connection()
             cursor = conn.cursor()
             if not is_host_query:
@@ -1230,9 +1300,11 @@ class SemanticMemory:
                     (clean_email, f"user:{clean_email}:%", limit)
                 )
             else:
+                host_emails = [""] + get_configured_host_emails()
+                placeholders = ", ".join("?" for _ in host_emails)
                 cursor.execute(
-                    "SELECT content FROM facts WHERE LOWER(COALESCE(user_email, '')) IN ('', 'REDACTED', 'REDACTED') ORDER BY id DESC LIMIT ?",
-                    (limit,)
+                    f"SELECT content FROM facts WHERE LOWER(COALESCE(user_email, '')) IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+                    (*host_emails, limit)
                 )
 
             rows = cursor.fetchall()
@@ -1514,7 +1586,7 @@ class SemanticMemory:
         """
         clean_role = (role or "host").strip().lower()
         clean_email = (user_email or "").strip().lower()
-        if clean_role != "host" or (clean_email and clean_email not in ("REDACTED", "REDACTED")):
+        if clean_role != "host" or (clean_email and not is_host_email(clean_email)):
             return -1
 
         clean_trigger = (trigger_query or "").strip()
@@ -4897,7 +4969,7 @@ class SemanticMemory:
         raw_token = f"libra_guest_{secrets.token_hex(12)}"
         hashed_token = self._hash_token(raw_token)
         eff_days = 7 if expires_in_days is None else int(expires_in_days)
-        exp_time = (datetime.datetime.utcnow() + datetime.timedelta(days=eff_days)).strftime("%Y-%m-%d %H:%M:%S")
+        exp_time = (_utc_now_naive() + datetime.timedelta(days=eff_days)).strftime("%Y-%m-%d %H:%M:%S")
 
         conn = self._get_connection()
         cursor = conn.cursor()
@@ -5029,7 +5101,7 @@ class SemanticMemory:
 
                     exp_dt = datetime.datetime.fromisoformat(str(expires_at).replace("Z", ""))
 
-                    if datetime.datetime.utcnow() > exp_dt:
+                    if _utc_now_naive() > exp_dt:
 
                         return None
 
@@ -5239,7 +5311,7 @@ class SemanticMemory:
 
                 totp_secret = generate_totp_secret()
 
-            exp_time = (datetime.datetime.utcnow() + datetime.timedelta(minutes=expires_in_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+            exp_time = (_utc_now_naive() + datetime.timedelta(minutes=expires_in_minutes)).strftime("%Y-%m-%d %H:%M:%S")
 
             cursor.execute("""
 
@@ -5361,7 +5433,7 @@ class SemanticMemory:
 
                     exp_dt = datetime.datetime.fromisoformat(str(exp_str).replace("Z", ""))
 
-                    if datetime.datetime.utcnow() > exp_dt:
+                    if _utc_now_naive() > exp_dt:
 
                         return False, None, "Verification code has expired. Please request a new code."
 
@@ -5401,19 +5473,11 @@ class SemanticMemory:
 
             return False, None, "Verification failed."
 
-        # Host role for both primary and alt host emails: REDACTED and REDACTED
+        # Dynamic host role resolution from config.local.json / config.json / LIBRA_ADMIN_EMAIL
 
-        is_host = (
+        is_host = is_host_email(clean_email, extra_admin_email=admin_email)
 
-            clean_email in ("REDACTED", "REDACTED")
-
-            or clean_email.startswith("chenxuanchuah")
-
-            or clean_email == admin_email.strip().lower()
-
-        )
-
-        role = "host" if is_host else "guest"
+        role = "host" if is_host else "tester"
 
         user = self.get_or_create_registered_user(clean_email, default_role=role)
 
@@ -5425,7 +5489,7 @@ class SemanticMemory:
 
         email: str,
 
-        default_role: str = "guest",
+        default_role: str = "tester",
 
         display_name: str = "",
 
@@ -5441,9 +5505,7 @@ class SemanticMemory:
 
         clean_email = email.strip().lower()
 
-        # Only the main account REDACTED is hardcoded as host
-
-        is_main_host = (clean_email == "REDACTED")
+        is_main_host = is_host_email(clean_email)
 
         effective_role = "host" if is_main_host else (default_role or "tester")
 
@@ -5643,7 +5705,7 @@ class SemanticMemory:
 
                         exp_dt = datetime.datetime.fromisoformat(str(expires_at).replace("Z", ""))
 
-                        if datetime.datetime.utcnow() > exp_dt:
+                        if _utc_now_naive() > exp_dt:
 
                             return None
 
@@ -5690,15 +5752,16 @@ class SemanticMemory:
 
         try:
 
+            primary_host = get_primary_host_email()
             cursor.execute("""
 
                 SELECT email, display_name, role, created_at, last_login
 
                 FROM registered_users
 
-                ORDER BY (CASE WHEN LOWER(email) = 'REDACTED' THEN 0 ELSE 1 END), created_at ASC
+                ORDER BY (CASE WHEN LOWER(email) = ? THEN 0 ELSE 1 END), created_at ASC
 
-            """)
+            """, (primary_host,))
 
             rows = cursor.fetchall()
 
@@ -5720,7 +5783,7 @@ class SemanticMemory:
 
                     "last_login": str(r[4]) if r[4] else "",
 
-                    "is_primary_host": (em.lower() == "REDACTED")
+                    "is_primary_host": (em.lower() == primary_host)
 
                 })
 
@@ -5738,7 +5801,7 @@ class SemanticMemory:
 
                 conn.close()
 
-    def update_user_role(self, email: str, new_role: str, admin_email: str = "REDACTED") -> Tuple[bool, str]:
+    def update_user_role(self, email: str, new_role: str, admin_email: str = "") -> Tuple[bool, str]:
 
         """Allows host to assign 'host' or 'tester' role to any user."""
 
@@ -5750,9 +5813,10 @@ class SemanticMemory:
 
             return False, f"Invalid role '{new_role}'. Must be 'host' or 'tester'."
 
-        clean_admin = (admin_email or "").strip().lower()
-        if clean_admin and clean_email == clean_admin and role_target != "host":
-            return False, f"Primary host account '{admin_email}' cannot be demoted."
+        primary_host = admin_email.strip().lower() if _is_valid_config_email(admin_email) else get_primary_host_email()
+        if clean_email == primary_host and role_target != "host":
+
+            return False, f"Primary host account '{primary_host}' cannot be demoted."
 
         conn = self._get_connection()
 
@@ -5784,14 +5848,16 @@ class SemanticMemory:
 
                 conn.close()
 
-    def delete_registered_user(self, email: str, admin_email: str = "REDACTED") -> Tuple[bool, str]:
+    def delete_registered_user(self, email: str, admin_email: str = "") -> Tuple[bool, str]:
 
         """Allows host to remove a registered user and their sessions."""
 
         clean_email = email.strip().lower()
-        clean_admin = (admin_email or "").strip().lower()
-        if clean_admin and clean_email == clean_admin:
-            return False, f"Primary host account '{admin_email}' cannot be deleted."
+
+        primary_host = admin_email.strip().lower() if _is_valid_config_email(admin_email) else get_primary_host_email()
+        if clean_email == primary_host:
+
+            return False, f"Primary host account '{primary_host}' cannot be deleted."
 
         conn = self._get_connection()
 
@@ -5943,7 +6009,7 @@ class SemanticMemory:
 
             # Core Deep Memory Guard: Creator identity is immutable and cannot be claimed via user options
 
-            is_creator_admin = clean_email in ("REDACTED", "REDACTED")
+            is_creator_admin = is_host_email(clean_email)
 
             if not is_creator_admin:
 

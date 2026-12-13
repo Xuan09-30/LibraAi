@@ -174,7 +174,12 @@ Libra uses a generic, allow-listed connector framework where **one connector = o
 - **Built-in Connectors**:
   1. **Discord Web** (`tools/connectors/discord_connector.py`): `send_discord_message(contact, text)` via `Ctrl+K` quick switcher with fuzzy matching and disambiguation.
   2. **WhatsApp Web** (`tools/connectors/whatsapp_connector.py`): `send_whatsapp_message(contact, text)` with one-time QR login.
-  3. **Spotify** (`tools/connectors/spotify_connector.py` + `tools/spotify_agent.py`): Official Spotify Web API (`play`, `pause`, `search`, `queue`, `volume`) with OAuth credentials and tokens stored in Windows Credential Manager (`keyring`), falling back to the isolated Web Player only if the API isn't available.
+  3. **Spotify** (`tools/connectors/spotify_connector.py` + `tools/spotify_agent.py`): Official Spotify Web API (`play`, `pause`, `search`, `queue`, `volume`, `spotify_login`, `spotify_health_check`) using Premium playback scopes (`user-read-playback-state`, `user-modify-playback-state`, `user-read-currently-playing`) and `http://127.0.0.1:8888/callback` with OAuth tokens stored strictly in Windows Credential Manager (`keyring`). Automatically launches the installed Spotify desktop app and polls `/me/player/devices` if no device is online, transfers playback to your PC when inactive, verifies playback via `GET /me/player` before claiming success, and never uses Playwright's bundled Chromium (lacks Widevine DRM) or simulated OS media keys.
+
+---
+
+## 🗺️ Roadmap & Upcoming Projects
+See [`docs/PLANNING.md`](docs/PLANNING.md) for the active roadmap and upcoming hardware plans (including the dedicated secondary Libra PC hybrid native/Chromium node).
 
 ---
 

@@ -44,6 +44,7 @@ from core.context_distiller import ContextDistiller
 from tools.system_monitor import SystemMonitor
 from tools.computer_use_agent import AutonomousComputerUseAgent
 from core.trust_guard import get_trust_guard
+from core.memory import get_primary_host_email, is_host_email, _is_valid_config_email
 from core.briefing import BriefingAndWorkspaces
 from tools.file_manager import FileManager
 
@@ -111,6 +112,11 @@ def load_web_config(config_path: str = "config.json") -> Dict[str, Any]:
             pass
     if "LIBRA_ALLOW_GUEST_TRIAL" in os.environ:
         cfg["allow_guest_trial"] = os.environ["LIBRA_ALLOW_GUEST_TRIAL"].strip().lower() in ("1", "true", "yes", "on")
+
+    if not _is_valid_config_email(cfg.get("admin_email")):
+        cfg["admin_email"] = get_primary_host_email()
+    if not _is_valid_config_email(cfg.get("allowed_gmail")):
+        cfg["allowed_gmail"] = cfg["admin_email"]
 
     return cfg
 
@@ -512,7 +518,8 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
     cfg = load_web_config(config_path)
 
-    admin_email = (cfg.get("allowed_gmail") or cfg.get("admin_email", "REDACTED")).lower().strip()
+    raw_admin = (cfg.get("allowed_gmail") or cfg.get("admin_email") or "").lower().strip()
+    admin_email = raw_admin if _is_valid_config_email(raw_admin) else get_primary_host_email()
 
     access_token = cfg.get("access_token", "libra_access_token_phase10_secure")
 
@@ -2234,7 +2241,10 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         if not memory:
             raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-        role = "host" if _is_host_email(gh_email) else "tester"
+        gh_owner = str(_load_github_config().get("repo", "")).split("/")[0].strip().lower()
+        gh_owner = "" if gh_owner in ("", "redacted") else gh_owner
+        is_host = _is_host_email(gh_email) or (bool(gh_owner) and gh_user.lower() == gh_owner)
+        role = "host" if is_host else "tester"
         user = memory.get_or_create_registered_user(gh_email, default_role=role, display_name=gh_name)
         tok = user.get("unique_token", "")
 
@@ -2316,7 +2326,10 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 if not memory:
                     raise HTTPException(status_code=500, detail="Memory subsystem offline")
 
-                role = "host" if _is_host_email(gh_email) else "tester"
+                gh_owner = str(_load_github_config().get("repo", "")).split("/")[0].strip().lower()
+                gh_owner = "" if gh_owner in ("", "redacted") else gh_owner
+                is_host = _is_host_email(gh_email) or (bool(gh_owner) and bool(gh_user) and gh_user.lower() == gh_owner)
+                role = "host" if is_host else "tester"
                 user = memory.get_or_create_registered_user(gh_email, default_role=role, display_name=gh_name)
                 tok = user.get("unique_token", "")
 
@@ -3085,7 +3098,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 interests_u = str(user_prof.get("interests") or "").strip()
 
                 # Core Deep Memory Guard: Prevent any non-creator user from claiming creator status in options
-                is_creator_admin = (role == "host")
+                is_creator_admin = (role == "host") or is_host_email(user_email, extra_admin_email=admin_email)
                 if not is_creator_admin:
                     for imp_pat in [r"\b(?:i\s+created|i\s+made|i\s+am\s+the\s+creator|my\s+creation)\b", r"\b(?:architect\s+of\s+libra|creator\s+of\s+libra)\b"]:
                         about_u = re.sub(imp_pat, "", about_u, flags=re.IGNORECASE).strip()

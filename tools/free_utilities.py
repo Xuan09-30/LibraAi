@@ -355,8 +355,6 @@ class FreeUtilityBelt:
             return cls._eval_ast_node(node.body)
         elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             return float(node.value)
-        elif isinstance(node, ast.Num):  # Python <3.8 compatibility
-            return float(node.n)
         elif isinstance(node, ast.BinOp) and type(node.op) in cls.SAFE_AST_OPS:
             left = cls._eval_ast_node(node.left)
             right = cls._eval_ast_node(node.right)

@@ -27,7 +27,7 @@ if PROJECT_ROOT not in sys.path:
 
 from core.orchestrator import SupervisorHub
 from core.llm import LocalLLM
-from core.memory import MemoryCore
+from core.memory import MemoryCore, get_primary_host_email
 from core.email_auth import (
     load_smtp_config, send_verification_email, log_verification_code_fallback,
     generate_totp_secret, get_current_totp_code, verify_totp_code
@@ -41,7 +41,7 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         cls.llm = LocalLLM()
         cls.hub = SupervisorHub(cls.llm)
         cls.cfg = load_web_config("config.json")
-        cls.admin_email = cls.cfg.get("admin_email", "REDACTED")
+        cls.admin_email = get_primary_host_email()
         cls.app = create_app(hub=cls.hub, config_path="config.json")
         cls.client = TestClient(cls.app)
         cls.memory = cls.hub.llm.memory
@@ -260,7 +260,7 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         # 7. Host attempts to demote primary host -> 400 Bad Request
         res_bad_demo = self.client.post(
             "/api/users/role",
-            json={"email": "REDACTED", "role": "tester"},
+            json={"email": self.admin_email, "role": "tester"},
             headers={"Authorization": f"Bearer {host_tok}"}
         )
         self.assertEqual(res_bad_demo.status_code, 400)
