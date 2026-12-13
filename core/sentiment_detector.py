@@ -87,7 +87,8 @@ class SentimentAdapter:
         voice_text: str,
         tone_info: Optional[Dict[str, Any]] = None,
         action: str = "",
-        target: str = ""
+        target: str = "",
+        status: Optional[str] = None,
     ) -> str:
         """
         Adjusts spoken output according to detected urgency:
@@ -105,8 +106,14 @@ class SentimentAdapter:
         # High Urgency Mode: Zero banter, <12 words
         act_lower = (action or "").lower().strip()
         tgt_clean = (target or "").strip()
+        status_low = (status or "").lower().strip()
+        clean_low = clean.lower()
+        is_failed_close = (
+            status_low in {"error", "failed", "not_found", "blocked", "cancelled"}
+            or any(m in clean_low for m in ("no active running process", "protected", "cannot be terminated", "failed to close", "not found"))
+        )
 
-        if act_lower in ("close_app", "close_window", "kill_process"):
+        if act_lower in ("close_app", "close_window", "kill_process") and not is_failed_close:
             if tgt_clean and tgt_clean.lower() not in ("active_window", "the process", "process"):
                 short = f"Terminated {tgt_clean}."
             else:

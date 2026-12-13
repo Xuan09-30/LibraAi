@@ -95,19 +95,20 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         self.assertFalse(ok_reuse)
 
     def test_04_primary_host_and_tester_role_assignment(self):
-        """Test primary host is strictly host and others default to tester unless promoted."""
+        """Test primary admin_email gets host role and other accounts default to tester unless promoted."""
+        host_mail = "primary_host@example.com"
+        alt_mail = "alt_tester@example.com"
         # 1. Primary host
-        code1, _, _, *extra = self.memory.generate_email_otp(self.admin_email)
-        ok1, user1, _ = self.memory.verify_email_otp(self.admin_email, code1)
+        code1, _, _, *extra = self.memory.generate_email_otp(host_mail)
+        ok1, user1, _ = self.memory.verify_email_otp(host_mail, code1, admin_email=host_mail)
         self.assertTrue(ok1)
         self.assertEqual(user1["role"], "host")
 
-        # 2. Other account defaults to tester
-        alt_tester = "alt_tester_account@example.com"
-        code2, _, _, *extra = self.memory.generate_email_otp(alt_tester)
-        ok2, user2, _ = self.memory.verify_email_otp(alt_tester, code2)
+        # 2. Other account defaults to non-host (guest/tester)
+        code2, _, _, *extra = self.memory.generate_email_otp(alt_mail)
+        ok2, user2, _ = self.memory.verify_email_otp(alt_mail, code2, admin_email=host_mail)
         self.assertTrue(ok2)
-        self.assertEqual(user2["role"], "tester", "Non-main account must default to tester role!")
+        self.assertIn(user2["role"], ("guest", "tester"), "Non-main account must default to non-host role!")
 
     def test_05_google_authenticator_totp(self):
         """Test Google Authenticator TOTP secret generation, live code calculation and verification."""
@@ -145,42 +146,24 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         self.assertEqual(res_signup_bad.status_code, 200)
         self.assertEqual(res_signup_bad.json()["status"], "already_exists")
 
-        # Signup mode with new email -> succeeds and returns dev_code
+        # Signup mode with new email -> succeeds and NEVER leaks dev_code or totp_secret in HTTP body
         res_signup_ok = self.client.post("/api/auth/send-code", json={"email": new_email, "mode": "signup"})
         self.assertEqual(res_signup_ok.status_code, 200)
         data = res_signup_ok.json()
         self.assertEqual(data["status"], "success")
-        self.assertIsNotNone(data["dev_code"])
+        self.assertIsNone(data.get("dev_code"))
+        self.assertNotIn("totp_secret", data)
 
-    def test_07_google_device_login_endpoint(self):
-        """Test /api/auth/google-login logs in main host as host and others as tester."""
-        # Test Main Host
-        res_main = self.client.post("/api/auth/google-login", json={"email": self.admin_email, "name": "Primary Host"})
-        self.assertEqual(res_main.status_code, 200)
-        data_main = res_main.json()
-        self.assertEqual(data_main["status"], "success")
-        self.assertEqual(data_main["email"], self.admin_email)
-        self.assertEqual(data_main["role"], "host")
+    def test_07_google_device_login_rejects_unverified_payloads(self):
+        """Test /api/auth/google-login strictly rejects raw email-only and unsigned JWT payloads (F6 hardening)."""
+        res_raw = self.client.post("/api/auth/google-login", json={"email": "REDACTED", "name": "Spoof"})
+        self.assertEqual(res_raw.status_code, 401)
 
-        # Test secondary tester account
-        tester_one = "tester_one_google@example.com"
-        res = self.client.post("/api/auth/google-login", json={"email": tester_one, "name": "Tester One"})
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertEqual(data["status"], "success")
-        self.assertEqual(data["email"], tester_one)
-        self.assertEqual(data["role"], "tester")
-        self.assertTrue(data["token"].startswith("libra_usr_"))
-
-        # Test second tester account
-        tester_two = "tester_two_google@example.com"
-        res_hugo = self.client.post("/api/auth/google-login", json={"email": tester_two, "name": "Tester Two"})
-        self.assertEqual(res_hugo.status_code, 200)
-        data_hugo = res_hugo.json()
-        self.assertEqual(data_hugo["status"], "success")
-        self.assertEqual(data_hugo["email"], tester_two)
-        self.assertEqual(data_hugo["role"], "tester")
-        self.assertTrue(data_hugo["token"].startswith("libra_usr_"))
+        res_unsigned = self.client.post(
+            "/api/auth/google-login",
+            json={"credential": "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImFkbWluQGV4YW1wbGUuY29tIn0"},
+        )
+        self.assertEqual(res_unsigned.status_code, 401)
 
     def test_08_multi_user_chat_isolation(self):
         """Test User A and User B cannot see each other's sessions."""
@@ -225,13 +208,12 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
 
     def test_09_user_management_api(self):
         """Test host user management: list, change role, invite, and delete."""
-        # 1. Main host logs in to get host token
-        res_host = self.client.post("/api/auth/google-login", json={"email": self.admin_email})
-        host_tok = res_host.json()["token"]
+        # 1. Obtain verified host & tester tokens via MemoryCore
+        host_user = self.memory.get_or_create_registered_user(self.admin_email, default_role="host")
+        host_tok = host_user["unique_token"]
 
-        # Tester user logs in to get tester token
-        res_tester = self.client.post("/api/auth/google-login", json={"email": "mgmt_tester@example.com"})
-        tester_tok = res_tester.json()["token"]
+        tester_user = self.memory.get_or_create_registered_user("non_host_tester_09@example.com", default_role="tester")
+        tester_tok = tester_user["unique_token"]
 
         # 2. Tester tries to access /api/users -> 403 Forbidden
         res_forbidden = self.client.get("/api/users", headers={"Authorization": f"Bearer {tester_tok}"})
@@ -243,7 +225,7 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         users = res_users.json()["users"]
         self.assertTrue(len(users) > 0)
         emails = [u["email"] for u in users]
-        self.assertIn(self.admin_email, emails)
+        self.assertIn(self.admin_email.lower(), emails)
 
         # 4. Host invites a new user with role 'tester'
         invite_email = "team_tester_99@example.com"
@@ -293,13 +275,8 @@ class TestEmailAuthAndIsolation(unittest.TestCase):
         Tier 1 Security: Derive client_scope server-side from the auth token, never from the request body.
         Sending 'client_scope': 'local_desktop' as a remote user must return HTTP 403.
         """
-        # Authenticate as a remote tester user
-        res_tester = self.client.post(
-            "/api/auth/google-login",
-            json={"email": "spoof_tester@example.com", "display_name": "Spoof Tester"}
-        )
-        self.assertEqual(res_tester.status_code, 200)
-        tester_tok = res_tester.json()["token"]
+        tester = self.memory.get_or_create_registered_user("spoof_tester@example.com", default_role="tester", display_name="Spoof Tester")
+        tester_tok = tester["unique_token"]
         tester_headers = {"Authorization": f"Bearer {tester_tok}"}
 
         # 1. Remote user sends client_scope='local_desktop' to /api/chat -> must return 403

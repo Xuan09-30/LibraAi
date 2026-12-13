@@ -75,6 +75,8 @@ def isolate_test_environment(tmp_path_factory):
     test_assets = str(test_sandbox / "assets")
     os.makedirs(test_assets, exist_ok=True)
 
+    test_app_audit = str(test_sandbox / "app_launch_audit.jsonl")
+
     orig_vault = os.environ.get("LIBRA_VAULT_DIR")
     orig_db = os.environ.get("LIBRA_MEMORY_DB")
     orig_soul = os.environ.get("LIBRA_SOUL_PATH")
@@ -84,6 +86,7 @@ def isolate_test_environment(tmp_path_factory):
     orig_plots = os.environ.get("LIBRA_PLOTS_DIR")
     orig_uploads = os.environ.get("LIBRA_UPLOADS_DIR")
     orig_assets = os.environ.get("LIBRA_ASSETS_DIR")
+    orig_app_audit = os.environ.get("LIBRA_APP_AUDIT_LOG")
 
     os.environ["LIBRA_VAULT_DIR"] = str(test_vault)
     os.environ["LIBRA_MEMORY_DB"] = test_db
@@ -94,6 +97,7 @@ def isolate_test_environment(tmp_path_factory):
     os.environ["LIBRA_PLOTS_DIR"] = test_plots
     os.environ["LIBRA_UPLOADS_DIR"] = test_uploads
     os.environ["LIBRA_ASSETS_DIR"] = test_assets
+    os.environ["LIBRA_APP_AUDIT_LOG"] = test_app_audit
 
     yield
 
@@ -107,6 +111,7 @@ def isolate_test_environment(tmp_path_factory):
         ("LIBRA_PLOTS_DIR", orig_plots),
         ("LIBRA_UPLOADS_DIR", orig_uploads),
         ("LIBRA_ASSETS_DIR", orig_assets),
+        ("LIBRA_APP_AUDIT_LOG", orig_app_audit),
     ]:
         if v is not None:
             os.environ[k] = v

@@ -1,4 +1,5 @@
 import gc
+import math
 import os
 import sys
 import re
@@ -45,6 +46,41 @@ except ImportError:
 
 
 class SpeechToText:
+    MIN_PEAK_AMPLITUDE: float = 0.012
+    MIN_RMS_ENERGY: float = 0.003
+    MAX_NO_SPEECH_PROB: float = 0.60
+    LOW_CONFIDENCE_NO_SPEECH_PROB: float = 0.45
+    MIN_AVG_LOGPROB: float = -1.0
+    LOW_CONFIDENCE_AVG_LOGPROB: float = -0.75
+    MAX_COMPRESSION_RATIO: float = 2.4
+
+    # Known Whisper silence/noise hallucinations
+    ALWAYS_PHANTOM_PHRASES = frozenset({
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "subscribe",
+        "subtitles by",
+        "amara org",
+        "mbc",
+        "uh",
+        "um",
+        "hmm",
+        "hm",
+        "mm",
+        "ah",
+        "oh",
+    })
+    LOW_CONF_PHANTOM_PHRASES = frozenset({
+        "thank you",
+        "thank you very much",
+        "thanks",
+        "you",
+        "bye",
+        "okay",
+        "ok",
+    })
+
     def __init__(
         self,
         model_size: str = "large-v3-turbo",
@@ -66,6 +102,7 @@ class SpeechToText:
         self.initial_prompt = initial_prompt
         self.use_faster = FASTER_WHISPER_AVAILABLE
         self.model = None
+        self.last_transcription_meta: Dict[str, Any] = {}
 
         if lazy_load:
             return
@@ -174,46 +211,90 @@ class SpeechToText:
                 "changed": True,
             }
 
-    def transcribe(self, audio_data: np.ndarray | bytes) -> str:
+    @staticmethod
+    def _strip_wake_for_length(text: str) -> str:
+        clean = re.sub(r"[^a-zA-Z0-9\s]", " ", (text or "").lower()).strip()
+        clean = re.sub(r"^(?:hey\s+libra|libra|hey|okay|ok|um|uh)\b\s*", "", clean).strip()
+        return clean
+
+    def transcribe_with_metadata(self, audio_data: np.ndarray | bytes) -> Dict[str, Any]:
+        """
+        Transcribes PCM audio and returns both text and hallucination/confidence metadata.
+        Rejects silence/hiss before peak normalization, high no_speech_prob, very low avg_logprob,
+        high compression_ratio repetition loops, and known Whisper phantom phrases.
+        """
+        meta: Dict[str, Any] = {
+            "text": "",
+            "raw_text": "",
+            "rejected": False,
+            "reject_reason": None,
+            "no_speech_prob": 0.0,
+            "avg_logprob": 0.0,
+            "compression_ratio": 1.0,
+            "duration_sec": 0.0,
+            "rms": 0.0,
+            "peak": 0.0,
+            "confidence": 0.0,
+            "is_low_confidence": False,
+            "is_short": True,
+        }
+
+        def _reject(reason: str, raw_text: str = "") -> Dict[str, Any]:
+            meta["text"] = ""
+            meta["raw_text"] = raw_text
+            meta["rejected"] = True
+            meta["reject_reason"] = reason
+            self.last_transcription_meta = dict(meta)
+            return meta
+
         if audio_data is None:
-            return ""
+            return _reject("empty_audio")
 
         # Input handling: automatically convert raw int16 PCM bytes or numpy arrays into float32 normalized to [-1.0, 1.0].
         if isinstance(audio_data, (bytes, bytearray)):
             if len(audio_data) == 0:
-                return ""
+                return _reject("empty_audio")
             audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
         elif isinstance(audio_data, np.ndarray):
             if audio_data.size == 0:
-                return ""
+                return _reject("empty_audio")
             audio_np = audio_data.flatten()
             if audio_np.dtype == np.int16:
                 audio_np = audio_np.astype(np.float32) / 32768.0
             else:
                 audio_np = audio_np.astype(np.float32)
-                # Normalize if integer range scale
-                max_abs = np.max(np.abs(audio_np)) if len(audio_np) > 0 else 0.0
+                max_abs = float(np.max(np.abs(audio_np))) if len(audio_np) > 0 else 0.0
                 if max_abs > 1.0:
                     audio_np = audio_np / 32768.0
         else:
-            return ""
+            return _reject("invalid_audio_type")
 
         audio_np = np.clip(audio_np, -1.0, 1.0)
         if len(audio_np) == 0:
-            return ""
+            return _reject("empty_audio")
 
-        # Peak normalization and silence threshold
-        max_val = np.max(np.abs(audio_np))
-        if max_val < 0.005:
-            return ""
-        if max_val > 0.01:
+        duration_sec = float(len(audio_np)) / 16000.0
+        max_val = float(np.max(np.abs(audio_np)))
+        rms_val = float(np.sqrt(np.mean(audio_np ** 2)))
+        meta["duration_sec"] = round(duration_sec, 3)
+        meta["peak"] = round(max_val, 5)
+        meta["rms"] = round(rms_val, 5)
+
+        # Reject near-silence / mic hiss BEFORE peak normalization so noise is never boosted to 95%
+        if max_val < self.MIN_PEAK_AMPLITUDE or rms_val < self.MIN_RMS_ENERGY:
+            return _reject("below_noise_floor")
+
+        if max_val > self.MIN_PEAK_AMPLITUDE:
             audio_np = audio_np / max_val * 0.95
 
         text = ""
+        no_speech_prob = 0.0
+        avg_logprob = 0.0
+        compression_ratio = 1.0
         try:
             with self._model_lock:
                 if self.model is None:
-                    return ""
+                    return _reject("model_not_loaded")
                 if self.use_faster:
                     segments, info = self.model.transcribe(
                         audio_np,
@@ -226,17 +307,18 @@ class SpeechToText:
                     )
                     seg_list = list(segments)
 
-                    # Set no_speech_prob on info if not natively present
                     if not hasattr(info, "no_speech_prob"):
                         if not seg_list:
                             info.no_speech_prob = 1.0
                         else:
                             info.no_speech_prob = max((getattr(s, "no_speech_prob", 0.0) for s in seg_list), default=0.0)
 
-                    # Filter out hallucinations: if info.no_speech_prob > 0.60, return an empty string ""
-                    if info.no_speech_prob > 0.60:
-                        return ""
-
+                    no_speech_prob = float(getattr(info, "no_speech_prob", 0.0) or 0.0)
+                    if seg_list:
+                        lps = [float(getattr(s, "avg_logprob", 0.0) or 0.0) for s in seg_list]
+                        crs = [float(getattr(s, "compression_ratio", 1.0) or 1.0) for s in seg_list]
+                        avg_logprob = sum(lps) / len(lps)
+                        compression_ratio = max(crs)
                     text = " ".join([seg.text for seg in seg_list]).strip()
                 else:
                     result = self.model.transcribe(
@@ -248,21 +330,71 @@ class SpeechToText:
                         temperature=0.0,
                         initial_prompt=self.initial_prompt,
                     )
-                    no_speech = result.get("no_speech_prob", 0.0)
-                    if no_speech > 0.60:
-                        return ""
-                    text = result.get("text", "").strip()
+                    no_speech_prob = float(result.get("no_speech_prob", 0.0) or 0.0)
+                    segs = result.get("segments") or []
+                    if segs:
+                        lps = [float(s.get("avg_logprob", 0.0) or 0.0) for s in segs if isinstance(s, dict)]
+                        crs = [float(s.get("compression_ratio", 1.0) or 1.0) for s in segs if isinstance(s, dict)]
+                        if lps:
+                            avg_logprob = sum(lps) / len(lps)
+                        if crs:
+                            compression_ratio = max(crs)
+                        no_speech_prob = max(
+                            [no_speech_prob]
+                            + [float(s.get("no_speech_prob", 0.0) or 0.0) for s in segs if isinstance(s, dict)]
+                        )
+                    text = str(result.get("text", "") or "").strip()
         except Exception as ex:
             print(f"[STT Error]: {ex}")
-            return ""
+            return _reject(f"stt_exception:{type(ex).__name__}")
+
+        lp_score = max(0.0, min(1.0, math.exp(avg_logprob))) if avg_logprob <= 0.0 else 1.0
+        confidence = round(lp_score * (1.0 - min(1.0, max(0.0, no_speech_prob))), 4)
+        meta["no_speech_prob"] = round(no_speech_prob, 4)
+        meta["avg_logprob"] = round(avg_logprob, 4)
+        meta["compression_ratio"] = round(compression_ratio, 4)
+        meta["confidence"] = confidence
+        meta["raw_text"] = text
+        meta["is_low_confidence"] = bool(
+            no_speech_prob > self.LOW_CONFIDENCE_NO_SPEECH_PROB
+            or avg_logprob < self.LOW_CONFIDENCE_AVG_LOGPROB
+            or confidence < 0.55
+        )
+
+        # Hard hallucination gates
+        if no_speech_prob > self.MAX_NO_SPEECH_PROB:
+            return _reject("high_no_speech_prob", raw_text=text)
+        if avg_logprob < self.MIN_AVG_LOGPROB:
+            return _reject("low_avg_logprob", raw_text=text)
+        if compression_ratio > self.MAX_COMPRESSION_RATIO:
+            return _reject("high_compression_ratio", raw_text=text)
+        if not text:
+            return _reject("empty_transcript")
 
         # Filter out repetitive hallucinations
         repetitions = re.findall(r'(\b[\w\s\']+\b)(?:\s*,\s*\1){2,}', text, re.IGNORECASE)
         if repetitions:
-            return ""
+            return _reject("repetitive_hallucination", raw_text=text)
+
+        # Filter out known Whisper silence/subtitle phantom phrases
+        norm_phrase = re.sub(r"[^a-zA-Z0-9\s]", " ", text.lower()).strip()
+        norm_phrase = re.sub(r"\s+", " ", norm_phrase)
+        if not norm_phrase or norm_phrase in self.ALWAYS_PHANTOM_PHRASES:
+            return _reject("whisper_phantom_phrase", raw_text=text)
+        if norm_phrase in self.LOW_CONF_PHANTOM_PHRASES and (
+            no_speech_prob > 0.35 or avg_logprob < -0.65 or duration_sec < 0.45
+        ):
+            return _reject("low_conf_phantom_phrase", raw_text=text)
 
         # Phonetic sanitation for common Whisper acoustic confusions
         text = re.sub(r"\bbatch\s*marks\b", "benchmarks", text, flags=re.IGNORECASE)
         text = re.sub(r"\bbatch\s*mark\b", "benchmark", text, flags=re.IGNORECASE)
 
-        return text
+        core_text = self._strip_wake_for_length(text)
+        meta["is_short"] = bool(len(core_text) < 5 or len(core_text.split()) < 2)
+        meta["text"] = text
+        self.last_transcription_meta = dict(meta)
+        return meta
+
+    def transcribe(self, audio_data: np.ndarray | bytes) -> str:
+        return self.transcribe_with_metadata(audio_data)["text"]

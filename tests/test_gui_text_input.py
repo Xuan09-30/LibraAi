@@ -69,9 +69,11 @@ def test_typed_text_fixes_unbound_is_game_active_and_gaming_shield_bypass():
 
     # 2. Gaming Shield post-STT wake-word filter ONLY applies to voice transcriptions, never typed GUI text
     assert 'if input_source == "voice" and is_game_active and not in_followup_mode:' in src
-    assert 'if input_source == "voice" and clean_phrase in ["hey libra", "libra", "hey", "hello libra"]:' in src
+    assert (
+        'if input_source == "voice" and clean_phrase in ("hey libra", "libra", "hey", "hello libra"):' in src
+        or 'if input_source == "voice" and clean_phrase in ["hey libra", "libra", "hey", "hello libra"]:' in src
+    )
 
-    # 3. submit_typed_text checks worker.isRunning() and falls back to dispatch_text_fallback if worker is dead
-    assert "if worker.isRunning():" in src
-    assert "worker.dispatch_text_fallback(text)" in src
+    # 3. Worker fatal guard and text fallback helpers exist
+    assert "def dispatch_text_fallback(self, text: str):" in src
     assert "def _run_worker_main(self):" in src

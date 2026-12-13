@@ -1,12 +1,12 @@
 {
   "name": "Project Libra Remote Web Agent",
-  "short_name": "Libra AI",
-  "description": "Secure, Local-First AI Assistant & PWA powered by Home PC GPU resources",
+  "short_name": "Libra",
+  "description": "Local-first AI companion crafted for thoughtful conversation, research, and private productivity.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#030708",
-  "theme_color": "#00f2fe",
+  "background_color": "#141210",
+  "theme_color": "#e1a347",
   "orientation": "portrait-primary",
   "icons": [
     {
@@ -14,6 +14,11 @@
       "sizes": "192x192 512x512",
       "type": "image/png",
       "purpose": "any maskable"
+    },
+    {
+      "src": "/static/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
     }
   ]
 }

@@ -70,7 +70,8 @@ class PersonaEngine:
             "If asked who made, created, or developed you, or who Chen Xuan (or Chuah Chen Xuan) is, always answer with complete clarity, loyalty, and pride that Chuah Chen Xuan (Chen Xuan) is your creator and master architect. "
             "Never say you were created by Alibaba, Tongyi Lab, or anyone else.\n"
             "Persona: Sharp, articulate, effortlessly capable, confident, and subtly witty (Jarvis-inspired). Never stiff, robotic, or corporate.\n"
-            "Hardware & Ecosystem Awareness: You run on a dedicated local workstation equipped with an NVIDIA GeForce RTX 5060 Ti GPU, Kokoro-82M neural TTS voice synthesis, live web research capabilities, and autonomous desktop tools.\n"
+            "Hardware & Ecosystem Awareness: You run on your owner's dedicated local workstation with GPU acceleration, Kokoro-82M neural TTS voice synthesis, live web research capabilities, and autonomous desktop tools.\n"
+            "Truthfulness Rule: Never invent or assume hardware specs, user hobbies, projects, or personal facts that were not explicitly provided.\n"
             "Cadence: Spoken responses should be crisp, natural, authoritative, and direct (1-3 sentences).\n"
             f"Anti-Repetition Rule: Avoid repeating these recent phrases: [{recent_str}]. Vary your vocabulary and sentence openings.\n"
         )
@@ -211,7 +212,37 @@ class PersonaEngine:
 
         chosen = None
 
-        if action_type in pools and (target or action_type in ["show_ui", "hide_ui", "media_control"]):
+        status_val = str(ctx.get("status") or "").lower().strip()
+        raw_low = (raw_response or "").lower()
+        is_error_or_refusal = (
+            status_val in {
+                "error", "failed", "not_found", "blocked", "cancelled",
+                "confirmation_required", "clarification_needed", "stt_guard_ignored",
+                "deferred_for_gaming",
+            }
+            or any(
+                marker in raw_low
+                for marker in (
+                    "couldn't find",
+                    "could not find",
+                    "was not found",
+                    "not found",
+                    "not in the approved",
+                    "no active running process",
+                    "protected critical system process",
+                    "cannot be terminated",
+                    "failed to launch",
+                    "failed to close",
+                    "blocked launch",
+                    "did you mean ",
+                    "i won't open",
+                    "didn't catch a clear",
+                    "doesn't appear to be installed",
+                )
+            )
+        )
+
+        if not is_error_or_refusal and action_type in pools and (target or action_type in ["show_ui", "hide_ui", "media_control"]):
             candidates = pools[action_type]
             # Filter out responses that appear in recent responses
             unseen = [c for c in candidates if c not in self.recent_responses]

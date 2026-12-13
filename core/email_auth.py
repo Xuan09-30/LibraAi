@@ -19,8 +19,11 @@ from typing import Tuple, Dict, Any, Optional
 logger = logging.getLogger("LibraEmailAuth")
 
 
+from core.config_manager import load_merged_config
+
+
 def load_smtp_config(config_path: str = "config.json") -> Dict[str, Any]:
-    """Loads SMTP configuration from config.json if available."""
+    """Loads SMTP configuration via unified config_manager (config.json -> config.local.json)."""
     default_cfg = {
         "enabled": False,
         "host": "smtp.gmail.com",
@@ -30,30 +33,17 @@ def load_smtp_config(config_path: str = "config.json") -> Dict[str, Any]:
         "sender_email": "",
         "sender_name": "Project Libra Security"
     }
-    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    full_path = os.path.join(project_root, config_path) if not os.path.isabs(config_path) else config_path
-
-    if os.path.exists(full_path):
-        try:
-            with open(full_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                smtp_data = data.get("smtp", {})
-                default_cfg.update(smtp_data)
-                if not default_cfg.get("sender_email") and data.get("web_server", {}).get("admin_email"):
-                    default_cfg["sender_email"] = data["web_server"]["admin_email"]
-        except Exception as e:
-            logger.warning(f"Failed to read SMTP config from {full_path}: {e}")
-
-    # Merge local uncommitted secrets if config.local.json exists
-    local_cfg_path = os.path.join(project_root, "config.local.json")
-    if os.path.exists(local_cfg_path):
-        try:
-            with open(local_cfg_path, "r", encoding="utf-8") as f:
-                ldata = json.load(f)
-                if "smtp" in ldata:
-                    default_cfg.update(ldata["smtp"])
-        except Exception:
-            pass
+    try:
+        merged = load_merged_config(config_path=config_path)
+        smtp_data = merged.get("smtp", {})
+        if isinstance(smtp_data, dict):
+            default_cfg.update(smtp_data)
+        if not default_cfg.get("sender_email"):
+            web_sec = merged.get("web_server", {})
+            if isinstance(web_sec, dict) and web_sec.get("admin_email"):
+                default_cfg["sender_email"] = web_sec["admin_email"]
+    except Exception as e:
+        logger.warning(f"Failed to read SMTP config: {e}")
 
     return default_cfg
 
@@ -75,7 +65,7 @@ def log_verification_code_fallback(to_email: str, code: str) -> str:
     except Exception as e:
         logger.error(f"Failed to write to verification_codes.log: {e}")
 
-    logger.info(f"[LIBRA AUTH OTP] Generated passcode {code} for {to_email}")
+    logger.info(f"[LIBRA AUTH OTP] Generated passcode for {to_email}")
     return log_file
 
 
@@ -107,117 +97,118 @@ def send_verification_email(
     sender_name = cfg.get("sender_name", "Project Libra Security")
 
     # If SMTP is not actively configured with credentials
-    if not enabled or not smtp_user or not smtp_pass:
+    if not enabled or not smtp_user or not smtp_pass or str(smtp_user).startswith("YOUR_"):
         return (
             False,
-            f"SMTP not yet configured in config.json. Passcode '{code}' has been logged to {os.path.basename(log_file)}."
+            f"SMTP is not configured on this server. A local passcode was recorded to {os.path.basename(log_file)}."
         )
 
     # Build MIME message
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Your Project Libra Verification Code: {code}"
+    msg["Subject"] = f"Your Libra Verification Code: {code}"
     msg["From"] = f"{sender_name} <{sender_email}>"
     msg["To"] = clean_email
 
     # Plain text version
     text_content = (
-        f"Project Libra Security Verification\n\n"
+        f"Libra Security Verification\n\n"
         f"Your one-time passcode is: {code}\n\n"
-        f"This code will expire in 10 minutes. Enter this code on the Project Libra web interface to log in.\n"
+        f"This code will expire in 10 minutes. Enter this code on the Libra web companion to sign in.\n"
         f"If you did not request this code, you can safely ignore this email.\n"
     )
 
     import datetime
+    import html as _html
     curr_year = datetime.datetime.now().year
+    safe_code = _html.escape(str(code))
 
-    # Cybernetic Dark-Mode HTML version
+    # Obsidian Linen & Warm Brass HTML version
     html_content = f"""<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Project Libra Verification</title>
+  <title>Libra Verification</title>
   <style>
     body {{
-      background-color: #0b0f19;
+      background-color: #141210;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
       margin: 0;
       padding: 40px 20px;
-      color: #e2e8f0;
+      color: #f1ede8;
     }}
     .card {{
-      max-width: 520px;
+      max-width: 500px;
       margin: 0 auto;
-      background: #111827;
-      border: 1px solid #1e293b;
-      border-radius: 16px;
+      background: #1c1917;
+      border: 1px solid rgba(236, 228, 218, 0.13);
+      border-radius: 14px;
       overflow: hidden;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
     }}
     .header {{
-      background: linear-gradient(135deg, #0f172a, #1e1b4b);
-      padding: 30px;
+      background: #24201d;
+      padding: 26px 28px;
       text-align: center;
-      border-bottom: 1px solid #312e81;
+      border-bottom: 1px solid rgba(236, 228, 218, 0.08);
     }}
     .header h1 {{
       margin: 0;
-      font-size: 22px;
-      color: #00f2fe;
-      letter-spacing: 2px;
-      font-weight: 700;
-      text-transform: uppercase;
+      font-size: 20px;
+      color: #f1ede8;
+      letter-spacing: 0.08em;
+      font-weight: 600;
+      font-family: Georgia, serif;
     }}
     .body {{
-      padding: 35px 30px;
+      padding: 32px 28px;
       text-align: center;
     }}
     .body p {{
-      font-size: 15px;
+      font-size: 14.5px;
       line-height: 1.6;
-      color: #94a3b8;
+      color: #beb8b0;
       margin-top: 0;
     }}
     .code-box {{
       display: inline-block;
-      margin: 25px auto;
-      padding: 16px 36px;
-      background: #030712;
-      border: 2px solid #00f2fe;
-      border-radius: 12px;
-      font-size: 36px;
+      margin: 22px auto;
+      padding: 15px 34px;
+      background: #171513;
+      border: 1px solid rgba(225, 163, 71, 0.35);
+      border-radius: 10px;
+      font-size: 32px;
       font-family: 'SF Mono', Consolas, Monaco, monospace;
-      font-weight: 800;
+      font-weight: 700;
       letter-spacing: 10px;
-      color: #38bdf8;
-      box-shadow: 0 0 20px rgba(0, 242, 254, 0.25);
+      color: #e1a347;
     }}
     .notice {{
       font-size: 13px;
-      color: #64748b;
-      margin-top: 25px;
+      color: #928b83;
+      margin-top: 22px;
     }}
     .footer {{
-      border-top: 1px solid #1e293b;
-      padding: 20px;
+      border-top: 1px solid rgba(236, 228, 218, 0.08);
+      padding: 18px;
       text-align: center;
       font-size: 12px;
-      color: #475569;
-      background: #090d16;
+      color: #6d6760;
+      background: #171513;
     }}
   </style>
 </head>
 <body>
   <div class="card">
     <div class="header">
-      <h1>PROJECT LIBRA</h1>
+      <h1>Libra</h1>
     </div>
     <div class="body">
-      <p>Use the following 6-digit authentication code to verify your identity and enter your private session:</p>
-      <div class="code-box">{code}</div>
-      <p class="notice">This single-use code is valid for <strong>10 minutes</strong>. Never share this code with anyone.</p>
+      <p>Use this 6-digit verification code to sign in to your private Libra session:</p>
+      <div class="code-box">{safe_code}</div>
+      <p class="notice">This single-use code expires in <strong>10 minutes</strong>. Never share it with anyone.</p>
     </div>
     <div class="footer">
-      Autonomous AI Agent &copy; {curr_year} Project Libra. Hosted via Secure Cloudflare Tunnel.
+      &copy; {curr_year} Project Libra &middot; Local-First AI Companion
     </div>
   </div>
 </body>

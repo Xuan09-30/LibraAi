@@ -99,17 +99,17 @@ def test_pwa_service_worker_v10_2_5():
     with open(sw_path, "r", encoding="utf-8") as f:
         sw_code = f.read()
 
-    assert re.search(r"libra-pwa-v\d+\.\d+\.\d+", sw_code) is not None or "libra-pwa-v10." in sw_code
+    assert re.search(r"libra-pwa-v\d+\.\d+\.\d+", sw_code) is not None
     for asset in [
         "/static/prism.min.js",
         "/static/prism.css",
-        "/static/three.min.js",
-        "/static/html2canvas.min.js",
+        "/static/tokens.css",
+        "/static/favicon.svg",
         "/static/app.js",
         "/static/style.css"
     ]:
         assert asset in sw_code, f"Asset {asset} missing from sw.js"
 
-    # Verify stale-while-revalidate logic exists
+    # Verify cache fallback + network fetch exist
     assert "caches.match(event.request)" in sw_code
     assert "fetch(event.request)" in sw_code

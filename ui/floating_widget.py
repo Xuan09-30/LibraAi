@@ -19,12 +19,12 @@ HOTKEY_ID_ALT_SPACE = 9001
 
 
 class MiniOrbIndicator(QWidget):
-    """Compact glowing cybernetic orb dot for the Floating HUD Pill."""
+    """Compact Warm Brass resonance dot for the Floating HUD Pill."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(22, 22)
-        self.orb_color = QColor("#00d2ff")
+        self.orb_color = QColor("#e1a347")
 
     def set_color(self, hex_color: str):
         self.orb_color = QColor(hex_color)
@@ -40,7 +40,7 @@ class MiniOrbIndicator(QWidget):
 
 class FloatingHUDPill(QWidget):
     """
-    Global Floating HUD Pill (v8.0).
+    Global Floating HUD Pill (v12.0).
     A frameless, draggable, translucent top-level PyQt6 command bar
     (`Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool`)
     positioned at the top center of the screen and toggled via `Alt+Space` (`RegisterHotKey`).
@@ -69,11 +69,13 @@ class FloatingHUDPill(QWidget):
 
     def _init_ui(self):
         container = QWidget(self)
+        container.setObjectName("FloatingPillContainer")
         container.setGeometry(0, 0, 520, 48)
         container.setStyleSheet("""
-            QWidget {
-                background-color: rgba(18, 22, 34, 0.96);
-                border: 1px solid rgba(255, 255, 255, 0.14);
+            QWidget#FloatingPillContainer {
+                background-color: rgba(28, 25, 23, 0.96);
+                border: 1px solid rgba(232, 224, 214, 0.16);
+                border-top: 1px solid rgba(241, 237, 232, 0.24);
                 border-radius: 24px;
             }
         """)
@@ -86,8 +88,8 @@ class FloatingHUDPill(QWidget):
         layout.addWidget(self.orb_dot)
 
         badge = QLabel("Libra")
-        badge.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-        badge.setStyleSheet("color: #ffffff; border: none; background: transparent; letter-spacing: -0.2px;")
+        badge.setFont(QFont("Georgia", 10, QFont.Weight.Bold))
+        badge.setStyleSheet("color: #f1ede8; border: none; background: transparent;")
         layout.addWidget(badge)
 
         self.input_field = QLineEdit(container)
@@ -96,7 +98,7 @@ class FloatingHUDPill(QWidget):
         self.input_field.setStyleSheet("""
             QLineEdit {
                 background: transparent;
-                color: #f8fafc;
+                color: #f1ede8;
                 border: none;
                 padding: 4px;
             }
@@ -110,11 +112,11 @@ class FloatingHUDPill(QWidget):
         close_btn.setStyleSheet("""
             QPushButton {
                 background: transparent;
-                color: #64748b;
+                color: #928b83;
                 border: none;
             }
             QPushButton:hover {
-                color: #ffffff;
+                color: #f1ede8;
             }
         """)
         close_btn.clicked.connect(self.hide)

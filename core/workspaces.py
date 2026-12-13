@@ -127,7 +127,11 @@ class WorkspaceManager:
                 actions_taken.append("evicted_models_vram")
 
                 # Launch Steam via SafeOSDispatcher
-                self.dispatcher.launch_app("steam")
+                self.dispatcher.launch_app(
+                    "steam",
+                    raw_trigger=f"workspace:{canonical_profile}",
+                    route="workspace.gaming",
+                )
                 actions_taken.append("launched_steam")
             else:
                 actions_taken.extend(["evict_models_vram", "launch_steam"])

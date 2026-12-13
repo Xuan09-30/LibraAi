@@ -118,7 +118,48 @@ class GUIControlAgent:
 
         return {"status": "fallback_needed", "message": "Background invocation unavailable, cursor dispatch required."}
 
-    def click(self, x: Optional[int] = None, y: Optional[int] = None, button: str = "left", clicks: int = 1, dry_run: bool = False) -> Dict[str, Any]:
+    def move(self, x: int, y: int, duration: float = 0.0, dry_run: bool = False) -> Dict[str, Any]:
+        """Moves the cursor smoothly to (x, y)."""
+        if dry_run:
+            return {"status": "success", "action": "move", "x": x, "y": y, "dry_run": True}
+        if self._is_anticheat_active():
+            return {
+                "status": "paused_for_anticheat",
+                "action": "move",
+                "x": x,
+                "y": y,
+                "voice_response": "Anti-Cheat Safe Mode active: PyAutoGUI synthetic input is disabled while a protected game is running.",
+            }
+        if not PYAUTOGUI_AVAILABLE:
+            return {"status": "error", "action": "move", "message": "pyautogui not installed"}
+        _attach_thread_desktop()
+        try:
+            pyautogui.moveTo(int(x), int(y), duration=max(0.0, float(duration)))
+            return {"status": "success", "action": "move", "x": int(x), "y": int(y)}
+        except Exception as e:
+            return {"status": "error", "action": "move", "message": str(e)}
+
+    def hover(self, x: int, y: int, duration: float = 0.35, dwell_sec: float = 0.25, dry_run: bool = False) -> Dict[str, Any]:
+        """Moves smoothly to (x, y) and dwells briefly so hover tooltips/menus activate."""
+        if dry_run:
+            return {"status": "success", "action": "hover", "x": x, "y": y, "dry_run": True}
+        res = self.move(x=int(x), y=int(y), duration=duration, dry_run=False)
+        if res.get("status") != "success":
+            return res
+        if dwell_sec > 0:
+            time.sleep(min(2.0, float(dwell_sec)))
+        return {"status": "ok", "action": "hover", "x": int(x), "y": int(y), "duration": float(duration), "dwell_sec": float(dwell_sec)}
+
+    def click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        button: str = "left",
+        clicks: int = 1,
+        dry_run: bool = False,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
+    ) -> Dict[str, Any]:
         """Performs single or multiple mouse clicks at (x, y) or current position."""
         if dry_run:
             return {"status": "success", "action": "click", "x": x, "y": y, "button": button, "dry_run": True, "verified_change": True, "voice_response": f"Prepared {button} click at {x or 'current'}, {y or 'current'}."}
@@ -143,6 +184,10 @@ class GUIControlAgent:
             pass
 
         try:
+            if x is not None and y is not None and float(move_duration or 0.0) > 0.0:
+                pyautogui.moveTo(x, y, duration=float(move_duration))
+                if float(hover_delay or 0.0) > 0.0:
+                    time.sleep(min(2.0, float(hover_delay)))
             if x is not None and y is not None:
                 pyautogui.click(x=x, y=y, button=button, clicks=clicks)
             else:
@@ -164,11 +209,25 @@ class GUIControlAgent:
         except Exception as e:
             return {"status": "error", "message": str(e), "voice_response": f"Failed to click: {e}"}
 
-    def double_click(self, x: Optional[int] = None, y: Optional[int] = None, dry_run: bool = False) -> Dict[str, Any]:
-        return self.click(x=x, y=y, button="left", clicks=2, dry_run=dry_run)
+    def double_click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        dry_run: bool = False,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
+    ) -> Dict[str, Any]:
+        return self.click(x=x, y=y, button="left", clicks=2, dry_run=dry_run, move_duration=move_duration, hover_delay=hover_delay)
 
-    def right_click(self, x: Optional[int] = None, y: Optional[int] = None, dry_run: bool = False) -> Dict[str, Any]:
-        return self.click(x=x, y=y, button="right", clicks=1, dry_run=dry_run)
+    def right_click(
+        self,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        dry_run: bool = False,
+        move_duration: float = 0.0,
+        hover_delay: float = 0.0,
+    ) -> Dict[str, Any]:
+        return self.click(x=x, y=y, button="right", clicks=1, dry_run=dry_run, move_duration=move_duration, hover_delay=hover_delay)
 
     def press_key(self, key_name: str, dry_run: bool = False) -> Dict[str, Any]:
         """Presses a single keyboard key (e.g., 'enter', 'esc', 'tab', 'space', 'win')."""
