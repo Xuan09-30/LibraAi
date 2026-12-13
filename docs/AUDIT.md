@@ -1,6 +1,19 @@
 # UI Visual Audit & Inconsistency Report (Item 1)
 
-This visual audit evaluates the visual consistency, responsive responsiveness, accessibility, and cybernetic identity across Project Libra's Web UI (PWA) and Desktop GUI (PyQt6).
+This visual audit evaluates the visual consistency, responsive behavior, accessibility, and identity across Project Libra's Web UI (PWA) and Desktop GUI (PyQt6).
+
+## Resolution Status (All Items Closed)
+| Area | Status | Resolution |
+| --- | --- | --- |
+| A. Spacing & Padding | Resolved | Unified editorial tokens in `web/static/tokens.css`, `ui/tokens.json`, and `ui/tokens.py`. |
+| B. Typography & Hierarchy | Resolved | Standardized display/body/mono type scale across Web Companion and Desktop GUI. |
+| C. Color Palette & Identity | Resolved | Replaced fragmented neon accents with warm editorial dark/light palette (`5abf946`). |
+| D. Corner Radii | Resolved | Standardized radius tokens (`--radius-xs` through `--radius-lg`) across inputs, cards, and modals. |
+| E. Mobile Touch Targets (<44px) | Resolved | Enforced `min-width`/`min-height: 44px` on `.icon-btn`, `.modal-close-x`, `.rail-nav-btn`, `.btn-primary`, `.btn-secondary`, `.token-hud-btn`, and `#feedback-open-btn` on mobile viewports (`<=860px`). |
+| F. 390px Mobile & iPad Layout | Resolved | Added `env(safe-area-inset-bottom)` on `.composer-dock` and `.modal-overlay`, `92dvh` mobile modal height, single-column grids on narrow viewports, and smooth modal scroll containment. |
+| G. Host-Only Information Isolation | Resolved | Strict `403 Forbidden` host guards on `/api/vitals`, `/api/briefing`, `/api/tokens/*`, and `/api/gaming/*` in `web/server.py`, plus `isHost` gating in `web/static/app.js`. |
+| H. Chat Thinking Trace | Resolved | Collapsed "Thought for Ns" pill with frozen timer and structured step formatting. |
+| I. Desktop GUI Settings | Resolved | Integrated `SettingsView` (`ui/views/settings_view.py`) directly into `ui/gui.py`. |
 
 ## Evidence Collected
 64 pixel-accurate screenshots have been generated and archived in `docs/screenshots/audit/`:

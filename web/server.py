@@ -4,6 +4,7 @@ import io
 import sys
 import html
 import hmac
+import hashlib
 import json
 import time
 import secrets
@@ -4874,12 +4875,105 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 except Exception as e:
                     logger.warning(f"Failed to save bug screenshot: {e}")
 
-        # Post to GitHub Issues if token available
+        logs_dir = os.path.join(PROJECT_ROOT, "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        reports_file = os.path.join(logs_dir, "bug_reports.json")
+        reports = []
+        if os.path.exists(reports_file):
+            try:
+                with open(reports_file, "r", encoding="utf-8") as f:
+                    reports = json.load(f)
+            except Exception:
+                reports = []
+
+        def _compute_bug_fingerprint(cat_val: str, desc_val: str) -> str:
+            norm_cat = re.sub(r"\s+", " ", str(cat_val or "general").strip().lower())
+            norm_desc = re.sub(r"\s+", " ", str(desc_val or "").strip().lower())
+            return hashlib.sha256(f"{norm_cat}::{norm_desc}".encode("utf-8")).hexdigest()[:16]
+
+        def _is_github_bug_filing_allowed() -> bool:
+            in_test = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("LIBRA_TEST_MODE") == "1")
+            if in_test and os.environ.get("LIBRA_ALLOW_LIVE_GITHUB_TEST") != "1":
+                return False
+            return True
+
+        async def _find_or_create_github_bug_issue(
+            gh_token: str,
+            gh_repo: str,
+            title: str,
+            body: str,
+            labels: List[str],
+            fingerprint: str,
+            existing_reports: List[Dict[str, Any]],
+        ) -> tuple[Optional[str], Optional[int], bool]:
+            # 1. Local open-report deduplication (fast-path, zero network calls)
+            for rep in existing_reports:
+                if str(rep.get("status", "open")).lower() != "open":
+                    continue
+                rep_fp = rep.get("fingerprint") or _compute_bug_fingerprint(
+                    rep.get("category", ""), rep.get("description", "")
+                )
+                if rep_fp == fingerprint and rep.get("github_issue_number") and rep.get("github_issue_url"):
+                    return str(rep["github_issue_url"]), int(rep["github_issue_number"]), True
+
+            # 2. Prevent accidental live GitHub API spam during automated test suites
+            if not _is_github_bug_filing_allowed():
+                return None, None, False
+
+            fp_marker = f"<!-- libra-bug-fingerprint: {fingerprint} -->"
+            full_body = body if fp_marker in body else f"{body.rstrip()}\n\n{fp_marker}\n"
+            headers = {
+                "Authorization": f"Bearer {gh_token}",
+                "User-Agent": "LibraAi-BugTracker",
+                "Accept": "application/vnd.github+json",
+            }
+            norm_title = title.strip().lower()
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # 3. Remote open-issue deduplication by normalized title or embedded fingerprint
+                try:
+                    list_res = await client.get(
+                        f"https://api.github.com/repos/{gh_repo}/issues",
+                        headers=headers,
+                        params={"state": "open", "labels": "bug", "per_page": 100},
+                    )
+                    if list_res.status_code == 200:
+                        open_issues = list_res.json()
+                        if isinstance(open_issues, list):
+                            for iss in open_issues:
+                                if not isinstance(iss, dict) or iss.get("pull_request"):
+                                    continue
+                                iss_title = str(iss.get("title") or "").strip().lower()
+                                iss_body = str(iss.get("body") or "")
+                                if iss_title == norm_title or fp_marker in iss_body:
+                                    return iss.get("html_url"), iss.get("number"), True
+                except Exception as list_err:
+                    logger.warning(f"GitHub issue dedup lookup failed (continuing): {list_err}")
+
+                gh_res = await client.post(
+                    f"https://api.github.com/repos/{gh_repo}/issues",
+                    headers=headers,
+                    json={
+                        "title": title,
+                        "body": full_body,
+                        "labels": labels,
+                    },
+                )
+                if gh_res.status_code in [200, 201]:
+                    gh_data = gh_res.json()
+                    return gh_data.get("html_url"), gh_data.get("number"), False
+                logger.warning(f"GitHub Issue creation returned {gh_res.status_code}: {gh_res.text}")
+                return None, None, False
+
+        bug_fingerprint = _compute_bug_fingerprint(category, desc)
+
+        # Post to GitHub Issues if token available (with fingerprint + title deduplication)
         gh_cfg = load_github_config(config_path)
         token = gh_cfg.get("token", "")
         repo = gh_cfg.get("repo", "REDACTED/LibraAi")
         gh_issue_url = None
         gh_issue_num = None
+        gh_deduplicated = False
 
         if token and token not in ["YOUR_GITHUB_TOKEN", "", None] and gh_cfg.get("enabled", True):
             try:
@@ -4898,31 +4992,21 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                     raw_gh_url = f"https://raw.githubusercontent.com/{repo}/master/assets/bug_screenshots/{bug_id}.png"
                     issue_body += f"### Screenshot\n![Bug Screenshot]({raw_gh_url})\n\n*(Saved locally: `assets/bug_screenshots/{bug_id}.png`)*\n"
 
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    gh_res = await client.post(
-                        f"https://api.github.com/repos/{repo}/issues",
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "User-Agent": "LibraAi-BugTracker",
-                            "Accept": "application/vnd.github+json"
-                        },
-                        json={
-                            "title": issue_title,
-                            "body": issue_body,
-                            "labels": ["bug", category.lower().replace(" ", "-")]
-                        }
-                    )
-                    if gh_res.status_code in [200, 201]:
-                        gh_data = gh_res.json()
-                        gh_issue_url = gh_data.get("html_url")
-                        gh_issue_num = gh_data.get("number")
-                    else:
-                        logger.warning(f"GitHub Issue creation returned {gh_res.status_code}: {gh_res.text}")
+                gh_issue_url, gh_issue_num, gh_deduplicated = await _find_or_create_github_bug_issue(
+                    gh_token=token,
+                    gh_repo=repo,
+                    title=issue_title,
+                    body=issue_body,
+                    labels=["bug", category.lower().replace(" ", "-")],
+                    fingerprint=bug_fingerprint,
+                    existing_reports=reports,
+                )
             except Exception as e:
                 logger.warning(f"Error creating GitHub issue: {e}")
 
         new_bug = {
             "id": bug_id,
+            "fingerprint": bug_fingerprint,
             "reporter": reporter,
             "reporter_email": user_email,
             "role": role,
@@ -4937,19 +5021,10 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             "status": "open",
             "resolved_at": None,
             "github_issue_url": gh_issue_url,
-            "github_issue_number": gh_issue_num
+            "github_issue_number": gh_issue_num,
+            "deduplicated": gh_deduplicated,
         }
 
-        logs_dir = os.path.join(PROJECT_ROOT, "logs")
-        os.makedirs(logs_dir, exist_ok=True)
-        reports_file = os.path.join(logs_dir, "bug_reports.json")
-        reports = []
-        if os.path.exists(reports_file):
-            try:
-                with open(reports_file, "r", encoding="utf-8") as f:
-                    reports = json.load(f)
-            except Exception:
-                reports = []
         reports.insert(0, new_bug)
         with open(reports_file, "w", encoding="utf-8") as f:
             json.dump(reports, f, indent=2)
@@ -4957,8 +5032,10 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         return {
             "status": "success",
             "id": bug_id,
+            "fingerprint": bug_fingerprint,
             "github_issue_url": gh_issue_url,
-            "github_issue_number": gh_issue_num
+            "github_issue_number": gh_issue_num,
+            "deduplicated": gh_deduplicated,
         }
 
     @app.get("/api/bugs/screenshot/{bug_id}")
@@ -5007,11 +5084,24 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         if not target:
             raise HTTPException(status_code=404, detail="Bug report not found.")
 
+        if target.get("github_issue_url") and target.get("github_issue_number"):
+            return {
+                "status": "success",
+                "github_issue_url": target["github_issue_url"],
+                "github_issue_number": target["github_issue_number"],
+                "deduplicated": True,
+            }
+
         gh_cfg = load_github_config(config_path)
         token = gh_cfg.get("token", "")
         repo = gh_cfg.get("repo", "REDACTED/LibraAi")
         if not token or token == "YOUR_GITHUB_TOKEN":
             raise HTTPException(status_code=400, detail="GitHub Token not configured.")
+
+        norm_cat = re.sub(r"\s+", " ", str(target.get("category", "Bug") or "Bug").strip().lower())
+        norm_desc = re.sub(r"\s+", " ", str(target.get("description", "") or "").strip().lower())
+        fp = target.get("fingerprint") or hashlib.sha256(f"{norm_cat}::{norm_desc}".encode("utf-8")).hexdigest()[:16]
+        fp_marker = f"<!-- libra-bug-fingerprint: {fp} -->"
 
         issue_title = f"[Bug] [{target.get('category', 'Bug')}] {target.get('description', '')[:60]}"
         issue_body = (
@@ -5026,27 +5116,61 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         if target.get("has_screenshot"):
             raw_gh_url = f"https://raw.githubusercontent.com/{repo}/master/assets/bug_screenshots/{bug_id}.png"
             issue_body += f"\n### Screenshot\n![Bug Screenshot]({raw_gh_url})\n"
+        issue_body += f"\n{fp_marker}\n"
 
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "LibraAi-BugTracker",
+            "Accept": "application/vnd.github+json",
+        }
+        deduplicated = False
         async with httpx.AsyncClient(timeout=10.0) as client:
-            gh_res = await client.post(
-                f"https://api.github.com/repos/{repo}/issues",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "User-Agent": "LibraAi-BugTracker",
-                    "Accept": "application/vnd.github+json"
-                },
-                json={"title": issue_title, "body": issue_body, "labels": ["bug"]}
-            )
-            if gh_res.status_code not in [200, 201]:
-                raise HTTPException(status_code=400, detail=f"GitHub API Error: {gh_res.text}")
-            gh_data = gh_res.json()
-            target["github_issue_url"] = gh_data.get("html_url")
-            target["github_issue_number"] = gh_data.get("number")
+            try:
+                list_res = await client.get(
+                    f"https://api.github.com/repos/{repo}/issues",
+                    headers=headers,
+                    params={"state": "open", "labels": "bug", "per_page": 100},
+                )
+                if list_res.status_code == 200:
+                    open_issues = list_res.json()
+                    if isinstance(open_issues, list):
+                        for iss in open_issues:
+                            if not isinstance(iss, dict) or iss.get("pull_request"):
+                                continue
+                            if (
+                                str(iss.get("title") or "").strip().lower() == issue_title.strip().lower()
+                                or fp_marker in str(iss.get("body") or "")
+                            ):
+                                target["github_issue_url"] = iss.get("html_url")
+                                target["github_issue_number"] = iss.get("number")
+                                target["fingerprint"] = fp
+                                deduplicated = True
+                                break
+            except Exception as list_err:
+                logger.warning(f"GitHub sync dedup lookup failed (continuing): {list_err}")
+
+            if not deduplicated:
+                gh_res = await client.post(
+                    f"https://api.github.com/repos/{repo}/issues",
+                    headers=headers,
+                    json={"title": issue_title, "body": issue_body, "labels": ["bug"]},
+                )
+                if gh_res.status_code not in [200, 201]:
+                    raise HTTPException(status_code=400, detail=f"GitHub API Error: {gh_res.text}")
+                gh_data = gh_res.json()
+                target["github_issue_url"] = gh_data.get("html_url")
+                target["github_issue_number"] = gh_data.get("number")
+                target["fingerprint"] = fp
 
         with open(reports_file, "w", encoding="utf-8") as f:
             json.dump(reports, f, indent=2)
 
-        return {"status": "success", "github_issue_url": target["github_issue_url"], "github_issue_number": target["github_issue_number"]}
+        return {
+            "status": "success",
+            "github_issue_url": target["github_issue_url"],
+            "github_issue_number": target["github_issue_number"],
+            "deduplicated": deduplicated,
+        }
 
     @app.delete("/api/bugs/{bug_id}")
     async def delete_bug(bug_id: str, auth: Dict[str, Any] = Depends(authenticate_request)):

@@ -1657,7 +1657,7 @@ a:hover {
   }
 
   .composer-dock {
-    padding: 8px 12px 14px;
+    padding: 8px 12px calc(14px + env(safe-area-inset-bottom, 0px));
   }
 
   .composer-hint {
@@ -1671,6 +1671,25 @@ a:hover {
   .inline-form-grid {
     grid-template-columns: 1fr;
   }
+
+  /* AUDIT.md Item E: Mobile touch targets >= 44px */
+  .icon-btn,
+  .modal-close-x {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .rail-nav-btn,
+  .btn-primary,
+  .btn-secondary,
+  .token-hud-btn {
+    min-height: 44px;
+  }
+
+  .modal-body {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
 }
 
 @media (max-width: 520px) {
@@ -1680,16 +1699,31 @@ a:hover {
   }
 
   .token-hud-btn {
-    padding: 4px 8px;
+    padding: 4px 10px;
     font-size: 11px;
   }
 
   #feedback-open-btn {
-    padding: 6px 9px;
+    padding: 6px 10px;
     gap: 4px;
+    min-height: 44px;
   }
 
   #feedback-open-btn > span:not(#bug-badge) {
     display: none;
+  }
+
+  /* AUDIT.md Item F: Narrow 390px modal & virtual keyboard ergonomics */
+  .modal-overlay {
+    padding: 10px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .modal-card {
+    max-height: 92dvh;
+  }
+
+  .modal-head {
+    padding: 14px 16px 12px;
   }
 }

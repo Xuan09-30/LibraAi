@@ -2,6 +2,31 @@
 
 All notable changes to Project Libra are documented in this file.
 
+## [Unreleased] - M6 Visual Learning Agent, Autonomous Ubuntu Agent, Editorial Redesign & Tracker Hygiene
+
+### Added
+- **M6 Visual Trial-and-Error Ubuntu Desktop Learning Agent (`tools/ubuntu_autonomous_agent.py`, `tools/ubuntu_skill_memory.py`, `tools/remote_gui_control.py`)**:
+  - Visual actuation protocol and spatial grounding for autonomous Ubuntu desktop exploration and task execution.
+  - Persistent Ubuntu skill memory for storing, recalling, listing, and deleting learned desktop workflows (`tests/test_m6_*.py`).
+- **Protocol v2 Autonomous Ubuntu Agent & Zero-Reload Ubuntu Live (`core/remote_task_client.py`, `remote_node/executor_server.py`, `ui/views/ubuntu_live_view.py`)**:
+  - Conversational task offload with explicit user confirmation/approval gates, scheduled Ubuntu tasks, and zero-reload live noVNC watch window controls.
+- **Editorial Redesign for Desktop GUI & Web Companion (`ui/views/`, `ui/tokens.json`, `ui/tokens.py`, `web/static/`)**:
+  - Unified editorial design tokens across PyQt6 Desktop GUI (6-view architecture including integrated `SettingsView`, `BriefingView`, `WebPortalView`, `UbuntuLiveView`, and `AssistantView`) and Web Companion PWA.
+  - Unified Daily Briefing, owner-only Ubuntu Live access, Google OAuth credential persistence & auto-detection, and public tunnel toggle.
+- **App Launch Safety & STT Hallucination Guard (`core/app_audit.py`, `core/llm.py`, `tests/test_app_launch_safety.py`)**:
+  - Prevented spontaneous app/game launches with redacted audit logging, protected game denylist, close/negation blocks, and voice STT hallucination guards.
+- **GitHub Bug-Filer Deduplication & Test-Mode Guard (`web/server.py`, `tests/test_bug_filer_dedup.py`)**:
+  - Added SHA-256 `(category, description)` fingerprinting, local open-report deduplication, and remote open-issue title/fingerprint deduplication on `POST /api/bugs` and `POST /api/bugs/{bug_id}/sync-github`.
+  - Added automatic test-mode guard blocking accidental live GitHub API issue creation during `pytest` / `LIBRA_TEST_MODE=1` runs.
+
+### Fixed
+- **Mobile 390px Ergonomics & Audit Closure (`web/static/style.css`, `docs/AUDIT.md`)**:
+  - Enforced `>=44px` minimum touch targets on mobile viewports (`<=860px`) for `.icon-btn`, `.modal-close-x`, `.rail-nav-btn`, `.btn-primary`, `.btn-secondary`, `.token-hud-btn`, and `#feedback-open-btn`.
+  - Added `env(safe-area-inset-bottom)` padding to `.composer-dock` and `.modal-overlay`, `92dvh` narrow-viewport modal height, and touch scroll containment.
+  - Updated `docs/AUDIT.md` with a complete resolution status summary for items A–I.
+- **Defensive `sqlite-vec` Extension Check (`core/memory.py`)**:
+  - Guarded `SQLITE_VEC_AVAILABLE` on `hasattr(sqlite3.Connection, "enable_load_extension")` so environments built without loadable SQLite extensions fall back cleanly.
+
 ## [Unreleased] - Spotify Web API Playback, Natural-Language Routing & Full Codebase Audit
 
 ### Fixed
