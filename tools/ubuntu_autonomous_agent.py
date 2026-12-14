@@ -90,6 +90,23 @@ _AMBER_LABEL_RE = re.compile(
     r"\b(?:send(?:\s+(?:message|reply|email|mail))?|submit(?:\s+form)?|post(?:\s+(?:reply|comment|update))?|publish|pay\s+now|confirm\s+purchase|checkout|place\s+order|buy\s+now)\b",
     re.IGNORECASE,
 )
+_KNOWN_POST_CONDITION_APPS: Dict[str, Tuple[str, ...]] = {
+    "discord": ("discord",),
+    "whatsapp": ("whatsapp",),
+    "youtube": ("youtube",),
+    "chrome": ("chrome", "chromium"),
+    "github": ("github",),
+    "google": ("google",),
+    "files": ("files", "thunar", "nautilus", "dolphin", "pcmanfm", "file manager"),
+    "terminal": ("terminal", "xfce4-terminal", "gnome-terminal", "konsole", "xterm", "bash", "zsh"),
+}
+_POST_COND_STOPWORDS = frozenset({
+    "a", "an", "and", "the", "for", "on", "in", "to", "of", "with", "into", "from",
+    "open", "go", "visit", "launch", "search", "find", "look", "up", "click",
+    "play", "watch", "run", "do", "check", "verify", "complete", "finish", "task",
+    "target", "ubuntu", "server", "desktop", "app", "browser", "page", "window",
+    "chrome", "youtube", "google", "github", "discord", "whatsapp", "files", "terminal",
+})
 
 
 def _filter_kwargs_for_callable(fn: Any, candidate_kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -130,6 +147,7 @@ class _JobControlState:
     takeover_before_summary: str = ""
     last_obs_summary: str = ""
     consecutive_planner_failures: int = 0
+    skill_decay_recorded: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
@@ -992,6 +1010,221 @@ class UbuntuAutonomousAgent:
 
         return mark_id, target_label, target_key
 
+    @staticmethod
+    def _resolve_element_type(mark_id: Optional[int], args: Dict[str, Any], obs: Dict[str, Any]) -> str:
+        marks = obs.get("marks") if isinstance(obs.get("marks"), dict) else {}
+        if mark_id is not None and mark_id in marks:
+            mtype = str(marks[mark_id].get("type") or "").strip()
+            if mtype:
+                return mtype
+        return str(args.get("element_type") or args.get("target_type") or "").strip()
+
+    def _record_recalled_skill_failures(self, st: _JobControlState) -> None:
+        if st.skill_decay_recorded:
+            return
+        st.skill_decay_recorded = True
+        if not self.skill_memory or not hasattr(self.skill_memory, "record_attempt"):
+            return
+        for sk in st.matched_skills or []:
+            if not isinstance(sk, dict):
+                continue
+            slug = str(sk.get("slug") or "").strip()
+            if not slug:
+                continue
+            try:
+                self.skill_memory.record_attempt(
+                    slug,
+                    success=False,
+                    failure_lessons=list(st.failure_lessons),
+                )
+            except Exception:
+                pass
+
+    def _verify_done_post_condition(
+        self,
+        goal: str,
+        obs: Dict[str, Any],
+        st: _JobControlState,
+        plan: Dict[str, Any],
+        post_condition: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, str]:
+        """
+        Verifies whether a `"done"` action has concrete post-condition evidence.
+        Returns `(status_tag, reason)` where `status_tag` in `{"verified", "unverified", "failed"}`.
+        """
+        goal_clean = str(goal or "").strip()
+        goal_low = goal_clean.lower()
+        active_win = str(obs.get("active_window") or "").strip()
+        active_win_low = active_win.lower()
+        obs_windows = [w for w in (obs.get("windows") or []) if isinstance(w, dict)]
+        active_win_candidates: List[str] = []
+        if active_win_low:
+            active_win_candidates.append(active_win_low)
+        for w in obs_windows:
+            if w.get("active") or not active_win_low:
+                active_win_candidates.append(f"{w.get('title', '')} {w.get('wm_class', '')}".lower())
+        active_win_blob = " ".join(active_win_candidates).strip()
+        ocr_list = [str(x).strip() for x in (obs.get("ocr_text") or []) if str(x).strip()]
+        ocr_blob = " ".join(ocr_list).lower()
+        obs_url = str(obs.get("url") or "").strip().lower()
+
+        # 1. Explicit post_condition contract
+        if isinstance(post_condition, dict) and post_condition:
+            checked_any = False
+            exp_title = str(post_condition.get("expected_title") or post_condition.get("window_title") or "").strip().lower()
+            if exp_title:
+                checked_any = True
+                if exp_title not in active_win_blob:
+                    return (
+                        "failed",
+                        f"Expected window title '{exp_title}' not active (got '{active_win or 'none'}')",
+                    )
+
+            exp_url = str(post_condition.get("url_contains") or "").strip().lower()
+            if exp_url:
+                checked_any = True
+                if exp_url not in obs_url and exp_url not in active_win_blob and exp_url not in ocr_blob:
+                    return (
+                        "failed",
+                        f"Expected URL containing '{exp_url}' not observed in window or OCR",
+                    )
+
+            has_expected_ocr = post_condition.get("expected_ocr") is not None
+            has_expected_screen = post_condition.get("expected_screen_text") is not None
+            if has_expected_ocr or has_expected_screen:
+                raw_expected = (
+                    post_condition.get("expected_ocr")
+                    if has_expected_ocr
+                    else post_condition.get("expected_screen_text")
+                )
+                needles: List[str] = []
+                if isinstance(raw_expected, str):
+                    if raw_expected.strip():
+                        needles.append(raw_expected.strip().lower())
+                elif isinstance(raw_expected, (list, tuple, set)):
+                    needles = [str(x).strip().lower() for x in raw_expected if str(x).strip()]
+                if needles:
+                    checked_any = True
+                    target_blob = ocr_blob if has_expected_ocr else f"{ocr_blob} {active_win_blob}".strip()
+                    for needle in needles:
+                        if needle not in target_blob:
+                            return (
+                                "failed",
+                                f"Expected screen text '{needle}' not found in observation",
+                            )
+
+            if checked_any:
+                return "verified", "Explicit post-condition satisfied"
+
+        # 2. Messaging goal check
+        msg_intent = self.parse_messaging_goal(goal_clean)
+        if msg_intent is not None:
+            send_ok = any(
+                s.get("action") == "send_message" and s.get("status") == "success"
+                for s in st.steps
+            )
+            paste_or_type_indices = [
+                i
+                for i, s in enumerate(st.steps)
+                if s.get("action") in ("paste_text", "type_text") and s.get("status") == "success"
+            ]
+            enter_after_paste = bool(paste_or_type_indices) and any(
+                s.get("action") == "press_key"
+                and s.get("status") == "success"
+                and str((s.get("args") or {}).get("key") or "").lower() in ("enter", "return")
+                and i > min(paste_or_type_indices)
+                for i, s in enumerate(st.steps)
+            )
+            if send_ok or enter_after_paste:
+                return "verified", f"Messaging send succeeded for {msg_intent.get('app', 'messaging app')}"
+            return "failed", f"Messaging goal '{msg_intent.get('app', '')}' finished without a successful send step"
+
+        # 3. Known app / domain / URL check
+        mentioned_domains = re.findall(
+            r"(?:https?://)?(?:www\.)?([a-z0-9-]+(?:\.[a-z]{2,})+)",
+            goal_low,
+        )
+        mentioned_apps = [
+            app
+            for app in _KNOWN_POST_CONDITION_APPS
+            if re.search(rf"\b{re.escape(app)}\b", goal_low)
+        ]
+
+        if mentioned_apps or mentioned_domains:
+            missing_targets: List[str] = []
+            for dom in mentioned_domains:
+                dom_base = dom.split(".")[0]
+                if not (
+                    dom in obs_url
+                    or dom in active_win_blob
+                    or dom in ocr_blob
+                    or (len(dom_base) >= 3 and (dom_base in active_win_blob or dom_base in ocr_blob))
+                ):
+                    missing_targets.append(dom)
+
+            for app in mentioned_apps:
+                aliases = _KNOWN_POST_CONDITION_APPS.get(app, (app,))
+                if not any(alias in active_win_blob or alias in ocr_blob for alias in aliases):
+                    missing_targets.append(app)
+
+            if missing_targets:
+                return (
+                    "failed",
+                    f"Target app/domain ({', '.join(missing_targets)}) not observed in active window or OCR",
+                )
+
+            m_search = re.search(
+                r"\bsearch(?:\s+for)?\s+['\"]?([^'\"]+?)['\"]?(?:\s+and\s+(?:click|open|play|select|watch)\b|[\.\?!]*$)",
+                goal_clean,
+                re.IGNORECASE,
+            )
+            if m_search:
+                search_tokens = [
+                    tok
+                    for tok in re.findall(r"[a-z0-9]{2,}", m_search.group(1).lower())
+                    if tok not in _POST_COND_STOPWORDS
+                ]
+                if search_tokens:
+                    ocr_or_win_hit = any(
+                        tok in ocr_blob or tok in active_win_blob for tok in search_tokens
+                    )
+                    typed_step_ok = any(
+                        s.get("action") in ("type_text", "paste_text") and s.get("status") == "success"
+                        for s in st.steps
+                    )
+                    if not (ocr_or_win_hit or typed_step_ok):
+                        return (
+                            "failed",
+                            f"Search query ({', '.join(search_tokens)}) not confirmed in OCR or typed steps",
+                        )
+
+            return "verified", "Target app/domain confirmed in observation"
+
+        # 4. Generic goal check
+        goal_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]{2,}", goal_low)
+            if tok not in _POST_COND_STOPWORDS
+        ]
+        if goal_tokens and any(tok in ocr_blob or tok in active_win_blob for tok in goal_tokens):
+            return "verified", "Goal keywords observed in window or OCR text"
+
+        has_verified_ui_step = any(
+            s.get("status") == "success"
+            and s.get("verification") == "verified"
+            and s.get("action") not in ("wait", "done", "needs_help")
+            for s in st.steps
+        )
+        has_concrete_screen_evidence = obs.get("screenshot") is not None and (
+            bool(ocr_list)
+            or (bool(active_win_low) and active_win_low not in ("desktop", "ubuntu desktop", "xfdesktop"))
+            or any(s.get("screen_changed") for s in st.steps)
+        )
+        if has_verified_ui_step and has_concrete_screen_evidence:
+            return "verified", "Verified UI action succeeded with concrete screen/window evidence"
+
+        return "unverified", "Insufficient screen or window evidence to verify completion"
+
     def _maybe_repair_repeated_failure(
         self,
         plan: Dict[str, Any],
@@ -1606,6 +1839,7 @@ class UbuntuAutonomousAgent:
         unattended: bool = False,
         train_mode: Optional[bool] = None,
         matched_skill: Optional[Dict[str, Any]] = None,
+        post_condition: Optional[Dict[str, Any]] = None,
         on_step_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_approval_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
@@ -1618,6 +1852,15 @@ class UbuntuAutonomousAgent:
         clean_goal = str(goal or "").strip()
         bounded_max = max(1, min(100, int(max_steps)))
         eff_train_mode = self.train_mode if train_mode is None else bool(train_mode)
+        eff_post_condition: Optional[Dict[str, Any]] = None
+        if isinstance(post_condition, dict) and post_condition:
+            eff_post_condition = copy.deepcopy(post_condition)
+        elif (
+            isinstance(matched_skill, dict)
+            and isinstance(matched_skill.get("post_condition"), dict)
+            and matched_skill.get("post_condition")
+        ):
+            eff_post_condition = copy.deepcopy(matched_skill.get("post_condition"))
 
         recalled_skills: List[Dict[str, Any]] = []
         if isinstance(matched_skill, dict) and matched_skill:
@@ -1722,6 +1965,8 @@ class UbuntuAutonomousAgent:
                 thought = str(plan.get("thought") or "").strip()
                 tag = plan.get("tag")
                 mark_id, target_label, target_key = self._resolve_target_label_and_key(act, args, obs)
+                element_type = self._resolve_element_type(mark_id, args, obs)
+                window_title = str(obs.get("active_window") or "").strip()
 
                 if act not in ALLOWED_AUTONOMOUS_ACTIONS:
                     step_rec = {
@@ -1736,6 +1981,8 @@ class UbuntuAutonomousAgent:
                         "result": {"status": "error", "message": f"Disallowed action '{act}' blocked by policy."},
                         "mark_id": mark_id,
                         "target_label": target_label,
+                        "element_type": element_type,
+                        "window_title": window_title,
                         "verification": "error",
                         "screen_changed": False,
                         "dhash_distance": 0,
@@ -1781,6 +2028,8 @@ class UbuntuAutonomousAgent:
                         "result": {"status": "needs_help", "summary": help_msg},
                         "mark_id": mark_id,
                         "target_label": target_label,
+                        "element_type": element_type,
+                        "window_title": window_title,
                         "verification": "skipped",
                         "screen_changed": False,
                         "dhash_distance": 0,
@@ -1815,6 +2064,82 @@ class UbuntuAutonomousAgent:
 
                 if act == "done":
                     final_summary = str(plan.get("summary") or thought or f"Completed: {clean_goal}").strip()
+                    status_tag, verify_reason = self._verify_done_post_condition(
+                        clean_goal,
+                        obs,
+                        st,
+                        plan,
+                        post_condition=eff_post_condition,
+                    )
+                    if status_tag == "failed":
+                        fail_summary = f"Post-condition verification failed: {verify_reason}"
+                        step_rec = {
+                            "step": step_num,
+                            "action": "done",
+                            "args": copy.deepcopy(args),
+                            "thought": thought,
+                            "tier": "green",
+                            "risk_tier": "green",
+                            "status": "error",
+                            "summary": fail_summary,
+                            "result": {"status": "error", "message": verify_reason},
+                            "active_window": window_title,
+                            "mark_id": mark_id,
+                            "target_label": target_label,
+                            "element_type": element_type,
+                            "window_title": window_title,
+                            "verification": "error",
+                            "screen_changed": False,
+                            "dhash_distance": 0,
+                            "change_ratio": 0.0,
+                            "retry_reason": verify_reason,
+                            "reflection": verify_reason,
+                            "repair_attempted": repair_attempted,
+                            "train_mode": eff_train_mode,
+                            "timestamp": _utc_now_iso(),
+                        }
+                        st.steps.append(step_rec)
+                        st.status = JobStatus.FAILED.value
+                        st.summary = fail_summary
+                        if verify_reason not in st.failure_lessons:
+                            st.failure_lessons.append(verify_reason)
+                        self._record_recalled_skill_failures(st)
+                        self._sync_task_client(st, error=verify_reason)
+                        self._write_audit({
+                            "event": "goal_failed",
+                            "job_id": jid,
+                            "reason": verify_reason,
+                            "steps": step_num,
+                            "summary": fail_summary,
+                        })
+                        if on_step_callback:
+                            try:
+                                on_step_callback(jid, copy.deepcopy(step_rec))
+                            except Exception:
+                                pass
+                        out = {
+                            "job_id": jid,
+                            "status": JobStatus.FAILED.value,
+                            "goal": clean_goal,
+                            "train_mode": eff_train_mode,
+                            "steps": copy.deepcopy(st.steps),
+                            "failure_lessons": list(st.failure_lessons),
+                            "learned_skill": None,
+                            "verified": False,
+                            "error": verify_reason,
+                            "summary": fail_summary,
+                            "result_artifacts": [{"type": "step_trace", "count": len(st.steps)}],
+                        }
+                        with self._lock:
+                            self._last_run_result = copy.deepcopy(out)
+                        return out
+
+                    is_verified = (status_tag == "verified")
+                    done_summary = (
+                        final_summary
+                        if is_verified or "unverified" in final_summary.lower()
+                        else f"Unverified completion: {final_summary}"
+                    )
                     step_rec = {
                         "step": step_num,
                         "action": "done",
@@ -1823,47 +2148,59 @@ class UbuntuAutonomousAgent:
                         "tier": "green",
                         "risk_tier": "green",
                         "status": "success",
-                        "summary": final_summary,
-                        "result": {"status": "success", "summary": final_summary},
+                        "summary": done_summary,
+                        "result": {"status": "success", "summary": done_summary},
+                        "active_window": window_title,
                         "mark_id": mark_id,
                         "target_label": target_label,
-                        "verification": "verified",
+                        "element_type": element_type,
+                        "window_title": window_title,
+                        "verification": "verified" if is_verified else "unverified",
                         "screen_changed": False,
                         "dhash_distance": 0,
                         "change_ratio": 0.0,
-                        "retry_reason": "",
-                        "reflection": "",
+                        "retry_reason": "" if is_verified else verify_reason,
+                        "reflection": "" if is_verified else verify_reason,
                         "repair_attempted": repair_attempted,
                         "train_mode": eff_train_mode,
                         "timestamp": _utc_now_iso(),
                     }
                     st.steps.append(step_rec)
                     st.status = JobStatus.COMPLETED.value
-                    st.summary = final_summary
+                    st.summary = done_summary
 
-                    # Persist distilled workflow as a reusable Ubuntu UI skill
+                    # Persist distilled workflow as a reusable Ubuntu UI skill ONLY when verified
                     saved_skill: Optional[Dict[str, Any]] = None
-                    distilled_steps = [
-                        s
-                        for s in st.steps
-                        if s.get("action") not in ("done", "wait", "needs_help")
-                        and s.get("status") == "success"
-                        and s.get("verification") != "no_change"
-                    ]
-                    if self.skill_memory and hasattr(self.skill_memory, "save_skill") and distilled_steps:
-                        try:
-                            saved_skill = self.skill_memory.save_skill(
-                                goal=clean_goal,
-                                steps=distilled_steps,
-                                failure_lessons=st.failure_lessons,
-                                source="train_mode" if eff_train_mode else "autonomous",
-                                success=True,
-                            )
-                        except Exception:
-                            saved_skill = None
+                    if is_verified:
+                        distilled_steps = [
+                            s
+                            for s in st.steps
+                            if s.get("action") not in ("done", "wait", "needs_help")
+                            and s.get("status") == "success"
+                            and s.get("verification") != "no_change"
+                        ]
+                        if self.skill_memory and hasattr(self.skill_memory, "save_skill") and distilled_steps:
+                            try:
+                                saved_skill = self.skill_memory.save_skill(
+                                    goal=clean_goal,
+                                    steps=distilled_steps,
+                                    failure_lessons=st.failure_lessons,
+                                    post_condition=eff_post_condition,
+                                    source="train_mode" if eff_train_mode else "autonomous",
+                                    success=True,
+                                )
+                            except Exception:
+                                saved_skill = None
 
                     self._sync_task_client(st)
-                    self._write_audit({"event": "goal_completed", "job_id": jid, "steps": step_num, "summary": final_summary})
+                    self._write_audit({
+                        "event": "goal_completed",
+                        "job_id": jid,
+                        "steps": step_num,
+                        "verified": is_verified,
+                        "verification": step_rec["verification"],
+                        "summary": done_summary,
+                    })
                     if on_step_callback:
                         try:
                             on_step_callback(jid, copy.deepcopy(step_rec))
@@ -1877,7 +2214,9 @@ class UbuntuAutonomousAgent:
                         "steps": copy.deepcopy(st.steps),
                         "failure_lessons": list(st.failure_lessons),
                         "learned_skill": saved_skill,
-                        "summary": final_summary,
+                        "verified": is_verified,
+                        "verification_reason": verify_reason,
+                        "summary": done_summary,
                         "result_artifacts": [{"type": "step_trace", "count": len(st.steps)}],
                     }
                     with self._lock:
@@ -1936,6 +2275,8 @@ class UbuntuAutonomousAgent:
                                 "result": {"status": "rejected"},
                                 "mark_id": mark_id,
                                 "target_label": target_label,
+                                "element_type": element_type,
+                                "window_title": window_title,
                                 "verification": "skipped",
                                 "screen_changed": False,
                                 "dhash_distance": 0,
@@ -2080,6 +2421,8 @@ class UbuntuAutonomousAgent:
                     "active_window": after_obs.get("active_window") or obs.get("active_window", ""),
                     "mark_id": mark_id,
                     "target_label": target_label,
+                    "element_type": element_type,
+                    "window_title": window_title or str(after_obs.get("active_window") or ""),
                     "verification": verification,
                     "screen_changed": screen_changed,
                     "dhash_distance": dhash_distance,
@@ -2166,6 +2509,7 @@ class UbuntuAutonomousAgent:
             if self._is_cancelled(st):
                 st.status = JobStatus.CANCELLED.value
                 st.summary = st.summary or "Task cancelled."
+                self._record_recalled_skill_failures(st)
                 self._sync_task_client(st)
                 out = {
                     "job_id": jid,
@@ -2181,12 +2525,23 @@ class UbuntuAutonomousAgent:
                     self._last_run_result = copy.deepcopy(out)
                 return out
 
-            st.status = JobStatus.COMPLETED.value
-            st.summary = f"Reached step limit ({bounded_max}) while working on: {clean_goal}"
-            self._sync_task_client(st)
+            st.status = JobStatus.FAILED.value
+            st.summary = f"Timed out after reaching step limit ({bounded_max}) while working on: {clean_goal}"
+            self._record_recalled_skill_failures(st)
+            self._sync_task_client(st, error="timed_out")
+            self._write_audit({
+                "event": "goal_failed",
+                "job_id": jid,
+                "reason": "timed_out",
+                "steps": len(st.steps),
+                "max_steps": bounded_max,
+                "summary": st.summary,
+            })
             out = {
                 "job_id": jid,
-                "status": JobStatus.COMPLETED.value,
+                "status": JobStatus.FAILED.value,
+                "timed_out": True,
+                "error": "max_steps_exceeded",
                 "goal": clean_goal,
                 "train_mode": eff_train_mode,
                 "steps": copy.deepcopy(st.steps),
@@ -2200,6 +2555,7 @@ class UbuntuAutonomousAgent:
         except Exception as exc:
             st.status = JobStatus.FAILED.value
             st.summary = f"Ubuntu task failed: {exc}"
+            self._record_recalled_skill_failures(st)
             self._sync_task_client(st, error=str(exc))
             self._write_audit({"event": "goal_failed", "job_id": jid, "error": str(exc)})
             out = {

@@ -195,6 +195,9 @@ def _infer_app_and_domain(goal: str, steps: List[Dict[str, Any]]) -> Tuple[str, 
     return app, domain
 
 
+_POSITIONAL_ARG_KEYS = frozenset({"mark_id", "x", "y", "x1", "y1", "x2", "y2"})
+
+
 def _sanitize_steps_for_storage(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     sanitized: List[Dict[str, Any]] = []
     for idx, step in enumerate(steps or [], start=1):
@@ -206,6 +209,8 @@ def _sanitize_steps_for_storage(steps: List[Dict[str, Any]]) -> List[Dict[str, A
         raw_args = step.get("args") if isinstance(step.get("args"), dict) else {}
         clean_args: Dict[str, Any] = {}
         for k, v in raw_args.items():
+            if k in _POSITIONAL_ARG_KEYS:
+                continue
             # Never store giant base64 images or overly long secrets in skill playbooks
             if isinstance(v, str) and len(v) > 512:
                 clean_args[k] = v[:512]
@@ -218,8 +223,27 @@ def _sanitize_steps_for_storage(steps: List[Dict[str, Any]]) -> List[Dict[str, A
             "action": raw_action,
             "args": clean_args,
         }
-        for opt_key in ("thought", "target_label", "verification", "note", "mark_id"):
-            val = step.get(opt_key)
+        target_label = step.get("target_label") if step.get("target_label") not in (None, "") else raw_args.get("target_label")
+        element_type = (
+            step.get("element_type")
+            or step.get("target_type")
+            or raw_args.get("element_type")
+            or raw_args.get("target_type")
+        )
+        window_title = (
+            step.get("window_title")
+            or raw_args.get("window_title")
+            or step.get("active_window")
+        )
+        semantic_fields = {
+            "thought": step.get("thought"),
+            "target_label": target_label,
+            "element_type": element_type,
+            "window_title": window_title,
+            "verification": step.get("verification"),
+            "note": step.get("note"),
+        }
+        for opt_key, val in semantic_fields.items():
             if val is not None and val != "":
                 entry[opt_key] = val if not isinstance(val, str) else val[:280]
         sanitized.append(entry)
@@ -409,7 +433,10 @@ class UbuntuSkillMemory:
                 action = st.get("action", "?")
                 args = json.dumps(st.get("args") or {}, ensure_ascii=False)
                 label = st.get("target_label") or ""
-                suffix = f" ({label})" if label else ""
+                etype = st.get("element_type") or ""
+                wtitle = st.get("window_title") or ""
+                meta_parts = [p for p in (label, etype, f"in {wtitle}" if wtitle else "") if p]
+                suffix = f" ({' | '.join(meta_parts)})" if meta_parts else ""
                 lines.append(f"{idx}. `{action}` `{args}`{suffix}")
         else:
             lines.append("- _(No steps recorded yet)_")
@@ -462,7 +489,7 @@ class UbuntuSkillMemory:
         fallback_tips: Optional[List[str]] = None,
         post_condition: Optional[Dict[str, Any]] = None,
         source: str = "autonomous",
-        success: bool = True,
+        success: Optional[bool] = True,
         pinned: bool = False,
     ) -> Dict[str, Any]:
         goal_clean = str(goal or "").strip() or "Ubuntu UI workflow"
@@ -492,8 +519,8 @@ class UbuntuSkillMemory:
                 clean_tips = _dedup_strings(existing.get("fallback_tips", []) + clean_tips)
                 steps_to_store = clean_steps if clean_steps else existing.get("steps", [])
                 post_final = post_cond_dict or existing.get("post_condition", {})
-                succ_cnt = int(existing.get("success_count") or 0) + (1 if success else 0)
-                fail_cnt = int(existing.get("fail_count") or 0) + (0 if success else 1)
+                succ_cnt = int(existing.get("success_count") or 0) + (1 if success is True else 0)
+                fail_cnt = int(existing.get("fail_count") or 0) + (1 if success is False else 0)
                 pin_val = 1 if (pinned or existing.get("pinned")) else 0
                 src_final = source or existing.get("source") or "autonomous"
                 md_path = os.path.join(self.skills_vault_dir, f"{slug_clean}.md")
@@ -548,8 +575,8 @@ class UbuntuSkillMemory:
                         json.dumps(post_cond_dict),
                         json.dumps(clean_failures),
                         json.dumps(clean_tips),
-                        1 if success else 0,
-                        0 if success else 1,
+                        1 if success is True else 0,
+                        1 if success is False else 0,
                         source or "autonomous",
                         1 if pinned else 0,
                         md_path,
@@ -635,7 +662,7 @@ class UbuntuSkillMemory:
     def record_attempt(
         self,
         slug: str,
-        success: bool,
+        success: Optional[bool] = True,
         *,
         failure_lessons: Optional[List[str]] = None,
         fallback_tips: Optional[List[str]] = None,
@@ -651,8 +678,8 @@ class UbuntuSkillMemory:
             existing = self._row_to_dict(row)
             merged_failures = _dedup_strings(existing.get("failure_lessons", []) + (failure_lessons or []))
             merged_tips = _dedup_strings(existing.get("fallback_tips", []) + (fallback_tips or []))
-            succ_cnt = int(existing.get("success_count") or 0) + (1 if success else 0)
-            fail_cnt = int(existing.get("fail_count") or 0) + (0 if success else 1)
+            succ_cnt = int(existing.get("success_count") or 0) + (1 if success is True else 0)
+            fail_cnt = int(existing.get("fail_count") or 0) + (1 if success is False else 0)
             now_str = _utc_now_str()
             cur.execute(
                 """
@@ -708,7 +735,7 @@ class UbuntuSkillMemory:
         if target_skill is not None:
             updated = self.record_attempt(
                 target_skill["slug"],
-                success=True,
+                success=None,
                 fallback_tips=[tip_entry],
             )
             if updated is not None:
@@ -720,7 +747,7 @@ class UbuntuSkillMemory:
             slug=slug,
             fallback_tips=[tip_entry],
             source="steering",
-            success=True,
+            success=None,
         )
 
     def record_takeover_lesson(
@@ -754,7 +781,7 @@ class UbuntuSkillMemory:
         if target_skill is not None:
             updated = self.record_attempt(
                 target_skill["slug"],
-                success=True,
+                success=None,
                 fallback_tips=[tip_entry],
             )
             if updated is not None:
@@ -766,7 +793,7 @@ class UbuntuSkillMemory:
             slug=slug,
             fallback_tips=[tip_entry],
             source="takeover",
-            success=True,
+            success=None,
         )
 
     def list_skills(self, query: Optional[str] = None) -> List[Dict[str, Any]]:
