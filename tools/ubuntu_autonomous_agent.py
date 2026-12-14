@@ -130,6 +130,7 @@ class _JobControlState:
     takeover_before_summary: str = ""
     last_obs_summary: str = ""
     consecutive_planner_failures: int = 0
+    cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
 
@@ -598,6 +599,7 @@ class UbuntuAutonomousAgent:
             return {"status": "not_found", "job_id": job_id}
         with st.cond:
             st.cancelled = True
+            st.cancel_event.set()
             st.paused = False
             st.pause_after_step = False
             st.pending_approval = None
@@ -1105,11 +1107,13 @@ class UbuntuAutonomousAgent:
             return self._build_heuristic_plan(goal, step_idx, history, obs)
 
         if self.use_llm_planner:
+            if st is not None and self._is_cancelled(st):
+                return {"action": "wait", "args": {"seconds": 0.0}}
             plan_timeout = 60.0 if not self._planner_warm else 20.0
             vlm_plan = None
             if self.model_mgr and hasattr(self.model_mgr, "plan_ubuntu_vision_step"):
                 try:
-                    candidate_kwargs = {
+                    candidate_kwargs: Dict[str, Any] = {
                         "som_image_b64": obs.get("som_image_b64", ""),
                         "catalog_text": obs.get("catalog_text", ""),
                         "active_window": obs.get("active_window", ""),
@@ -1122,6 +1126,8 @@ class UbuntuAutonomousAgent:
                         "train_mode": bool(train_mode),
                         "timeout": plan_timeout,
                     }
+                    if st is not None:
+                        candidate_kwargs["cancel_event"] = st.cancel_event
                     call_kwargs = _filter_kwargs_for_callable(
                         self.model_mgr.plan_ubuntu_vision_step,
                         candidate_kwargs,
@@ -1129,6 +1135,9 @@ class UbuntuAutonomousAgent:
                     vlm_plan = self.model_mgr.plan_ubuntu_vision_step(goal, **call_kwargs)
                 except Exception:
                     vlm_plan = None
+
+            if st is not None and self._is_cancelled(st):
+                return {"action": "wait", "args": {"seconds": 0.0}}
 
             if isinstance(vlm_plan, dict) and vlm_plan.get("action") in ALLOWED_AUTONOMOUS_ACTIONS:
                 self._planner_warm = True
@@ -1164,7 +1173,14 @@ class UbuntuAutonomousAgent:
             return None, None, ""
         return target.get("center_x"), target.get("center_y"), str(target.get("name") or "")
 
-    def _execute_action(self, action: str, args: Dict[str, Any], obs: Dict[str, Any]) -> Dict[str, Any]:
+    def _execute_action(
+        self,
+        action: str,
+        args: Dict[str, Any],
+        obs: Dict[str, Any],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
         if self.gui is None:
             return {"status": "error", "message": "Remote Ubuntu GUI agent is not connected."}
 
@@ -1319,14 +1335,22 @@ class UbuntuAutonomousAgent:
             keys = params.get("keys") or []
             res = self.gui.hotkey(*keys)
             if res.get("status") != "error" and params.get("follow_text"):
-                time.sleep(0.08)
+                if cancel_event is not None:
+                    if cancel_event.wait(timeout=0.08):
+                        return {"status": "cancelled", "message": "Cancelled during hotkey."}
+                else:
+                    time.sleep(0.08)
                 follow_txt = str(params["follow_text"])
                 if hasattr(self.gui, "paste_unicode_text"):
                     self.gui.paste_unicode_text(follow_txt)
                 else:
                     self.gui.type_text(follow_txt)
                 if params.get("follow_enter"):
-                    time.sleep(0.08)
+                    if cancel_event is not None:
+                        if cancel_event.wait(timeout=0.08):
+                            return {"status": "cancelled", "message": "Cancelled during hotkey."}
+                    else:
+                        time.sleep(0.08)
                     self.gui.press_key("enter")
             return res
 
@@ -1362,7 +1386,11 @@ class UbuntuAutonomousAgent:
             )
             if paste_res.get("status") == "error":
                 return paste_res
-            time.sleep(0.06)
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=0.06):
+                    return {"status": "cancelled", "message": "Cancelled before send_message enter."}
+            else:
+                time.sleep(0.06)
             send_res = self.gui.press_key("enter")
             return {
                 "status": "success" if send_res.get("status") != "error" else "error",
@@ -1383,7 +1411,10 @@ class UbuntuAutonomousAgent:
 
         if act == "wait":
             dur = min(5.0, max(0.05, float(params.get("seconds", 0.5))))
-            time.sleep(dur)
+            if cancel_event is not None:
+                cancel_event.wait(timeout=dur)
+            else:
+                time.sleep(dur)
             return {"status": "success", "waited_sec": dur}
 
         return {"status": "error", "message": f"Unsupported action '{act}'."}
@@ -1409,12 +1440,16 @@ class UbuntuAutonomousAgent:
         except Exception:
             pass
 
+    @staticmethod
+    def _is_cancelled(st: Optional[_JobControlState]) -> bool:
+        return bool(st is not None and (st.cancelled or st.cancel_event.is_set()))
+
     def _wait_while_paused(self, st: _JobControlState) -> bool:
         """Blocks cooperatively while paused or in user takeover. Returns False if cancelled."""
         with st.cond:
-            while (st.paused or st.takeover_active) and not st.cancelled:
+            while (st.paused or st.takeover_active) and not (st.cancelled or st.cancel_event.is_set()):
                 st.cond.wait(timeout=self.wait_poll_sec)
-            return not st.cancelled
+            return not (st.cancelled or st.cancel_event.is_set())
 
     def _wait_for_approval(
         self,
@@ -1441,9 +1476,9 @@ class UbuntuAutonomousAgent:
                 pass
 
         with st.cond:
-            while st.approval_decision is None and not st.cancelled:
+            while st.approval_decision is None and not (st.cancelled or st.cancel_event.is_set()):
                 st.cond.wait(timeout=self.wait_poll_sec)
-            if st.cancelled:
+            if st.cancelled or st.cancel_event.is_set():
                 st.pending_approval = None
                 return "cancelled"
             decision = st.approval_decision or {}
@@ -1525,9 +1560,11 @@ class UbuntuAutonomousAgent:
 
         try:
             for step_num in range(1, bounded_max + 1):
-                if st.cancelled:
+                if self._is_cancelled(st):
                     break
                 if not self._wait_while_paused(st):
+                    break
+                if self._is_cancelled(st):
                     break
 
                 with st.cond:
@@ -1536,12 +1573,20 @@ class UbuntuAutonomousAgent:
                     st.current_step = step_num
                     st.status = JobStatus.RUNNING.value
 
+                # Phase: observe
+                if self._is_cancelled(st):
+                    break
                 obs = self._observe()
+                if self._is_cancelled(st):
+                    break
                 st.last_obs_summary = (
                     f"win={obs.get('active_window') or 'desktop'}; "
                     f"ocr={', '.join((obs.get('ocr_text') or [])[:4])}"
                 )
 
+                # Phase: plan
+                if self._is_cancelled(st):
+                    break
                 plan = self._plan_next_step(
                     clean_goal,
                     step_num,
@@ -1553,8 +1598,14 @@ class UbuntuAutonomousAgent:
                     train_mode=eff_train_mode,
                     st=st,
                 )
+                if self._is_cancelled(st):
+                    break
+
+                # Phase: repair
                 repair_attempted = False
                 plan, repair_attempted = self._maybe_repair_repeated_failure(plan, obs, st)
+                if self._is_cancelled(st):
+                    break
 
                 act = str(plan.get("action") or "done").strip().lower()
                 args = plan.get("args") if isinstance(plan.get("args"), dict) else {}
@@ -1719,7 +1770,9 @@ class UbuntuAutonomousAgent:
                         self._last_run_result = copy.deepcopy(out)
                     return out
 
-                # Risk classification & Green/Amber/Red gating (F20, label-aware)
+                # Phase: approval (Risk classification & Green/Amber/Red gating)
+                if self._is_cancelled(st):
+                    break
                 risk = self.classify_action_risk(
                     act,
                     args,
@@ -1754,7 +1807,7 @@ class UbuntuAutonomousAgent:
                             "unattended": st.unattended,
                         }
                         outcome = self._wait_for_approval(st, approval_req, on_approval_callback=on_approval_callback)
-                        if outcome == "cancelled":
+                        if outcome == "cancelled" or self._is_cancelled(st):
                             break
                         if outcome == "rejected":
                             step_rec = {
@@ -1791,12 +1844,20 @@ class UbuntuAutonomousAgent:
                                 break
                             continue
 
-                # Execute action on Ubuntu Hands
-                res = self._execute_action(act, args, obs)
+                # Phase: execute
+                if self._is_cancelled(st):
+                    break
+                res = self._execute_action(act, args, obs, cancel_event=st.cancel_event)
+                if self._is_cancelled(st):
+                    break
                 ok = res.get("status") != "error"
 
-                # Post-action perceptual verification & trial-and-error reflexion
+                # Phase: verify (Post-action perceptual verification & trial-and-error reflexion)
+                if self._is_cancelled(st):
+                    break
                 after_obs = self._capture_post_action_state(obs)
+                if self._is_cancelled(st):
+                    break
                 diff = after_obs.get("diff") or {}
                 screen_changed = bool(diff.get("changed"))
                 dhash_distance = int(diff.get("dhash_distance") or 0)
@@ -1903,7 +1964,7 @@ class UbuntuAutonomousAgent:
                         pass
 
                 # Cooperative Pause-After-Current-Step boundary!
-                if st.pause_after_step and not st.cancelled:
+                if st.pause_after_step and not self._is_cancelled(st):
                     with st.cond:
                         st.pause_after_step = False
                         st.paused = True
@@ -1923,7 +1984,7 @@ class UbuntuAutonomousAgent:
                     self._write_audit({"event": "paused_after_step", "job_id": jid, "step": step_num})
                     if not self._wait_while_paused(st):
                         break
-                elif consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES and not st.cancelled:
+                elif consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES and not self._is_cancelled(st):
                     with st.cond:
                         st.paused = True
                         st.status = JobStatus.PAUSED.value
@@ -1932,7 +1993,7 @@ class UbuntuAutonomousAgent:
                     if not self._wait_while_paused(st):
                         break
                     consecutive_failures = 0
-                elif consecutive_no_change >= self.MAX_CONSECUTIVE_NO_CHANGE and not st.cancelled:
+                elif consecutive_no_change >= self.MAX_CONSECUTIVE_NO_CHANGE and not self._is_cancelled(st):
                     with st.cond:
                         st.paused = True
                         st.status = JobStatus.PAUSED.value
@@ -1947,10 +2008,11 @@ class UbuntuAutonomousAgent:
                 else:
                     self._sync_task_client(st)
 
-                if self.step_delay_sec > 0 and not st.cancelled:
-                    time.sleep(self.step_delay_sec)
+                if self.step_delay_sec > 0 and not self._is_cancelled(st):
+                    if st.cancel_event.wait(timeout=self.step_delay_sec):
+                        break
 
-            if st.cancelled:
+            if self._is_cancelled(st):
                 st.status = JobStatus.CANCELLED.value
                 st.summary = st.summary or "Task cancelled."
                 self._sync_task_client(st)
