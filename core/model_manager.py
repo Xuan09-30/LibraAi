@@ -4,9 +4,20 @@ import re
 import json
 import time
 import base64
+import logging
 import requests
 from typing import Dict, Any, List, Optional
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_NUM_CTX = 8192
+MODEL_NUM_CTX: Dict[str, int] = {
+    "qwen3:8b": 8192,
+    "qwen3:14b": 8192,
+    "qwen2.5vl:7b": 8192,
+    "qwen3:1.7b": 2048,
+}
 
 MODEL_PROFILES = {
     "fast_chat": {
@@ -44,8 +55,14 @@ MODEL_PROFILES = {
 class ModelManager:
     """
     Dynamic VRAM Swapper & Multi-Model Orchestrator for 16GB VRAM configurations.
-    Enforces active eviction (keep_alive: 0) to prevent OOM errors when switching
-    between fast_chat (8B), heavy_research (14B), and vision (7B).
+    Allows `fast_chat` (qwen3:8b) and `vision` (qwen2.5vl:7b) to remain co-resident
+    in VRAM while actively evicting (`keep_alive: 0`) only when switching to
+    `heavy_research` (14B) or `game_mode` (1.7B CPU-only).
+
+    Recommended Ollama server environment settings (see `docs/OLLAMA_VRAM_TUNING.md`):
+    - OLLAMA_MAX_LOADED_MODELS=3
+    - OLLAMA_FLASH_ATTENTION=1
+    - OLLAMA_KV_CACHE_TYPE=q8_0
     """
 
     def __init__(self, ollama_host: str = "http://localhost:11434"):
@@ -53,10 +70,36 @@ class ModelManager:
         self.current_loaded_model = "qwen3:8b"
         self.game_mode_active = False
         self.eviction_history: List[Dict[str, Any]] = []
+        self._tags_cache_ttl_sec: float = 30.0
+        self._available_models_fetched_at: float = time.monotonic()
+        self._ps_check_interval_sec: float = 60.0
+        self._last_ps_check_ts: float = 0.0
         self.available_models = self._fetch_available_models()
+        startup_note = (
+            "[ModelManager] Co-residency enabled for fast_chat + vision. "
+            "Recommended Ollama env: OLLAMA_MAX_LOADED_MODELS=3 "
+            "(optional: OLLAMA_FLASH_ATTENTION=1, OLLAMA_KV_CACHE_TYPE=q8_0). "
+            "See docs/OLLAMA_VRAM_TUNING.md."
+        )
+        logger.info(startup_note)
+
+    @staticmethod
+    def get_model_num_ctx(model_name: str) -> int:
+        """Returns a consistent `num_ctx` per model so Ollama does not reload on context drift."""
+        clean = (model_name or "").lower().strip()
+        if clean in MODEL_NUM_CTX:
+            return MODEL_NUM_CTX[clean]
+        if clean.endswith(":latest"):
+            stripped = clean[:-7]
+            if stripped in MODEL_NUM_CTX:
+                return MODEL_NUM_CTX[stripped]
+        if clean.startswith("qwen3:1.7b"):
+            return 2048
+        return DEFAULT_NUM_CTX
 
     def _fetch_available_models(self) -> List[str]:
         """Queries local Ollama tags to check which models are pulled."""
+        self._available_models_fetched_at = time.monotonic()
         try:
             resp = requests.get(f"{self.ollama_host}/api/tags", timeout=2.5)
             if resp.status_code == 200:
@@ -74,7 +117,13 @@ class ModelManager:
         return ["qwen3:8b", "nomic-embed-text"]
 
     def is_model_available(self, model_name: str) -> bool:
-        """Checks if a given model is available locally in Ollama."""
+        """Checks if a given model is available locally in Ollama (cached for 30s)."""
+        now = time.monotonic()
+        fetched_at = getattr(self, "_available_models_fetched_at", 0.0)
+        ttl = getattr(self, "_tags_cache_ttl_sec", 30.0)
+        if (now - fetched_at) >= ttl:
+            self.available_models = self._fetch_available_models()
+            self._available_models_fetched_at = now
         if not self.available_models:
             return model_name == "qwen3:8b"
         target_clean = model_name.lower().strip()
@@ -113,11 +162,72 @@ class ModelManager:
             print(f"[ModelManager Eviction Warning]: {e}")
             return False
 
+    def check_gpu_residency(self, force: bool = False) -> List[Dict[str, Any]]:
+        """
+        Queries Ollama `/api/ps` to verify loaded models are 100% resident in GPU VRAM.
+        Non-fatal and throttled (max once per 60s unless `force=True`). Automatically
+        skipped during test runs (`LIBRA_TEST_MODE=1` or `PYTEST_CURRENT_TEST`) unless `force=True`.
+        """
+        if not force:
+            if os.environ.get("LIBRA_TEST_MODE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+                return []
+            now = time.monotonic()
+            last_ts = getattr(self, "_last_ps_check_ts", 0.0)
+            interval = getattr(self, "_ps_check_interval_sec", 60.0)
+            if last_ts > 0.0 and (now - last_ts) < interval:
+                return []
+            self._last_ps_check_ts = now
+        else:
+            self._last_ps_check_ts = time.monotonic()
+
+        results: List[Dict[str, Any]] = []
+        try:
+            resp = requests.get(f"{self.ollama_host}/api/ps", timeout=1.5)
+            if resp.status_code != 200:
+                return results
+            models = resp.json().get("models", []) or []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get("name") or m.get("model") or "unknown")
+                try:
+                    size = int(m.get("size") or 0)
+                except (TypeError, ValueError):
+                    size = 0
+                try:
+                    size_vram = int(m.get("size_vram") or 0)
+                except (TypeError, ValueError):
+                    size_vram = 0
+
+                gpu_pct = round((size_vram / size) * 100.0, 1) if size > 0 else 100.0
+                fully_on_gpu = size == 0 or size_vram >= size
+                results.append(
+                    {
+                        "name": name,
+                        "size": size,
+                        "size_vram": size_vram,
+                        "gpu_percent": gpu_pct,
+                        "fully_on_gpu": fully_on_gpu,
+                    }
+                )
+                if size > 0 and size_vram < size:
+                    warn_msg = (
+                        f"[ModelManager GPU Warning] Model '{name}' is only {gpu_pct:.1f}% on GPU "
+                        f"({size_vram}/{size} bytes in VRAM) — partial CPU offload detected. "
+                        "Set OLLAMA_MAX_LOADED_MODELS=3, OLLAMA_FLASH_ATTENTION=1, and "
+                        "OLLAMA_KV_CACHE_TYPE=q8_0 (see docs/OLLAMA_VRAM_TUNING.md)."
+                    )
+                    logger.warning(warn_msg)
+        except Exception as e:
+            logger.debug(f"[ModelManager GPU Residency Check Skipped]: {e}")
+        return results
+
     def acquire_model(self, profile_key: str, dry_run: bool = False) -> Dict[str, Any]:
         """
-        Swaps VRAM to the requested model profile.
-        If a heavy model is requested and a different model is currently loaded,
-        evicts the loaded model first to prevent 16GB VRAM overflow.
+        Acquires the requested model profile.
+        Allows `fast_chat` and `vision` to stay co-resident without evicting each other;
+        evicts the previously loaded model only for `heavy_research` or `game_mode` when
+        switching to a different model.
         Falls back gracefully to qwen3:8b if the target model is not pulled.
         """
         spec = dict(MODEL_PROFILES.get(profile_key, MODEL_PROFILES["fast_chat"]))
@@ -137,29 +247,35 @@ class ModelManager:
             spec["active_model"] = desired_model
             target_model = desired_model
 
-        # Prevent VRAM overflow: Evict prior loaded model when switching models or to heavy/specialized profiles
+        spec["num_ctx"] = self.get_model_num_ctx(target_model)
+
+        # Keep fast_chat and vision co-resident; evict only for heavy_research or game_mode
         should_evict = (
-            (self.current_loaded_model and self.current_loaded_model != desired_model)
-            or (profile_key in ["heavy_research", "vision", "game_mode"] and self.current_loaded_model)
+            profile_key in ("heavy_research", "game_mode")
+            and bool(self.current_loaded_model)
+            and self.current_loaded_model != target_model
         )
-        if should_evict and self.current_loaded_model:
+        if should_evict:
             self.evict_model(self.current_loaded_model, dry_run=dry_run)
 
         self.current_loaded_model = target_model
+        if not dry_run:
+            self.check_gpu_residency()
         return spec
 
     def set_game_mode(self, enabled: bool, dry_run: bool = False) -> Dict[str, Any]:
         """
         Toggles Game Mode:
-        When enabled: Evicts heavy models and locks active profile to lightweight 1.5B (or fallback).
+        When enabled: Evicts heavy/vision GPU models and locks active profile to lightweight 1.7B (or fallback).
         When disabled: Restores 8B fast_chat profile with 30m keep-alive.
         """
         self.game_mode_active = enabled
 
         if enabled:
             # Free VRAM for the game
-            if self.current_loaded_model and self.current_loaded_model in ["qwen3:8b", "qwen3:14b"]:
+            if self.current_loaded_model and self.current_loaded_model in ["qwen3:8b", "qwen3:14b", "qwen2.5vl:7b"]:
                 self.evict_model(self.current_loaded_model, dry_run=dry_run)
+                self.current_loaded_model = ""
 
             spec = self.acquire_model("game_mode", dry_run=dry_run)
             return {
@@ -366,7 +482,11 @@ class ModelManager:
             ],
             "stream": False,
             "keep_alive": "2m",
-            "options": {"temperature": 0.1, "num_predict": 120}
+            "options": {
+                "temperature": 0.1,
+                "num_predict": 120,
+                "num_ctx": self.get_model_num_ctx(active_vision_model),
+            }
         }
 
         try:
@@ -471,7 +591,11 @@ class ModelManager:
                     "format": "json",
                     "stream": False,
                     "keep_alive": "2m",
-                    "options": {"temperature": 0.0, "num_predict": 60}
+                    "options": {
+                        "temperature": 0.0,
+                        "num_predict": 60,
+                        "num_ctx": self.get_model_num_ctx(active_vision_model),
+                    }
                 }
 
                 resp = requests.post(f"{self.ollama_host}/api/chat", json=payload, timeout=30)
@@ -629,7 +753,11 @@ class ModelManager:
                     "format": "json",
                     "stream": False,
                     "keep_alive": keep_alive,
-                    "options": {"temperature": 0.1, "num_predict": 260},
+                    "options": {
+                        "temperature": 0.1,
+                        "num_predict": 260,
+                        "num_ctx": self.get_model_num_ctx(active_model),
+                    },
                 },
                 timeout=float(timeout),
             )
