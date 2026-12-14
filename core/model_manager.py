@@ -521,13 +521,14 @@ class ModelManager:
         self,
         prompt: str,
         mark_dict: Dict[int, Dict[str, Any]],
-        som_image_path: Optional[str] = None,
+        som_image_path: Optional[Any] = None,
         dry_run: bool = False,
         allow_positional_fallback: bool = True,
     ) -> Dict[str, Any]:
         """
         Locates the mark ID matching the user's intent using Set-of-Mark visual reasoning
         with qwen2.5vl:7b, backed by lexical element matching fallback.
+        Accepts either a file path (`str` / `os.PathLike`) or an in-memory PIL `Image` for `som_image_path`.
         Ensures strict 2m keep_alive to release VRAM immediately after inference.
         """
         if not mark_dict:
@@ -566,10 +567,25 @@ class ModelManager:
             }
 
         # 2. VLM Set-of-Mark Visual Grounding with qwen2.5vl:7b
-        if som_image_path and os.path.exists(som_image_path):
+        b64_img: Optional[str] = None
+        if som_image_path is not None:
+            if isinstance(som_image_path, (str, bytes, os.PathLike)):
+                if os.path.exists(som_image_path):
+                    try:
+                        with open(som_image_path, "rb") as f:
+                            b64_img = base64.b64encode(f.read()).decode("utf-8")
+                    except Exception as e:
+                        print(f"[ModelManager locate_ui_mark VLM Error]: {e}")
+            elif hasattr(som_image_path, "save") and hasattr(som_image_path, "convert"):
+                try:
+                    buf = io.BytesIO()
+                    som_image_path.convert("RGB").save(buf, format="PNG")
+                    b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
+                except Exception as e:
+                    print(f"[ModelManager locate_ui_mark VLM Error]: {e}")
+
+        if b64_img:
             try:
-                with open(som_image_path, "rb") as f:
-                    b64_img = base64.b64encode(f.read()).decode("utf-8")
 
                 vision_spec = self.acquire_model("vision", dry_run=False)
                 active_vision_model = vision_spec.get("active_model", "qwen2.5vl:7b")

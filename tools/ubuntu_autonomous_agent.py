@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.remote_task_client import JobStatus
-from core.spatial import compute_screen_diff
+from core.spatial import SpatialGroundingEngine, compute_screen_diff
 from tools.computer_use_agent import AutonomousComputerUseAgent
 
 
@@ -719,55 +719,88 @@ class UbuntuAutonomousAgent:
 
         return None
 
-    def _observe(self) -> Dict[str, Any]:
+    def _observe(
+        self,
+        *,
+        screenshot: Any = None,
+        active_window: Optional[str] = None,
+        windows: Optional[List[Dict[str, Any]]] = None,
+        skip_capture: bool = False,
+    ) -> Dict[str, Any]:
         """Captures current Ubuntu desktop state (windows, active title, screenshot, SoM catalog & OCR)."""
         active_title = ""
-        windows: List[Dict[str, Any]] = []
-        screenshot = None
+        win_list: List[Dict[str, Any]] = []
         ocr_items: List[str] = []
         mark_dict: Dict[int, Dict[str, Any]] = {}
         catalog_text = ""
         som_image_b64 = ""
         screen_dhash = ""
+        capture_ms = 0.0
+        ocr_ms = 0.0
+        som_ms = 0.0
 
-        if self.gui:
-            if hasattr(self.gui, "get_active_window_title"):
-                try:
-                    active_title = self.sanitize_screen_text(self.gui.get_active_window_title() or "")
-                except Exception:
-                    pass
-            if hasattr(self.gui, "list_windows"):
-                try:
-                    raw_wins = self.gui.list_windows() or []
-                    for w in raw_wins[:20]:
-                        windows.append({
-                            "title": self.sanitize_screen_text(w.get("title", "")),
-                            "wm_class": self.sanitize_screen_text(w.get("wm_class", "")),
-                            "active": bool(w.get("active", False)),
-                        })
-                except Exception:
-                    pass
-            if hasattr(self.gui, "capture_screenshot"):
-                try:
-                    screenshot = self.gui.capture_screenshot()
-                except Exception:
-                    pass
+        if active_window is not None:
+            active_title = self.sanitize_screen_text(active_window)
+        elif self.gui and hasattr(self.gui, "get_active_window_title"):
+            try:
+                active_title = self.sanitize_screen_text(self.gui.get_active_window_title() or "")
+            except Exception:
+                pass
+
+        if windows is not None:
+            for w in windows[:20]:
+                if isinstance(w, dict):
+                    win_list.append({
+                        "title": self.sanitize_screen_text(w.get("title", "")),
+                        "wm_class": self.sanitize_screen_text(w.get("wm_class", "")),
+                        "active": bool(w.get("active", False)),
+                    })
+        elif self.gui and hasattr(self.gui, "list_windows"):
+            try:
+                raw_wins = self.gui.list_windows() or []
+                for w in raw_wins[:20]:
+                    win_list.append({
+                        "title": self.sanitize_screen_text(w.get("title", "")),
+                        "wm_class": self.sanitize_screen_text(w.get("wm_class", "")),
+                        "active": bool(w.get("active", False)),
+                    })
+            except Exception:
+                pass
+
+        if screenshot is None and not skip_capture and self.gui and hasattr(self.gui, "capture_screenshot"):
+            t_cap0 = time.perf_counter()
+            try:
+                screenshot = self.gui.capture_screenshot()
+            except Exception:
+                screenshot = None
+            capture_ms = round((time.perf_counter() - t_cap0) * 1000.0, 2)
 
         if screenshot is not None:
             try:
-                screen_dhash = str(compute_screen_diff(screenshot, screenshot).get("dhash_before") or "")
+                if self.spatial and hasattr(self.spatial, "compute_frame_dhash"):
+                    screen_dhash = str(self.spatial.compute_frame_dhash(screenshot) or "")
+                else:
+                    screen_dhash = str(SpatialGroundingEngine._compute_dhash_str(screenshot) or "")
             except Exception:
                 screen_dhash = ""
 
         if self.spatial and screenshot is not None:
             used_annotated = False
             if hasattr(self.spatial, "annotate_remote_screen"):
+                t_sp0 = time.perf_counter()
                 try:
                     ann = self.spatial.annotate_remote_screen(screenshot)
+                    sp_elapsed = round((time.perf_counter() - t_sp0) * 1000.0, 2)
                     if isinstance(ann, dict):
                         mark_dict = dict(ann.get("mark_dict") or {})
                         som_image_b64 = str(ann.get("image_b64") or "")
                         catalog_text = str(ann.get("catalog_text") or "")
+                        if isinstance(ann.get("ocr_ms"), (int, float)):
+                            ocr_ms = round(float(ann["ocr_ms"]), 2)
+                        else:
+                            ocr_ms = sp_elapsed
+                        if isinstance(ann.get("som_ms"), (int, float)):
+                            som_ms = round(float(ann["som_ms"]), 2)
                         for row in (ann.get("ocr_items") or [])[:35]:
                             txt = self.sanitize_screen_text(row.get("text", "")) if isinstance(row, dict) else self.sanitize_screen_text(str(row))
                             if txt:
@@ -777,9 +810,13 @@ class UbuntuAutonomousAgent:
                     pass
 
             if not used_annotated:
+                raw_ocr_rows: List[Dict[str, Any]] = []
                 try:
                     if hasattr(self.spatial, "extract_screen_text_ocr"):
-                        for row in (self.spatial.extract_screen_text_ocr(screenshot) or [])[:35]:
+                        t_ocr0 = time.perf_counter()
+                        raw_ocr_rows = self.spatial.extract_screen_text_ocr(screenshot) or []
+                        ocr_ms = round((time.perf_counter() - t_ocr0) * 1000.0, 2)
+                        for row in raw_ocr_rows[:35]:
                             txt = self.sanitize_screen_text(row.get("text", ""))
                             if txt:
                                 ocr_items.append(txt)
@@ -787,7 +824,13 @@ class UbuntuAutonomousAgent:
                     pass
                 try:
                     if hasattr(self.spatial, "capture_and_annotate"):
-                        _, mark_dict = self.spatial.capture_and_annotate(mode="som", screenshot_img=screenshot)
+                        t_som0 = time.perf_counter()
+                        ca_kw = _filter_kwargs_for_callable(
+                            self.spatial.capture_and_annotate,
+                            {"mode": "som", "screenshot_img": screenshot, "ocr_items": raw_ocr_rows},
+                        )
+                        _, mark_dict = self.spatial.capture_and_annotate(**ca_kw)
+                        som_ms = round((time.perf_counter() - t_som0) * 1000.0, 2)
                 except Exception:
                     pass
 
@@ -799,14 +842,69 @@ class UbuntuAutonomousAgent:
 
         return {
             "active_window": active_title,
-            "windows": windows,
+            "windows": win_list,
             "screenshot": screenshot,
             "ocr_text": ocr_items,
             "marks": mark_dict,
             "catalog_text": catalog_text,
             "som_image_b64": som_image_b64,
             "screen_dhash": screen_dhash,
+            "obs_timing": {
+                "capture": capture_ms,
+                "ocr": ocr_ms,
+                "som": som_ms,
+            },
         }
+
+    def _capture_settled(
+        self,
+        timeout: float = 1.5,
+        interval: float = 0.25,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[Any]:
+        """
+        Polls `capture_screenshot()` every `interval` up to `timeout` until consecutive frames
+        settle (`compute_screen_diff(prev, curr)["change_ratio"] < 0.002`).
+        Returns `None` immediately without sleeping if the initial capture returns `None`.
+        """
+        if not self.gui or not hasattr(self.gui, "capture_screenshot"):
+            return None
+        try:
+            prev = self.gui.capture_screenshot()
+        except Exception:
+            return None
+        if prev is None:
+            return None
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        poll_interval = max(0.01, float(interval))
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return prev
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_for = min(poll_interval, remaining)
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=wait_for):
+                    return prev
+            else:
+                time.sleep(wait_for)
+            try:
+                curr = self.gui.capture_screenshot()
+            except Exception:
+                return prev
+            if curr is None:
+                return prev
+            try:
+                diff = compute_screen_diff(prev, curr)
+                if float(diff.get("change_ratio", 1.0)) < 0.002:
+                    return curr
+            except Exception:
+                return curr
+            prev = curr
+        return prev
 
     def _capture_post_action_state(self, before_obs: Dict[str, Any]) -> Dict[str, Any]:
         """Captures post-action frame, active window, OCR snapshot, and perceptual screen diff."""
@@ -926,16 +1024,22 @@ class UbuntuAutonomousAgent:
 
         marks = obs.get("marks") if isinstance(obs.get("marks"), dict) else {}
 
+        def _with_plan_meta(repaired: Dict[str, Any]) -> Dict[str, Any]:
+            for meta_k in ("load_duration_ms", "total_duration_ms", "model_used"):
+                if meta_k in plan:
+                    repaired[meta_k] = plan[meta_k]
+            return repaired
+
         # 1. If a foreign modal/popup took window focus vs previous verified step, try dismissing with Ctrl+W/Esc
         prev_wins = [h.get("active_window") for h in st.steps if h.get("status") == "success" and h.get("active_window")]
         cur_win = str(obs.get("active_window") or "").strip()
         if prev_wins and cur_win and cur_win != prev_wins[-1] and any(k in cur_win.lower() for k in ("popup", "untitled", "ad", "sign in", "consent")):
             return (
-                {
+                _with_plan_meta({
                     "thought": f"Closing unexpected popup window '{cur_win}' after repeated failure.",
                     "action": "hotkey",
                     "args": {"keys": ["ctrl", "w"]},
-                },
+                }),
                 True,
             )
 
@@ -962,11 +1066,11 @@ class UbuntuAutonomousAgent:
             if best_alt is not None:
                 _, alt_id, alt_data = best_alt
                 return (
-                    {
+                    _with_plan_meta({
                         "thought": f"Retrying alternate SoM element [{alt_id}] '{alt_data.get('name', '')}' after '{target_label}' had no screen change.",
                         "action": "click_mark",
                         "args": {"mark_id": alt_id},
-                    },
+                    }),
                     True,
                 )
 
@@ -984,21 +1088,21 @@ class UbuntuAutonomousAgent:
             offset_key = f"xy:{(cx + 18) // 12},{(cy + 8) // 12}"
             if not any(fa.get("screen_dhash") == dhash and fa.get("target_key") == offset_key for fa in st.failed_attempts):
                 return (
-                    {
+                    _with_plan_meta({
                         "thought": f"Trying slight cursor offset ({cx + 18}, {cy + 8}) after no change at ({cx}, {cy}).",
                         "action": "click",
                         "args": {"x": cx + 18, "y": cy + 8, "move_duration": 0.25, "hover_delay": 0.1},
-                    },
+                    }),
                     True,
                 )
 
         # 4. Last automatic repair: scroll to reveal elements cleanly
         return (
-            {
+            _with_plan_meta({
                 "thought": "Scrolling slightly to bring interactive UI targets into view after repeated misses.",
                 "action": "scroll",
                 "args": {"clicks": -3},
-            },
+            }),
             True,
         )
 
@@ -1557,11 +1661,14 @@ class UbuntuAutonomousAgent:
         consecutive_failures = 0
         consecutive_no_change = 0
         final_summary = ""
+        current_obs: Optional[Dict[str, Any]] = None
 
         try:
             for step_num in range(1, bounded_max + 1):
                 if self._is_cancelled(st):
                     break
+                if st.paused or st.takeover_active:
+                    current_obs = None
                 if not self._wait_while_paused(st):
                     break
                 if self._is_cancelled(st):
@@ -1573,10 +1680,13 @@ class UbuntuAutonomousAgent:
                     st.current_step = step_num
                     st.status = JobStatus.RUNNING.value
 
-                # Phase: observe
+                # Phase: observe (reuse post-action observation from previous step when available)
                 if self._is_cancelled(st):
                     break
-                obs = self._observe()
+                if current_obs is None:
+                    obs = self._observe()
+                else:
+                    obs = current_obs
                 if self._is_cancelled(st):
                     break
                 st.last_obs_summary = (
@@ -1652,6 +1762,9 @@ class UbuntuAutonomousAgent:
                         if not self._wait_while_paused(st):
                             break
                         consecutive_failures = 0
+                        current_obs = None
+                    else:
+                        current_obs = obs
                     continue
 
                 if act == "needs_help":
@@ -1697,6 +1810,7 @@ class UbuntuAutonomousAgent:
                             pass
                     if not self._wait_while_paused(st):
                         break
+                    current_obs = None
                     continue
 
                 if act == "done":
@@ -1842,6 +1956,7 @@ class UbuntuAutonomousAgent:
                                     pass
                             if not self._wait_while_paused(st):
                                 break
+                            current_obs = None
                             continue
 
                 # Phase: execute
@@ -1852,13 +1967,44 @@ class UbuntuAutonomousAgent:
                     break
                 ok = res.get("status") != "error"
 
+                # Phase: settle + post-action observation (captured once, reused on next iteration)
+                if self._is_cancelled(st):
+                    break
+                if act == "wait":
+                    after_img = None
+                    if self.gui and hasattr(self.gui, "capture_screenshot"):
+                        try:
+                            after_img = self.gui.capture_screenshot()
+                        except Exception:
+                            after_img = None
+                    after_obs = self._observe(screenshot=after_img, skip_capture=(after_img is None))
+                else:
+                    after_img = self._capture_settled(
+                        timeout=1.5,
+                        interval=0.25,
+                        cancel_event=st.cancel_event,
+                    )
+                    if self._is_cancelled(st):
+                        break
+                    after_obs = self._observe(screenshot=after_img, skip_capture=(after_img is None))
+                if self._is_cancelled(st):
+                    break
+
                 # Phase: verify (Post-action perceptual verification & trial-and-error reflexion)
-                if self._is_cancelled(st):
-                    break
-                after_obs = self._capture_post_action_state(obs)
-                if self._is_cancelled(st):
-                    break
-                diff = after_obs.get("diff") or {}
+                diff: Dict[str, Any] = {
+                    "changed": False,
+                    "score": 0.0,
+                    "change_ratio": 0.0,
+                    "mean_abs_diff": 0.0,
+                    "max_tile_diff": 0.0,
+                    "dhash_distance": 0,
+                    "identical_frames": True,
+                }
+                if obs.get("screenshot") is not None and after_obs.get("screenshot") is not None:
+                    try:
+                        diff = compute_screen_diff(obs.get("screenshot"), after_obs.get("screenshot"))
+                    except Exception:
+                        pass
                 screen_changed = bool(diff.get("changed"))
                 dhash_distance = int(diff.get("dhash_distance") or 0)
                 change_ratio = float(diff.get("change_ratio") or 0.0)
@@ -1963,6 +2109,8 @@ class UbuntuAutonomousAgent:
                     except Exception:
                         pass
 
+                current_obs = after_obs
+
                 # Cooperative Pause-After-Current-Step boundary!
                 if st.pause_after_step and not self._is_cancelled(st):
                     with st.cond:
@@ -1984,6 +2132,7 @@ class UbuntuAutonomousAgent:
                     self._write_audit({"event": "paused_after_step", "job_id": jid, "step": step_num})
                     if not self._wait_while_paused(st):
                         break
+                    current_obs = None
                 elif consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES and not self._is_cancelled(st):
                     with st.cond:
                         st.paused = True
@@ -1993,6 +2142,7 @@ class UbuntuAutonomousAgent:
                     if not self._wait_while_paused(st):
                         break
                     consecutive_failures = 0
+                    current_obs = None
                 elif consecutive_no_change >= self.MAX_CONSECUTIVE_NO_CHANGE and not self._is_cancelled(st):
                     with st.cond:
                         st.paused = True
@@ -2005,6 +2155,7 @@ class UbuntuAutonomousAgent:
                     if not self._wait_while_paused(st):
                         break
                     consecutive_no_change = 0
+                    current_obs = None
                 else:
                     self._sync_task_client(st)
 
