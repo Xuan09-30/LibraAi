@@ -912,7 +912,10 @@ class UbuntuLiveView(QWidget):
 
     def _style_status_badge(self, status: Dict[str, Any]):
         p = get_palette(self.theme)
-        if status.get("online"):
+        if status.get("online") and status.get("outdated"):
+            fg, bg = p["warn"], p["warn_soft"]
+            text = "● Outdated · Update Node"
+        elif status.get("online"):
             fg, bg = p["ok"], p["ok_soft"]
             text = f"● Online · {status.get('label') or 'Ubuntu'}"
         elif status.get("configured"):
@@ -1000,7 +1003,10 @@ class UbuntuLiveView(QWidget):
     def _on_test_connection_result(self, res: Dict[str, Any]):
         self.test_conn_btn.setEnabled(True)
         self.test_conn_btn.setText("Test Connection")
-        if res.get("ok"):
+        if res.get("ok") and res.get("outdated"):
+            warn = str(res.get("version_warning") or res.get("message") or "Ubuntu executor is outdated.")
+            self._show_setup_feedback(warn, False)
+        elif res.get("ok"):
             caps = res.get("capabilities") or {}
             cap_hint = " · Offload ready" if caps.get("task_offload_ready") else ""
             self._show_setup_feedback(f"{res.get('message', 'Connection verified.')}{cap_hint}", True)
@@ -1070,6 +1076,18 @@ class UbuntuLiveView(QWidget):
             self._offline_strikes = 0
             was_live = self.stage_stack.currentIndex() == self.PAGE_LIVE
             self.stage_stack.setCurrentIndex(self.PAGE_LIVE)
+            if status.get("outdated"):
+                warn_msg = str(
+                    status.get("version_warning")
+                    or status.get("status_copy")
+                    or "Ubuntu executor is outdated. Copy remote_node/executor_server.py to the node and restart it."
+                )
+                self.status_badge.setToolTip(warn_msg)
+                self.sys_info_label.setToolTip(warn_msg)
+                self.snapshot_meta_label.setText(warn_msg)
+            else:
+                self.status_badge.setToolTip("")
+                self.sys_info_label.setToolTip("")
             if not was_live:
                 self._load_novnc_if_needed(force=False)
                 if self._display_mode == "snapshot":

@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 try:
@@ -58,6 +58,19 @@ except ImportError:
     PSUTIL_AVAILABLE = False
 
 _SERVER_START_TIME = time.monotonic()
+
+EXECUTOR_PROTOCOL_VERSION = 2
+EXECUTOR_BUILD_ID = "2026-12-14-v2.1"
+
+
+class AppNotFoundError(RuntimeError):
+    """Raised when a requested application binary cannot be resolved on the node."""
+
+    def __init__(self, app: str, tried: Optional[List[str]] = None, message: Optional[str] = None):
+        self.app = str(app or "")
+        self.tried = list(tried or [])
+        tried_txt = ", ".join(self.tried) if self.tried else self.app
+        super().__init__(message or f"Application '{self.app}' not found (tried: {tried_txt}).")
 
 
 PLACEHOLDER_TOKENS = frozenset({
@@ -264,6 +277,7 @@ class AppLaunchRequest(BaseModel):
     args: List[str] = Field(default_factory=list)
     url: Optional[str] = Field(None, max_length=2048)
     focus_if_running: bool = Field(True)
+    dry_run: bool = Field(False)
 
     @field_validator("url")
     @classmethod
@@ -923,8 +937,12 @@ class ExecutorBackend:
         "spotify": ["spotify"],
         "vscode": ["code"],
         "code": ["code"],
-        "terminal": ["xfce4-terminal", "gnome-terminal", "konsole", "xterm"],
+        "terminal": ["xfce4-terminal", "x-terminal-emulator", "gnome-terminal", "konsole", "xterm"],
         "files": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+        "file manager": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+        "file system": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+        "text editor": ["mousepad", "gedit", "xed", "kate", "nano"],
+        "editor": ["mousepad", "gedit", "xed", "code"],
     }
 
     _WEB_APP_FALLBACK_URLS: Dict[str, str] = {
@@ -1033,12 +1051,14 @@ class ExecutorBackend:
         args: Optional[List[str]] = None,
         url: Optional[str] = None,
         focus_if_running: bool = True,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Launches or focuses any installed Linux GUI application or web app cleanly (no shell=True)."""
         clean = str(app or "").strip()
         if not clean or any(ch in clean for ch in (";", "|", "&", "`", "$", "\n", "\r")):
             raise ValueError(f"Unsafe or empty application name: {app!r}")
         low = clean.lower()
+        tried: List[str] = []
 
         # 1. Focus existing window if already running
         if focus_if_running:
@@ -1046,6 +1066,19 @@ class ExecutorBackend:
                 w_title = str(win.get("title") or "")
                 w_cls = str(win.get("wm_class") or "")
                 if low in w_title.lower() or low in w_cls.lower():
+                    cmd_desc = [w_title or clean]
+                    if dry_run:
+                        return {
+                            "status": "success",
+                            "dry_run": True,
+                            "already_running": True,
+                            "pid": win.get("pid", 0),
+                            "app": clean,
+                            "command": cmd_desc,
+                            "window_title": w_title,
+                            "navigated_url": url or "",
+                            "method": "focus",
+                        }
                     self.focus_window(w_title or clean)
                     nav_info: Dict[str, Any] = {}
                     if url and low in ("chrome", "chromium", "google-chrome", "browser"):
@@ -1058,6 +1091,7 @@ class ExecutorBackend:
                         "already_running": True,
                         "pid": win.get("pid", 0),
                         "app": clean,
+                        "command": cmd_desc,
                         "window_title": w_title,
                         "navigated_url": url or "",
                         "method": nav_info.get("method", "focus"),
@@ -1065,14 +1099,73 @@ class ExecutorBackend:
 
         # 2. Browser special-case (keeps CDP debug port)
         if low in ("chrome", "chromium", "google-chrome", "browser"):
-            res = self.launch_browser(url=url)
+            if dry_run:
+                status = self.get_browser_status()
+                binary = self.find_browser_binary()
+                if not binary and low == "browser":
+                    for cand in self._FRIENDLY_APP_MAP["browser"]:
+                        if cand not in tried:
+                            tried.append(cand)
+                        found = shutil.which(cand)
+                        if found:
+                            binary = found
+                            break
+                elif not binary:
+                    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                        if cand not in tried:
+                            tried.append(cand)
+                if status.get("running") or binary:
+                    cmd = [binary or clean] + ([str(url)] if url else [])
+                    return {
+                        "status": "success",
+                        "dry_run": True,
+                        "already_running": bool(status.get("running")),
+                        "app": clean,
+                        "command": cmd,
+                        "window_title": "Chrome",
+                    }
+                raise AppNotFoundError(clean, tried)
+
+            try:
+                res = self.launch_browser(url=url)
+            except RuntimeError as exc:
+                for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                    if cand not in tried:
+                        tried.append(cand)
+                if low == "browser":
+                    if "firefox" not in tried:
+                        tried.append("firefox")
+                    ff = shutil.which("firefox")
+                    if ff:
+                        cmd = [ff] + [str(a) for a in (args or [])] + ([str(url)] if url else [])
+                        proc = subprocess.Popen(
+                            cmd,
+                            env=self._x11_env(),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                        time.sleep(0.4)
+                        return {
+                            "status": "success",
+                            "already_running": False,
+                            "pid": proc.pid,
+                            "app": clean,
+                            "command": cmd,
+                            "window_title": self.get_active_window_title() or "Firefox",
+                        }
+                raise AppNotFoundError(clean, tried, str(exc)) from exc
             res.setdefault("app", clean)
             res.setdefault("window_title", "Chrome")
+            res.setdefault("command", [res.get("binary") or clean] + ([str(url)] if url else []))
             return res
 
         # 3. Resolve binary from friendly map, PATH, or web-app fallback
+        candidates = list(self._FRIENDLY_APP_MAP.get(low, [clean] if clean == low else [clean, low]))
         resolved_bin: Optional[str] = None
-        for cand in self._FRIENDLY_APP_MAP.get(low, [clean, low]):
+        for cand in candidates:
+            if cand not in tried:
+                tried.append(cand)
             found = shutil.which(cand)
             if found:
                 resolved_bin = found
@@ -1081,16 +1174,48 @@ class ExecutorBackend:
         if not resolved_bin:
             web_url = url or self._WEB_APP_FALLBACK_URLS.get(low)
             if web_url:
-                res = self.launch_browser(url=web_url)
+                if dry_run:
+                    browser_bin = self.find_browser_binary()
+                    status = self.get_browser_status()
+                    if browser_bin or status.get("running"):
+                        return {
+                            "status": "success",
+                            "dry_run": True,
+                            "app": clean,
+                            "command": [browser_bin or "chrome", web_url],
+                            "fallback_web_app": web_url,
+                            "window_title": clean.title(),
+                        }
+                    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                        if cand not in tried:
+                            tried.append(cand)
+                    raise AppNotFoundError(clean, tried)
+                try:
+                    res = self.launch_browser(url=web_url)
+                except RuntimeError as exc:
+                    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                        if cand not in tried:
+                            tried.append(cand)
+                    raise AppNotFoundError(clean, tried, str(exc)) from exc
                 res["app"] = clean
                 res["fallback_web_app"] = web_url
                 res.setdefault("window_title", clean.title())
+                res.setdefault("command", [res.get("binary") or "chrome", web_url])
                 return res
-            raise RuntimeError(f"Application '{clean}' is not installed on this Ubuntu node.")
+            raise AppNotFoundError(clean, tried)
 
         cmd = [resolved_bin] + [str(a) for a in (args or [])]
         if url:
             cmd.append(str(url))
+        if dry_run:
+            return {
+                "status": "success",
+                "dry_run": True,
+                "already_running": False,
+                "app": clean,
+                "command": cmd,
+                "window_title": clean.title(),
+            }
         proc = subprocess.Popen(
             cmd,
             env=self._x11_env(),
@@ -1104,6 +1229,7 @@ class ExecutorBackend:
             "already_running": False,
             "pid": proc.pid,
             "app": clean,
+            "command": cmd,
             "window_title": self.get_active_window_title() or clean.title(),
         }
 
@@ -1437,13 +1563,26 @@ def create_app(
                 )
         return jid
 
+    def _registered_routes() -> List[str]:
+        return sorted(
+            {
+                r.path
+                for r in app.routes
+                if hasattr(r, "methods") and not str(getattr(r, "path", "")).startswith("/openapi")
+            }
+        )
+
     @app.get("/health", dependencies=[Depends(require_auth)])
     def health() -> Dict[str, Any]:
         w, h = exec_backend.get_screen_size()
         browser = exec_backend.get_browser_status()
         return {
             "status": "ok",
-            "protocol_version": 2,
+            "protocol_version": EXECUTOR_PROTOCOL_VERSION,
+            "protocol": EXECUTOR_PROTOCOL_VERSION,
+            "build": EXECUTOR_BUILD_ID,
+            "routes": _registered_routes(),
+            "launch_dry_run": True,
             "display": exec_backend.display,
             "screen_size": [w, h],
             "mss_available": MSS_AVAILABLE,
@@ -1452,6 +1591,15 @@ def create_app(
             "wmctrl_available": exec_backend.has_wmctrl(),
             "browser_running": bool(browser.get("running")),
             "cdp_port": browser.get("cdp_port", exec_backend.default_cdp_port),
+        }
+
+    @app.get("/version", dependencies=[Depends(require_auth)])
+    def version() -> Dict[str, Any]:
+        return {
+            "protocol": EXECUTOR_PROTOCOL_VERSION,
+            "build": EXECUTOR_BUILD_ID,
+            "routes": _registered_routes(),
+            "launch_dry_run": True,
         }
 
     @app.get("/screen_size", dependencies=[Depends(require_auth)])
@@ -1682,13 +1830,30 @@ def create_app(
         return {"apps": exec_backend.list_installed_apps()}
 
     @app.post("/apps/launch", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def launch_app(req: AppLaunchRequest) -> Dict[str, Any]:
+    def launch_app(req: AppLaunchRequest):
         try:
-            return exec_backend.launch_app(
-                req.app,
-                args=req.args,
-                url=req.url,
-                focus_if_running=req.focus_if_running,
+            kwargs: Dict[str, Any] = {
+                "args": req.args,
+                "url": req.url,
+                "focus_if_running": req.focus_if_running,
+            }
+            try:
+                sig = inspect.signature(exec_backend.launch_app)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if has_var_kw or "dry_run" in sig.parameters:
+                    kwargs["dry_run"] = req.dry_run
+            except Exception:
+                pass
+            return exec_backend.launch_app(req.app, **kwargs)
+        except AppNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "app_not_found",
+                    "app": exc.app,
+                    "tried": exc.tried,
+                    "detail": f"Application '{exc.app}' not found (tried: {', '.join(exc.tried) or exc.app})",
+                },
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))

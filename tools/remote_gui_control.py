@@ -13,7 +13,7 @@ import io
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import requests
@@ -52,6 +52,50 @@ DEFAULT_REMOTE_EXECUTOR_CONFIG: Dict[str, Any] = {
     "bypass_local_anticheat_guard": True,
     "label": "Ubuntu Executor",
 }
+
+REQUIRED_EXECUTOR_ROUTES: Tuple[str, ...] = (
+    "/health",
+    "/version",
+    "/capabilities",
+    "/screenshot",
+    "/click",
+    "/move",
+    "/hover",
+    "/double_click",
+    "/drag",
+    "/scroll",
+    "/press",
+    "/hotkey",
+    "/type",
+    "/focus_window",
+    "/browser/launch",
+    "/browser/navigate",
+    "/windows",
+    "/apps/launch",
+    "/clipboard",
+    "/input/release_all",
+)
+
+
+def check_node_routes(
+    routes: Optional[List[str]],
+    required: Tuple[str, ...] = REQUIRED_EXECUTOR_ROUTES,
+) -> List[str]:
+    """Returns any required executor routes missing from the node's advertised route list."""
+    if not isinstance(routes, (list, tuple, set)):
+        return list(required)
+    available = {str(r).strip() for r in routes if r}
+    return [r for r in required if r not in available]
+
+
+def format_outdated_executor_message(missing_routes: Optional[List[str]] = None) -> str:
+    """Formats an actionable outdated-node message naming the missing routes."""
+    missing = [str(r).strip() for r in (missing_routes or []) if str(r).strip()]
+    missing_str = ", ".join(missing) if missing else "/version"
+    return (
+        f"Ubuntu executor is outdated (missing {missing_str}). "
+        "Copy remote_node/executor_server.py to the node and restart it."
+    )
 
 
 def is_remote_token_configured(token: Optional[str]) -> bool:
@@ -349,16 +393,19 @@ class RemoteGUIControlAgent:
         """Attaches or clears the live desktop Activity Feed action telemetry observer."""
         self.on_action_callback = callback
 
-    def _emit_action(self, action: str, detail: str, ok: bool) -> None:
+    def _emit_action(self, action: str, detail: str, ok: bool, **extra: Any) -> None:
         cb = self.on_action_callback
         if cb is None:
             return
-        event = {
+        event: Dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "action": str(action),
             "detail": str(detail),
             "ok": bool(ok),
         }
+        for k, v in extra.items():
+            if v is not None:
+                event[k] = v
         try:
             cb(event)
         except Exception:
@@ -382,7 +429,9 @@ class RemoteGUIControlAgent:
             out["status_code"] = int(status_code)
             if int(status_code) == 409:
                 out["paused_by_gate"] = True
-        out.update(extra)
+        for k, v in extra.items():
+            if v is not None:
+                out[k] = v
         return out
 
     def _headers(self, job_id: Optional[str] = None) -> Dict[str, str]:
@@ -405,29 +454,156 @@ class RemoteGUIControlAgent:
     ) -> Dict[str, Any]:
         if not self.base_url:
             raise RuntimeError("Remote executor host is not configured.")
+        method_upper = method.upper()
+        clean_path = "/" + path.split("?", 1)[0].lstrip("/")
         url = f"{self.base_url}{path}"
         resp = self._session.request(
-            method=method.upper(),
+            method=method_upper,
             url=url,
             json=payload,
             headers=self._headers(job_id=job_id),
             timeout=timeout or self.timeout_sec,
         )
         if resp.status_code >= 400:
+            body: Dict[str, Any] = {}
             detail = ""
             try:
-                body = resp.json()
-                detail = body.get("detail") or str(body)
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+                    detail = str(parsed.get("detail") or parsed.get("error") or parsed)
+                else:
+                    detail = str(parsed)
             except Exception:
                 detail = (resp.text or "")[:200]
-            err = RuntimeError(self._sanitize_error(f"Remote executor HTTP {resp.status_code}: {detail}"))
+
+            err_code = body.get("error")
+            tried = body.get("tried") if isinstance(body.get("tried"), list) else None
+            outdated = False
+            missing_routes: Optional[List[str]] = None
+
+            if resp.status_code == 404 and err_code == "app_not_found":
+                tried_txt = ", ".join(str(t) for t in tried) if tried else str(body.get("app") or "")
+                msg = f"{method_upper} {clean_path} -> 404: app_not_found"
+                if tried_txt:
+                    msg += f" (tried: {tried_txt})"
+            elif resp.status_code == 404:
+                msg = f"{method_upper} {clean_path} -> 404: {detail or 'Not Found'}"
+                if clean_path not in ("/version", "/health"):
+                    try:
+                        ver = self.check_version(timeout=min(2.5, float(timeout or self.timeout_sec)))
+                        if ver.get("outdated"):
+                            outdated = True
+                            missing_routes = list(ver.get("missing_routes") or [])
+                            if clean_path not in missing_routes and ver.get("version_missing"):
+                                missing_routes = [clean_path] + missing_routes
+                            missing_for_msg = (
+                                [clean_path]
+                                if (ver.get("version_missing") or clean_path in missing_routes)
+                                else missing_routes
+                            )
+                            msg = f"{method_upper} {clean_path} -> 404: {format_outdated_executor_message(missing_for_msg)}"
+                    except Exception:
+                        pass
+            else:
+                msg = f"{method_upper} {clean_path} -> {resp.status_code}: {detail}"
+
+            err = RuntimeError(self._sanitize_error(msg))
             setattr(err, "status_code", resp.status_code)
+            if err_code is not None:
+                setattr(err, "error_code", err_code)
+            if tried is not None:
+                setattr(err, "tried", tried)
+            if outdated:
+                setattr(err, "outdated", True)
+            if missing_routes is not None:
+                setattr(err, "missing_routes", missing_routes)
             raise err
         return resp.json()
 
     # ------------------------------------------------------------------
-    # Health, Capabilities, Screen Capture & Public Sanitized Status
+    # Health, Version, Capabilities, Screen Capture & Public Sanitized Status
     # ------------------------------------------------------------------
+
+    def check_version(self, timeout: float = 2.5) -> Dict[str, Any]:
+        """Probes `GET /version` (and `/health` on 404) to verify node route compatibility."""
+        try:
+            data = self._request_json("GET", "/version", timeout=timeout)
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 404:
+                missing: List[str] = list(REQUIRED_EXECUTOR_ROUTES)
+                health_routes: Optional[List[str]] = None
+                try:
+                    hdata = self._request_json("GET", "/health", timeout=timeout)
+                    if isinstance(hdata, dict) and isinstance(hdata.get("routes"), list):
+                        health_routes = [str(r) for r in hdata["routes"]]
+                        missing = check_node_routes(health_routes)
+                        if "/version" not in missing:
+                            missing = ["/version"] + missing
+                except Exception:
+                    pass
+                msg = format_outdated_executor_message(["/version"])
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "version_missing": True,
+                    "missing_routes": missing,
+                    "routes": health_routes or [],
+                    "launch_dry_run": False,
+                    "message": msg,
+                }
+            return {
+                "ok": False,
+                "outdated": False,
+                "missing_routes": [],
+                "error": self._sanitize_error(exc),
+                "status_code": status_code,
+            }
+
+        if not isinstance(data, dict):
+            return {"ok": True, "outdated": False, "missing_routes": [], "routes": []}
+
+        routes = data.get("routes")
+        if isinstance(routes, list):
+            missing = check_node_routes(routes)
+            outdated = len(missing) > 0
+            return {
+                "ok": not outdated,
+                "outdated": outdated,
+                "missing_routes": missing,
+                "routes": list(routes),
+                "protocol": data.get("protocol"),
+                "build": data.get("build"),
+                "launch_dry_run": bool(data.get("launch_dry_run", False)),
+                "message": format_outdated_executor_message(missing) if outdated else "",
+            }
+
+        proto = data.get("protocol")
+        if proto is not None and int(proto) < 2:
+            missing = list(REQUIRED_EXECUTOR_ROUTES)
+            return {
+                "ok": False,
+                "outdated": True,
+                "version_missing": True,
+                "missing_routes": missing,
+                "routes": [],
+                "protocol": proto,
+                "build": data.get("build"),
+                "launch_dry_run": bool(data.get("launch_dry_run", False)),
+                "message": format_outdated_executor_message(["/version"]),
+            }
+
+        return {
+            "ok": True,
+            "outdated": False,
+            "missing_routes": [],
+            "routes": [],
+            "protocol": proto,
+            "build": data.get("build"),
+            "launch_dry_run": bool(data.get("launch_dry_run", False)),
+            "message": "",
+        }
 
     def get_capabilities(self, force_refresh: bool = False, timeout: float = 3.0) -> Dict[str, Any]:
         if not force_refresh and isinstance(self._caps_cache, dict):
@@ -1079,8 +1255,19 @@ class RemoteGUIControlAgent:
             return res
         except Exception as e:
             msg = self._sanitize_error(e)
-            self._emit_action("launch_browser", f"Launch remote browser failed: {msg}", False)
-            return self._error_response("launch_browser", e)
+            extra_meta: Dict[str, Any] = {}
+            if getattr(e, "outdated", False):
+                extra_meta["outdated"] = True
+                extra_meta["missing_routes"] = getattr(e, "missing_routes", None)
+                extra_meta["version_warning"] = msg
+            self._emit_action("launch_browser", f"Launch remote browser failed: {msg}", False, **extra_meta)
+            return self._error_response(
+                "launch_browser",
+                e,
+                error_code=getattr(e, "error_code", None),
+                outdated=True if getattr(e, "outdated", False) else None,
+                missing_routes=getattr(e, "missing_routes", None),
+            )
 
     def navigate_browser(self, url: str, dry_run: bool = False) -> Dict[str, Any]:
         clean_url = str(url or "").strip()
@@ -1157,7 +1344,7 @@ class RemoteGUIControlAgent:
     ) -> Dict[str, Any]:
         clean_app = str(app or "").strip()
         if not clean_app:
-            return {"status": "error", "remote": True, "message": "App name is required."}
+            return {"status": "error", "action": "launch_app", "remote": True, "message": "App name is required."}
         if dry_run:
             return {
                 "status": "success",
@@ -1180,8 +1367,22 @@ class RemoteGUIControlAgent:
             self._emit_action("launch_app", f"Launched/focused '{clean_app}'", res.get("status") != "error")
             return res
         except Exception as e:
-            self._emit_action("launch_app", f"Launch '{clean_app}' failed: {e}", False)
-            return {"status": "error", "action": "launch_app", "app": clean_app, "remote": True, "message": str(e)}
+            msg = self._sanitize_error(e)
+            extra_meta: Dict[str, Any] = {}
+            if getattr(e, "outdated", False):
+                extra_meta["outdated"] = True
+                extra_meta["missing_routes"] = getattr(e, "missing_routes", None)
+                extra_meta["version_warning"] = msg
+            self._emit_action("launch_app", f"Launch '{clean_app}' failed: {msg}", False, **extra_meta)
+            return self._error_response(
+                "launch_app",
+                e,
+                app=clean_app,
+                error_code=getattr(e, "error_code", None),
+                tried=getattr(e, "tried", None),
+                outdated=True if getattr(e, "outdated", False) else None,
+                missing_routes=getattr(e, "missing_routes", None),
+            )
 
     def get_clipboard(self) -> str:
         try:

@@ -25,6 +25,8 @@ from core.remote_task_client import ExecutionTarget, JobStatus, OffloadJobRecord
 from tools.remote_gui_control import (
     RemoteGUIControlAgent,
     build_novnc_url,
+    check_node_routes,
+    format_outdated_executor_message,
     get_remote_executor_status_copy,
     is_remote_token_configured,
     load_remote_executor_config,
@@ -87,6 +89,7 @@ class RemoteNodeController(QObject):
         self._skill_memory = skill_memory
         self._skill_memory_injected = skill_memory is not None
         self._last_completed_outcome: Optional[Dict[str, Any]] = None
+        self._outdated_warning_emitted: bool = False
 
         self.task_client = task_client or RemoteTaskClient(
             project_root=project_root,
@@ -278,6 +281,10 @@ class RemoteNodeController(QObject):
             "health": {},
             "capabilities": {},
             "system": {},
+            "version": {},
+            "outdated": False,
+            "missing_routes": [],
+            "version_warning": "",
             "error": "",
             "checked_at": _utc_now_iso(),
         }
@@ -298,6 +305,43 @@ class RemoteNodeController(QObject):
                 summary["capabilities"] = caps
             if sys_info.get("ok"):
                 summary["system"] = sys_info
+
+            ver: Dict[str, Any] = {}
+            if hasattr(self.task_client, "fetch_version"):
+                ver = self.task_client.fetch_version(timeout=timeout)
+            if (not ver or (not ver.get("outdated") and not ver.get("routes"))) and isinstance(health.get("routes"), list):
+                missing_from_health = check_node_routes(health.get("routes"))
+                if missing_from_health:
+                    ver = {
+                        "ok": False,
+                        "outdated": True,
+                        "missing_routes": missing_from_health,
+                        "routes": list(health.get("routes") or []),
+                        "message": format_outdated_executor_message(missing_from_health),
+                    }
+            summary["version"] = ver
+            if ver.get("outdated"):
+                warn_msg = str(
+                    ver.get("message")
+                    or format_outdated_executor_message(ver.get("missing_routes"))
+                )
+                summary["outdated"] = True
+                summary["missing_routes"] = list(ver.get("missing_routes") or [])
+                summary["version_warning"] = warn_msg
+                summary["status_copy"] = warn_msg
+                if not self._outdated_warning_emitted:
+                    self._outdated_warning_emitted = True
+                    self.record_action({
+                        "timestamp": _utc_now_iso(),
+                        "action": "executor_version",
+                        "detail": warn_msg,
+                        "ok": False,
+                        "outdated": True,
+                        "missing_routes": list(summary["missing_routes"]),
+                        "version_warning": warn_msg,
+                    })
+            else:
+                self._outdated_warning_emitted = False
         else:
             summary["online"] = False
             err = str(health.get("error") or "Could not reach Ubuntu node.")
@@ -399,13 +443,23 @@ class RemoteNodeController(QObject):
             }
         caps = probe_client.fetch_capabilities(timeout=timeout)
         sys_info = probe_client.fetch_system_info(timeout=timeout)
+        ver = probe_client.fetch_version(timeout=timeout)
+        outdated = bool(ver.get("outdated"))
+        version_warning = str(ver.get("message") or "") if outdated else ""
+        msg = f"Connected to {merged.get('label') or 'Ubuntu Executor'} at {host}:{merged.get('port', 8790)}."
+        if outdated and version_warning:
+            msg = f"{msg} Warning: {version_warning}"
         return {
             "ok": True,
             "healthy": True,
-            "message": f"Connected to {merged.get('label') or 'Ubuntu Executor'} at {host}:{merged.get('port', 8790)}.",
+            "message": msg,
             "health": health,
             "capabilities": caps if caps.get("ok") else {},
             "system": sys_info if sys_info.get("ok") else {},
+            "version": ver,
+            "outdated": outdated,
+            "missing_routes": list(ver.get("missing_routes") or []),
+            "version_warning": version_warning,
         }
 
     def test_connection_async(self, candidate_cfg: Dict[str, Any]) -> None:
@@ -455,6 +509,7 @@ class RemoteNodeController(QObject):
             project_root=self.project_root,
         )
         self.task_client.refresh_config(config=saved, project_root=self.project_root)
+        self._outdated_warning_emitted = False
         self._rebuild_agent_from_config()
 
         reload_info: Dict[str, Any] = {}
@@ -503,6 +558,39 @@ class RemoteNodeController(QObject):
     # Remote Actions & Offload Job Queue
     # ------------------------------------------------------------------
 
+    def _mark_outdated_from_runtime(
+        self,
+        warning: str,
+        missing_routes: Optional[List[str]] = None,
+    ) -> None:
+        cfg = self.get_config()
+        with self._lock:
+            status = copy.deepcopy(self._last_status) if self._last_status else {
+                "enabled": bool(cfg.get("enabled")),
+                "configured": self.is_configured(),
+                "label": cfg.get("label") or "Ubuntu Executor",
+                "host": cfg.get("host") or "",
+                "port": int(cfg.get("port", 8790)),
+                "novnc_port": int(cfg.get("novnc_port", 6080)),
+                "cdp_port": int(cfg.get("cdp_port", 9222)),
+                "scheme": cfg.get("scheme") or "http",
+                "token_configured": is_remote_token_configured(cfg.get("token")),
+                "health": {},
+                "capabilities": {},
+                "system": {},
+                "error": "",
+            }
+            status["online"] = True
+            status["configured"] = True
+            status["outdated"] = True
+            if missing_routes is not None:
+                status["missing_routes"] = list(missing_routes)
+            status["version_warning"] = str(warning)
+            status["status_copy"] = str(warning)
+            self._last_status = copy.deepcopy(status)
+        if not self._stopped:
+            self.status_updated.emit(status)
+
     def launch_chrome(self, url: Optional[str] = None, *, async_call: bool = False) -> Optional[Dict[str, Any]]:
         def _exec() -> Dict[str, Any]:
             agent = self._get_agent()
@@ -511,12 +599,19 @@ class RemoteNodeController(QObject):
             except Exception as exc:
                 res = {"status": "error", "error": str(exc)}
             ok = str(res.get("status", "")).lower() in ("success", "ok", "started", "already_running") or bool(res.get("ok"))
+            detail = res.get("message") or res.get("error") or f"Requested Chrome launch ({url or 'default page'})."
+            is_outdated = bool(res.get("outdated")) or ("Ubuntu executor is outdated" in str(detail))
             self.record_action({
                 "timestamp": _utc_now_iso(),
                 "action": "launch_browser",
-                "detail": res.get("message") or res.get("error") or f"Requested Chrome launch ({url or 'default page'}).",
+                "detail": detail,
                 "ok": ok,
+                "outdated": is_outdated,
+                "missing_routes": res.get("missing_routes"),
+                "version_warning": detail if is_outdated else None,
             })
+            if is_outdated:
+                self._mark_outdated_from_runtime(str(detail), res.get("missing_routes"))
             if not self._stopped:
                 self.browser_launched.emit(res)
             return res
@@ -533,6 +628,10 @@ class RemoteNodeController(QObject):
             "detail": str(event.get("detail") or ""),
             "ok": bool(event.get("ok", True)),
         }
+        is_outdated = bool(event.get("outdated")) or ("Ubuntu executor is outdated" in item["detail"])
+        if is_outdated and event.get("action") != "executor_version":
+            warn_msg = str(event.get("version_warning") or item["detail"])
+            self._mark_outdated_from_runtime(warn_msg, event.get("missing_routes"))
         with self._lock:
             self._actions.insert(0, item)
             if len(self._actions) > self._max_actions:
@@ -742,12 +841,19 @@ class RemoteNodeController(QObject):
             except Exception as exc:
                 res = {"status": "error", "error": str(exc)}
             ok = str(res.get("status", "")).lower() in ("success", "ok", "started", "already_running")
+            detail = res.get("message") or res.get("error") or f"Opened {app} on Ubuntu."
+            is_outdated = bool(res.get("outdated")) or ("Ubuntu executor is outdated" in str(detail))
             self.record_action({
                 "timestamp": _utc_now_iso(),
                 "action": "launch_app",
-                "detail": res.get("message") or res.get("error") or f"Opened {app} on Ubuntu.",
+                "detail": detail,
                 "ok": ok,
+                "outdated": is_outdated,
+                "missing_routes": res.get("missing_routes"),
+                "version_warning": detail if is_outdated else None,
             })
+            if is_outdated:
+                self._mark_outdated_from_runtime(str(detail), res.get("missing_routes"))
             return res
 
         if async_call:
