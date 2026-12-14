@@ -18,6 +18,7 @@ the owner's dedicated Ubuntu execution node while keeping full human-in-the-loop
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import json
@@ -119,6 +120,17 @@ def _filter_kwargs_for_callable(fn: Any, candidate_kwargs: Dict[str, Any]) -> Di
         return {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
     except Exception:
         return {}
+
+
+@contextlib.contextmanager
+def _timed_phase(timings_dict: Dict[str, float], phase_name: str):
+    """Context manager measuring elapsed wall-clock milliseconds into `timings_dict[phase_name]`."""
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        timings_dict[phase_name] = round(float(timings_dict.get(phase_name, 0.0)) + elapsed_ms, 2)
 
 
 @dataclass
@@ -753,9 +765,7 @@ class UbuntuAutonomousAgent:
         catalog_text = ""
         som_image_b64 = ""
         screen_dhash = ""
-        capture_ms = 0.0
-        ocr_ms = 0.0
-        som_ms = 0.0
+        obs_timings: Dict[str, float] = {"capture": 0.0, "ocr": 0.0, "som": 0.0}
 
         if active_window is not None:
             active_title = self.sanitize_screen_text(active_window)
@@ -786,12 +796,11 @@ class UbuntuAutonomousAgent:
                 pass
 
         if screenshot is None and not skip_capture and self.gui and hasattr(self.gui, "capture_screenshot"):
-            t_cap0 = time.perf_counter()
-            try:
-                screenshot = self.gui.capture_screenshot()
-            except Exception:
-                screenshot = None
-            capture_ms = round((time.perf_counter() - t_cap0) * 1000.0, 2)
+            with _timed_phase(obs_timings, "capture"):
+                try:
+                    screenshot = self.gui.capture_screenshot()
+                except Exception:
+                    screenshot = None
 
         if screenshot is not None:
             try:
@@ -813,12 +822,14 @@ class UbuntuAutonomousAgent:
                         mark_dict = dict(ann.get("mark_dict") or {})
                         som_image_b64 = str(ann.get("image_b64") or "")
                         catalog_text = str(ann.get("catalog_text") or "")
-                        if isinstance(ann.get("ocr_ms"), (int, float)):
-                            ocr_ms = round(float(ann["ocr_ms"]), 2)
+                        ann_ocr = ann.get("ocr_ms")
+                        ann_som = ann.get("som_ms")
+                        if isinstance(ann_ocr, (int, float)) and not isinstance(ann_ocr, bool):
+                            obs_timings["ocr"] = round(float(ann_ocr), 2)
                         else:
-                            ocr_ms = sp_elapsed
-                        if isinstance(ann.get("som_ms"), (int, float)):
-                            som_ms = round(float(ann["som_ms"]), 2)
+                            obs_timings["ocr"] = sp_elapsed
+                        if isinstance(ann_som, (int, float)) and not isinstance(ann_som, bool):
+                            obs_timings["som"] = round(float(ann_som), 2)
                         for row in (ann.get("ocr_items") or [])[:35]:
                             txt = self.sanitize_screen_text(row.get("text", "")) if isinstance(row, dict) else self.sanitize_screen_text(str(row))
                             if txt:
@@ -829,28 +840,26 @@ class UbuntuAutonomousAgent:
 
             if not used_annotated:
                 raw_ocr_rows: List[Dict[str, Any]] = []
-                try:
-                    if hasattr(self.spatial, "extract_screen_text_ocr"):
-                        t_ocr0 = time.perf_counter()
-                        raw_ocr_rows = self.spatial.extract_screen_text_ocr(screenshot) or []
-                        ocr_ms = round((time.perf_counter() - t_ocr0) * 1000.0, 2)
-                        for row in raw_ocr_rows[:35]:
-                            txt = self.sanitize_screen_text(row.get("text", ""))
-                            if txt:
-                                ocr_items.append(txt)
-                except Exception:
-                    pass
-                try:
-                    if hasattr(self.spatial, "capture_and_annotate"):
-                        t_som0 = time.perf_counter()
-                        ca_kw = _filter_kwargs_for_callable(
-                            self.spatial.capture_and_annotate,
-                            {"mode": "som", "screenshot_img": screenshot, "ocr_items": raw_ocr_rows},
-                        )
-                        _, mark_dict = self.spatial.capture_and_annotate(**ca_kw)
-                        som_ms = round((time.perf_counter() - t_som0) * 1000.0, 2)
-                except Exception:
-                    pass
+                if hasattr(self.spatial, "extract_screen_text_ocr"):
+                    with _timed_phase(obs_timings, "ocr"):
+                        try:
+                            raw_ocr_rows = self.spatial.extract_screen_text_ocr(screenshot) or []
+                            for row in raw_ocr_rows[:35]:
+                                txt = self.sanitize_screen_text(row.get("text", ""))
+                                if txt:
+                                    ocr_items.append(txt)
+                        except Exception:
+                            pass
+                if hasattr(self.spatial, "capture_and_annotate"):
+                    with _timed_phase(obs_timings, "som"):
+                        try:
+                            ca_kw = _filter_kwargs_for_callable(
+                                self.spatial.capture_and_annotate,
+                                {"mode": "som", "screenshot_img": screenshot, "ocr_items": raw_ocr_rows},
+                            )
+                            _, mark_dict = self.spatial.capture_and_annotate(**ca_kw)
+                        except Exception:
+                            pass
 
             if not catalog_text and mark_dict and hasattr(self.spatial, "format_marks_catalog"):
                 try:
@@ -868,9 +877,9 @@ class UbuntuAutonomousAgent:
             "som_image_b64": som_image_b64,
             "screen_dhash": screen_dhash,
             "obs_timing": {
-                "capture": capture_ms,
-                "ocr": ocr_ms,
-                "som": som_ms,
+                "capture": obs_timings["capture"],
+                "ocr": obs_timings["ocr"],
+                "som": obs_timings["som"],
             },
         }
 
@@ -1824,6 +1833,33 @@ class UbuntuAutonomousAgent:
             st.pending_approval = None
             return "approved" if approved else "rejected"
 
+    @staticmethod
+    def _build_step_timing(
+        timings: Dict[str, float],
+        plan: Optional[Dict[str, Any]],
+        step_t0: float,
+    ) -> Dict[str, Any]:
+        phases = ("capture", "ocr", "som", "plan", "execute", "settle", "verify")
+        out: Dict[str, Any] = {
+            phase: round(float(timings.get(phase, 0.0)), 2)
+            for phase in phases
+        }
+        out["total_ms"] = round((time.perf_counter() - step_t0) * 1000.0, 2)
+        if isinstance(plan, dict):
+            for ms_key, raw_key in (
+                ("load_duration_ms", "load_duration"),
+                ("total_duration_ms", "total_duration"),
+            ):
+                ms_val = plan.get(ms_key)
+                if isinstance(ms_val, (int, float)) and not isinstance(ms_val, bool):
+                    out[ms_key] = round(float(ms_val), 2)
+                else:
+                    raw_val = plan.get(raw_key)
+                    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                        fval = float(raw_val)
+                        out[ms_key] = round(fval / 1_000_000.0, 2) if fval >= 100_000.0 else round(fval, 2)
+        return out
+
     # ------------------------------------------------------------------
     # Main Autonomous Goal Execution Loop (Contract #4 + M6 Reflexion)
     # ------------------------------------------------------------------
@@ -1923,11 +1959,31 @@ class UbuntuAutonomousAgent:
                     st.current_step = step_num
                     st.status = JobStatus.RUNNING.value
 
+                step_t0 = time.perf_counter()
+                timings: Dict[str, float] = {
+                    "capture": 0.0,
+                    "ocr": 0.0,
+                    "som": 0.0,
+                    "plan": 0.0,
+                    "execute": 0.0,
+                    "settle": 0.0,
+                    "verify": 0.0,
+                }
+
                 # Phase: observe (reuse post-action observation from previous step when available)
                 if self._is_cancelled(st):
                     break
                 if current_obs is None:
-                    obs = self._observe()
+                    pre_obs_timings: Dict[str, float] = {}
+                    with _timed_phase(pre_obs_timings, "obs_call"):
+                        obs = self._observe()
+                    obs_t = obs.get("obs_timing") if isinstance(obs, dict) else None
+                    if isinstance(obs_t, dict):
+                        timings["capture"] = round(float(obs_t.get("capture", 0.0)), 2)
+                        timings["ocr"] = round(float(obs_t.get("ocr", 0.0)), 2)
+                        timings["som"] = round(float(obs_t.get("som", 0.0)), 2)
+                    else:
+                        timings["capture"] = round(float(pre_obs_timings.get("obs_call", 0.0)), 2)
                 else:
                     obs = current_obs
                 if self._is_cancelled(st):
@@ -1940,17 +1996,18 @@ class UbuntuAutonomousAgent:
                 # Phase: plan
                 if self._is_cancelled(st):
                     break
-                plan = self._plan_next_step(
-                    clean_goal,
-                    step_num,
-                    st.steps,
-                    obs,
-                    steering,
-                    matched_skills=st.matched_skills,
-                    failed_attempts=st.failed_attempts,
-                    train_mode=eff_train_mode,
-                    st=st,
-                )
+                with _timed_phase(timings, "plan"):
+                    plan = self._plan_next_step(
+                        clean_goal,
+                        step_num,
+                        st.steps,
+                        obs,
+                        steering,
+                        matched_skills=st.matched_skills,
+                        failed_attempts=st.failed_attempts,
+                        train_mode=eff_train_mode,
+                        st=st,
+                    )
                 if self._is_cancelled(st):
                     break
 
@@ -1969,6 +2026,7 @@ class UbuntuAutonomousAgent:
                 window_title = str(obs.get("active_window") or "").strip()
 
                 if act not in ALLOWED_AUTONOMOUS_ACTIONS:
+                    step_timing = self._build_step_timing(timings, plan, step_t0)
                     step_rec = {
                         "step": step_num,
                         "action": act,
@@ -1991,9 +2049,21 @@ class UbuntuAutonomousAgent:
                         "reflection": "",
                         "repair_attempted": repair_attempted,
                         "train_mode": eff_train_mode,
+                        "timing": copy.deepcopy(step_timing),
                         "timestamp": _utc_now_iso(),
                     }
                     st.steps.append(step_rec)
+                    self._write_audit({
+                        "event": "step",
+                        "job_id": jid,
+                        "step": step_num,
+                        "action": act,
+                        "risk_tier": "green",
+                        "status": "error",
+                        "verification": "error",
+                        "repair_attempted": repair_attempted,
+                        "timing": copy.deepcopy(step_timing),
+                    })
                     consecutive_failures += 1
                     if on_step_callback:
                         try:
@@ -2016,6 +2086,7 @@ class UbuntuAutonomousAgent:
 
                 if act == "needs_help":
                     help_msg = str(plan.get("summary") or thought or f"Libra needs your help to continue: {clean_goal}").strip()
+                    step_timing = self._build_step_timing(timings, plan, step_t0)
                     step_rec = {
                         "step": step_num,
                         "action": "needs_help",
@@ -2038,6 +2109,7 @@ class UbuntuAutonomousAgent:
                         "reflection": help_msg,
                         "repair_attempted": repair_attempted,
                         "train_mode": eff_train_mode,
+                        "timing": copy.deepcopy(step_timing),
                         "timestamp": _utc_now_iso(),
                     }
                     st.steps.append(step_rec)
@@ -2051,6 +2123,17 @@ class UbuntuAutonomousAgent:
                         except Exception:
                             pass
                     self._sync_task_client(st)
+                    self._write_audit({
+                        "event": "step",
+                        "job_id": jid,
+                        "step": step_num,
+                        "action": "needs_help",
+                        "risk_tier": "green",
+                        "status": "paused",
+                        "verification": "skipped",
+                        "repair_attempted": repair_attempted,
+                        "timing": copy.deepcopy(step_timing),
+                    })
                     self._write_audit({"event": "needs_help", "job_id": jid, "step": step_num, "summary": help_msg})
                     if on_step_callback:
                         try:
@@ -2064,13 +2147,15 @@ class UbuntuAutonomousAgent:
 
                 if act == "done":
                     final_summary = str(plan.get("summary") or thought or f"Completed: {clean_goal}").strip()
-                    status_tag, verify_reason = self._verify_done_post_condition(
-                        clean_goal,
-                        obs,
-                        st,
-                        plan,
-                        post_condition=eff_post_condition,
-                    )
+                    with _timed_phase(timings, "verify"):
+                        status_tag, verify_reason = self._verify_done_post_condition(
+                            clean_goal,
+                            obs,
+                            st,
+                            plan,
+                            post_condition=eff_post_condition,
+                        )
+                    step_timing = self._build_step_timing(timings, plan, step_t0)
                     if status_tag == "failed":
                         fail_summary = f"Post-condition verification failed: {verify_reason}"
                         step_rec = {
@@ -2096,6 +2181,7 @@ class UbuntuAutonomousAgent:
                             "reflection": verify_reason,
                             "repair_attempted": repair_attempted,
                             "train_mode": eff_train_mode,
+                            "timing": copy.deepcopy(step_timing),
                             "timestamp": _utc_now_iso(),
                         }
                         st.steps.append(step_rec)
@@ -2105,6 +2191,17 @@ class UbuntuAutonomousAgent:
                             st.failure_lessons.append(verify_reason)
                         self._record_recalled_skill_failures(st)
                         self._sync_task_client(st, error=verify_reason)
+                        self._write_audit({
+                            "event": "step",
+                            "job_id": jid,
+                            "step": step_num,
+                            "action": "done",
+                            "risk_tier": "green",
+                            "status": "error",
+                            "verification": "error",
+                            "repair_attempted": repair_attempted,
+                            "timing": copy.deepcopy(step_timing),
+                        })
                         self._write_audit({
                             "event": "goal_failed",
                             "job_id": jid,
@@ -2163,6 +2260,7 @@ class UbuntuAutonomousAgent:
                         "reflection": "" if is_verified else verify_reason,
                         "repair_attempted": repair_attempted,
                         "train_mode": eff_train_mode,
+                        "timing": copy.deepcopy(step_timing),
                         "timestamp": _utc_now_iso(),
                     }
                     st.steps.append(step_rec)
@@ -2193,6 +2291,17 @@ class UbuntuAutonomousAgent:
                                 saved_skill = None
 
                     self._sync_task_client(st)
+                    self._write_audit({
+                        "event": "step",
+                        "job_id": jid,
+                        "step": step_num,
+                        "action": "done",
+                        "risk_tier": "green",
+                        "status": "success",
+                        "verification": step_rec["verification"],
+                        "repair_attempted": repair_attempted,
+                        "timing": copy.deepcopy(step_timing),
+                    })
                     self._write_audit({
                         "event": "goal_completed",
                         "job_id": jid,
@@ -2263,6 +2372,7 @@ class UbuntuAutonomousAgent:
                         if outcome == "cancelled" or self._is_cancelled(st):
                             break
                         if outcome == "rejected":
+                            step_timing = self._build_step_timing(timings, plan, step_t0)
                             step_rec = {
                                 "step": step_num,
                                 "action": act,
@@ -2285,11 +2395,23 @@ class UbuntuAutonomousAgent:
                                 "reflection": "",
                                 "repair_attempted": repair_attempted,
                                 "train_mode": eff_train_mode,
+                                "timing": copy.deepcopy(step_timing),
                                 "timestamp": _utc_now_iso(),
                             }
                             st.steps.append(step_rec)
                             st.summary = "Action rejected by user — paused for new instructions."
                             self._sync_task_client(st)
+                            self._write_audit({
+                                "event": "step",
+                                "job_id": jid,
+                                "step": step_num,
+                                "action": act,
+                                "risk_tier": risk["tier"],
+                                "status": "rejected",
+                                "verification": "skipped",
+                                "repair_attempted": repair_attempted,
+                                "timing": copy.deepcopy(step_timing),
+                            })
                             if on_step_callback:
                                 try:
                                     on_step_callback(jid, copy.deepcopy(step_rec))
@@ -2303,7 +2425,8 @@ class UbuntuAutonomousAgent:
                 # Phase: execute
                 if self._is_cancelled(st):
                     break
-                res = self._execute_action(act, args, obs, cancel_event=st.cancel_event)
+                with _timed_phase(timings, "execute"):
+                    res = self._execute_action(act, args, obs, cancel_event=st.cancel_event)
                 if self._is_cancelled(st):
                     break
                 ok = res.get("status") != "error"
@@ -2314,100 +2437,115 @@ class UbuntuAutonomousAgent:
                 if act == "wait":
                     after_img = None
                     if self.gui and hasattr(self.gui, "capture_screenshot"):
-                        try:
-                            after_img = self.gui.capture_screenshot()
-                        except Exception:
-                            after_img = None
-                    after_obs = self._observe(screenshot=after_img, skip_capture=(after_img is None))
+                        with _timed_phase(timings, "settle"):
+                            try:
+                                after_img = self.gui.capture_screenshot()
+                            except Exception:
+                                after_img = None
+                    post_obs_timings: Dict[str, float] = {}
+                    with _timed_phase(post_obs_timings, "obs_call"):
+                        after_obs = self._observe(screenshot=after_img, skip_capture=(after_img is None))
                 else:
-                    after_img = self._capture_settled(
-                        timeout=1.5,
-                        interval=0.25,
-                        cancel_event=st.cancel_event,
-                    )
+                    with _timed_phase(timings, "settle"):
+                        after_img = self._capture_settled(
+                            timeout=1.5,
+                            interval=0.25,
+                            cancel_event=st.cancel_event,
+                        )
                     if self._is_cancelled(st):
                         break
-                    after_obs = self._observe(screenshot=after_img, skip_capture=(after_img is None))
+                    post_obs_timings = {}
+                    with _timed_phase(post_obs_timings, "obs_call"):
+                        after_obs = self._observe(screenshot=after_img, skip_capture=(after_img is None))
                 if self._is_cancelled(st):
                     break
 
-                # Phase: verify (Post-action perceptual verification & trial-and-error reflexion)
-                diff: Dict[str, Any] = {
-                    "changed": False,
-                    "score": 0.0,
-                    "change_ratio": 0.0,
-                    "mean_abs_diff": 0.0,
-                    "max_tile_diff": 0.0,
-                    "dhash_distance": 0,
-                    "identical_frames": True,
-                }
-                if obs.get("screenshot") is not None and after_obs.get("screenshot") is not None:
-                    try:
-                        diff = compute_screen_diff(obs.get("screenshot"), after_obs.get("screenshot"))
-                    except Exception:
-                        pass
-                screen_changed = bool(diff.get("changed"))
-                dhash_distance = int(diff.get("dhash_distance") or 0)
-                change_ratio = float(diff.get("change_ratio") or 0.0)
-                win_changed = bool(
-                    after_obs.get("active_window")
-                    and after_obs.get("active_window") != obs.get("active_window")
-                )
-                ocr_changed = bool(
-                    after_obs.get("ocr_text")
-                    and after_obs.get("ocr_text") != obs.get("ocr_text")
-                )
-                any_change = screen_changed or win_changed or ocr_changed
-
-                verification = "verified"
-                retry_reason = ""
-                reflection = ""
-
-                if not ok:
-                    verification = "error"
-                    err_msg = str(res.get("message") or res.get("error") or f"Action {act} failed")
-                    retry_reason = err_msg
-                    reflection = f"{act} failed ({err_msg}); avoiding identical retry."
-                    st.failed_attempts.append({
-                        "screen_dhash": obs.get("screen_dhash", ""),
-                        "action": act,
-                        "target_key": target_key,
-                        "target_label": target_label,
-                        "reason": retry_reason,
-                    })
-                    st.failure_lessons.append(reflection)
-                    consecutive_failures += 1
-                    consecutive_no_change = 0
-                elif (
-                    act in _VERIFIED_UI_ACTIONS
-                    and obs.get("screenshot") is not None
-                    and after_obs.get("screenshot") is not None
-                    and not any_change
-                ):
-                    verification = "no_change"
-                    retry_reason = f"No visual, OCR, or window change after {act}"
-                    desc_target = f"'{target_label}'" if target_label else (target_key or act)
-                    reflection = f"Tried {act} on {desc_target} with no visible change; will try a different target or strategy."
-                    st.failed_attempts.append({
-                        "screen_dhash": obs.get("screen_dhash", ""),
-                        "action": act,
-                        "target_key": target_key,
-                        "target_label": target_label,
-                        "reason": retry_reason,
-                    })
-                    if reflection not in st.failure_lessons:
-                        st.failure_lessons.append(reflection)
-                    consecutive_failures = 0
-                    consecutive_no_change += 1
-                elif act in ("wait", "hover", "move") and not any_change:
-                    verification = "skipped"
-                    consecutive_failures = 0
-                    consecutive_no_change = 0
+                post_t = after_obs.get("obs_timing") if isinstance(after_obs, dict) else None
+                if isinstance(post_t, dict):
+                    timings["ocr"] = round(timings["ocr"] + float(post_t.get("ocr", 0.0)), 2)
+                    timings["som"] = round(timings["som"] + float(post_t.get("som", 0.0)), 2)
                 else:
-                    verification = "verified"
-                    consecutive_failures = 0
-                    consecutive_no_change = 0
+                    timings["ocr"] = round(timings["ocr"] + float(post_obs_timings.get("obs_call", 0.0)), 2)
 
+                # Phase: verify (Post-action perceptual verification & trial-and-error reflexion)
+                with _timed_phase(timings, "verify"):
+                    diff: Dict[str, Any] = {
+                        "changed": False,
+                        "score": 0.0,
+                        "change_ratio": 0.0,
+                        "mean_abs_diff": 0.0,
+                        "max_tile_diff": 0.0,
+                        "dhash_distance": 0,
+                        "identical_frames": True,
+                    }
+                    if obs.get("screenshot") is not None and after_obs.get("screenshot") is not None:
+                        try:
+                            diff = compute_screen_diff(obs.get("screenshot"), after_obs.get("screenshot"))
+                        except Exception:
+                            pass
+                    screen_changed = bool(diff.get("changed"))
+                    dhash_distance = int(diff.get("dhash_distance") or 0)
+                    change_ratio = float(diff.get("change_ratio") or 0.0)
+                    win_changed = bool(
+                        after_obs.get("active_window")
+                        and after_obs.get("active_window") != obs.get("active_window")
+                    )
+                    ocr_changed = bool(
+                        after_obs.get("ocr_text")
+                        and after_obs.get("ocr_text") != obs.get("ocr_text")
+                    )
+                    any_change = screen_changed or win_changed or ocr_changed
+
+                    verification = "verified"
+                    retry_reason = ""
+                    reflection = ""
+
+                    if not ok:
+                        verification = "error"
+                        err_msg = str(res.get("message") or res.get("error") or f"Action {act} failed")
+                        retry_reason = err_msg
+                        reflection = f"{act} failed ({err_msg}); avoiding identical retry."
+                        st.failed_attempts.append({
+                            "screen_dhash": obs.get("screen_dhash", ""),
+                            "action": act,
+                            "target_key": target_key,
+                            "target_label": target_label,
+                            "reason": retry_reason,
+                        })
+                        st.failure_lessons.append(reflection)
+                        consecutive_failures += 1
+                        consecutive_no_change = 0
+                    elif (
+                        act in _VERIFIED_UI_ACTIONS
+                        and obs.get("screenshot") is not None
+                        and after_obs.get("screenshot") is not None
+                        and not any_change
+                    ):
+                        verification = "no_change"
+                        retry_reason = f"No visual, OCR, or window change after {act}"
+                        desc_target = f"'{target_label}'" if target_label else (target_key or act)
+                        reflection = f"Tried {act} on {desc_target} with no visible change; will try a different target or strategy."
+                        st.failed_attempts.append({
+                            "screen_dhash": obs.get("screen_dhash", ""),
+                            "action": act,
+                            "target_key": target_key,
+                            "target_label": target_label,
+                            "reason": retry_reason,
+                        })
+                        if reflection not in st.failure_lessons:
+                            st.failure_lessons.append(reflection)
+                        consecutive_failures = 0
+                        consecutive_no_change += 1
+                    elif act in ("wait", "hover", "move") and not any_change:
+                        verification = "skipped"
+                        consecutive_failures = 0
+                        consecutive_no_change = 0
+                    else:
+                        verification = "verified"
+                        consecutive_failures = 0
+                        consecutive_no_change = 0
+
+                step_timing = self._build_step_timing(timings, plan, step_t0)
                 step_rec = {
                     "step": step_num,
                     "action": act,
@@ -2431,6 +2569,7 @@ class UbuntuAutonomousAgent:
                     "reflection": reflection,
                     "repair_attempted": repair_attempted,
                     "train_mode": eff_train_mode,
+                    "timing": copy.deepcopy(step_timing),
                     "timestamp": _utc_now_iso(),
                 }
                 st.steps.append(step_rec)
@@ -2444,6 +2583,7 @@ class UbuntuAutonomousAgent:
                     "status": step_rec["status"],
                     "verification": verification,
                     "repair_attempted": repair_attempted,
+                    "timing": copy.deepcopy(step_timing),
                 })
 
                 if on_step_callback:
