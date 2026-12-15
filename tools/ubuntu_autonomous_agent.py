@@ -22,6 +22,7 @@ import contextlib
 import copy
 import inspect
 import json
+import math
 import os
 import re
 import threading
@@ -31,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from core.model_manager import normalize_plan_output as _normalize_plan_output
 from core.remote_task_client import JobStatus
 from core.spatial import SpatialGroundingEngine, compute_screen_diff
 from tools.computer_use_agent import AutonomousComputerUseAgent
@@ -64,6 +66,16 @@ ALLOWED_AUTONOMOUS_ACTIONS = frozenset({
     "wait",
     "done",
     "needs_help",
+})
+
+POINTER_ACTIONS = frozenset({
+    "click",
+    "double_click",
+    "right_click",
+    "hover",
+    "move",
+    "drag",
+    "click_mark",
 })
 
 _VERIFIED_UI_ACTIONS = frozenset({
@@ -159,6 +171,7 @@ class _JobControlState:
     takeover_before_summary: str = ""
     last_obs_summary: str = ""
     consecutive_planner_failures: int = 0
+    last_pointer_outcome: str = ""
     skill_decay_recorded: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
@@ -761,10 +774,14 @@ class UbuntuAutonomousAgent:
         active_title = ""
         win_list: List[Dict[str, Any]] = []
         ocr_items: List[str] = []
+        ocr_rows_with_coords: List[Dict[str, Any]] = []
         mark_dict: Dict[int, Dict[str, Any]] = {}
         catalog_text = ""
         som_image_b64 = ""
         screen_dhash = ""
+        vision_scale = 1.0
+        raw_native_size: Any = None
+        raw_vision_size: Any = None
         obs_timings: Dict[str, float] = {"capture": 0.0, "ocr": 0.0, "som": 0.0}
 
         if active_window is not None:
@@ -830,10 +847,22 @@ class UbuntuAutonomousAgent:
                             obs_timings["ocr"] = sp_elapsed
                         if isinstance(ann_som, (int, float)) and not isinstance(ann_som, bool):
                             obs_timings["som"] = round(float(ann_som), 2)
-                        for row in (ann.get("ocr_items") or [])[:35]:
-                            txt = self.sanitize_screen_text(row.get("text", "")) if isinstance(row, dict) else self.sanitize_screen_text(str(row))
-                            if txt:
-                                ocr_items.append(txt)
+                        ann_scale = ann.get("vision_scale")
+                        if isinstance(ann_scale, (int, float)) and not isinstance(ann_scale, bool) and ann_scale > 0:
+                            vision_scale = float(ann_scale)
+                        raw_native_size = ann.get("native_size")
+                        raw_vision_size = ann.get("vision_size")
+                        for row in (ann.get("ocr_items") or [])[:50]:
+                            if isinstance(row, dict):
+                                txt = self.sanitize_screen_text(row.get("text", ""))
+                                if txt:
+                                    if len(ocr_items) < 35:
+                                        ocr_items.append(txt)
+                                    ocr_rows_with_coords.append({**row, "text": txt})
+                            else:
+                                txt = self.sanitize_screen_text(str(row))
+                                if txt and len(ocr_items) < 35:
+                                    ocr_items.append(txt)
                         used_annotated = True
                 except Exception:
                     pass
@@ -844,10 +873,13 @@ class UbuntuAutonomousAgent:
                     with _timed_phase(obs_timings, "ocr"):
                         try:
                             raw_ocr_rows = self.spatial.extract_screen_text_ocr(screenshot) or []
-                            for row in raw_ocr_rows[:35]:
-                                txt = self.sanitize_screen_text(row.get("text", ""))
-                                if txt:
-                                    ocr_items.append(txt)
+                            for row in raw_ocr_rows[:50]:
+                                if isinstance(row, dict):
+                                    txt = self.sanitize_screen_text(row.get("text", ""))
+                                    if txt:
+                                        if len(ocr_items) < 35:
+                                            ocr_items.append(txt)
+                                        ocr_rows_with_coords.append({**row, "text": txt})
                         except Exception:
                             pass
                 if hasattr(self.spatial, "capture_and_annotate"):
@@ -867,15 +899,38 @@ class UbuntuAutonomousAgent:
                 except Exception:
                     pass
 
+        fallback_size = (0, 0)
+        if screenshot is not None and hasattr(screenshot, "size"):
+            try:
+                sz = screenshot.size
+                if isinstance(sz, (list, tuple)) and len(sz) == 2:
+                    fallback_size = (int(sz[0]), int(sz[1]))
+            except Exception:
+                fallback_size = (0, 0)
+
+        if isinstance(raw_native_size, (list, tuple)) and len(raw_native_size) == 2:
+            native_size = (int(raw_native_size[0]), int(raw_native_size[1]))
+        else:
+            native_size = fallback_size
+
+        if isinstance(raw_vision_size, (list, tuple)) and len(raw_vision_size) == 2:
+            vision_size = (int(raw_vision_size[0]), int(raw_vision_size[1]))
+        else:
+            vision_size = fallback_size if fallback_size != (0, 0) else native_size
+
         return {
             "active_window": active_title,
             "windows": win_list,
             "screenshot": screenshot,
             "ocr_text": ocr_items,
+            "ocr_items": ocr_rows_with_coords,
             "marks": mark_dict,
             "catalog_text": catalog_text,
             "som_image_b64": som_image_b64,
             "screen_dhash": screen_dhash,
+            "vision_scale": float(vision_scale),
+            "native_size": native_size,
+            "vision_size": vision_size,
             "obs_timing": {
                 "capture": obs_timings["capture"],
                 "ocr": obs_timings["ocr"],
@@ -990,27 +1045,46 @@ class UbuntuAutonomousAgent:
         target_label = str(args.get("target_label") or "").strip()
         target_key = ""
 
-        if "mark_id" in args and args.get("mark_id") is not None:
+        raw_mid = args.get("mark_id")
+        if "mark_id" in args and raw_mid is not None and not isinstance(raw_mid, bool):
             try:
-                mark_id = int(args["mark_id"])
+                mark_id = int(raw_mid)
                 target_key = f"mark:{mark_id}"
-                if mark_id in marks and not target_label:
+                if mark_id in marks and isinstance(marks[mark_id], dict) and not target_label:
                     target_label = str(marks[mark_id].get("name") or "").strip()
             except (ValueError, TypeError):
                 mark_id = None
-        elif args.get("x") is not None and args.get("y") is not None:
+        elif (
+            args.get("x") is not None
+            and args.get("y") is not None
+            and not isinstance(args.get("x"), bool)
+            and not isinstance(args.get("y"), bool)
+        ):
             try:
-                px = int(args["x"])
-                py = int(args["y"])
+                px = int(round(float(args["x"])))
+                py = int(round(float(args["y"])))
                 target_key = f"xy:{px // 12},{py // 12}"
                 if not target_label and marks:
                     for mid, mdata in marks.items():
-                        bx, by, bw, bh = mdata.get("bbox", (0, 0, 0, 0))
+                        if not isinstance(mdata, dict):
+                            continue
+                        raw_bbox = mdata.get("bbox")
+                        if not (isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4):
+                            continue
+                        try:
+                            bx, by, bw, bh = (
+                                int(raw_bbox[0]),
+                                int(raw_bbox[1]),
+                                int(raw_bbox[2]),
+                                int(raw_bbox[3]),
+                            )
+                        except (TypeError, ValueError):
+                            continue
                         if bx <= px <= (bx + bw) and by <= py <= (by + bh):
                             mark_id = int(mid)
                             target_label = str(mdata.get("name") or "").strip()
                             break
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 pass
         elif act == "press_key":
             target_key = f"key:{str(args.get('key') or '').lower().strip()}"
@@ -1319,12 +1393,11 @@ class UbuntuAutonomousAgent:
         # 3. Slight coordinate offset retry if we know coordinates
         cx: Optional[int] = None
         cy: Optional[int] = None
-        if mark_id is not None and mark_id in marks:
-            cx = int(marks[mark_id].get("center_x", 0))
-            cy = int(marks[mark_id].get("center_y", 0))
+        if mark_id is not None and mark_id in marks and isinstance(marks[mark_id], dict):
+            cx, cy = self._extract_entry_center(marks[mark_id])
         elif args.get("x") is not None and args.get("y") is not None:
-            cx = int(args["x"])
-            cy = int(args["y"])
+            cx = self._parse_coord(args.get("x"))
+            cy = self._parse_coord(args.get("y"))
 
         if cx is not None and cy is not None:
             offset_key = f"xy:{(cx + 18) // 12},{(cy + 8) // 12}"
@@ -1333,7 +1406,13 @@ class UbuntuAutonomousAgent:
                     _with_plan_meta({
                         "thought": f"Trying slight cursor offset ({cx + 18}, {cy + 8}) after no change at ({cx}, {cy}).",
                         "action": "click",
-                        "args": {"x": cx + 18, "y": cy + 8, "move_duration": 0.25, "hover_delay": 0.1},
+                        "args": {
+                            "x": cx + 18,
+                            "y": cy + 8,
+                            "coord_space": "native",
+                            "move_duration": 0.25,
+                            "hover_delay": 0.1,
+                        },
                     }),
                     True,
                 )
@@ -1442,9 +1521,10 @@ class UbuntuAutonomousAgent:
             return self._consecutive_planner_failures
 
         if self.planner_fn is not None:
-            planned = self.planner_fn(plan_ctx)
+            planned = _normalize_plan_output(self.planner_fn(plan_ctx))
             if isinstance(planned, dict) and planned.get("action"):
-                _reset_failures()
+                if str(planned.get("action") or "").strip().lower() not in POINTER_ACTIONS:
+                    _reset_failures()
                 return planned
 
         # Fast-path deterministic messaging goals without waiting on LLM roundtrip when no custom steering/skill changed goal
@@ -1478,7 +1558,9 @@ class UbuntuAutonomousAgent:
                         self.model_mgr.plan_ubuntu_vision_step,
                         candidate_kwargs,
                     )
-                    vlm_plan = self.model_mgr.plan_ubuntu_vision_step(goal, **call_kwargs)
+                    vlm_plan = _normalize_plan_output(
+                        self.model_mgr.plan_ubuntu_vision_step(goal, **call_kwargs)
+                    )
                 except Exception:
                     vlm_plan = None
 
@@ -1487,7 +1569,8 @@ class UbuntuAutonomousAgent:
 
             if isinstance(vlm_plan, dict) and vlm_plan.get("action") in ALLOWED_AUTONOMOUS_ACTIONS:
                 self._planner_warm = True
-                _reset_failures()
+                if vlm_plan.get("action") not in POINTER_ACTIONS:
+                    _reset_failures()
                 return vlm_plan
 
             failures = _record_failure()
@@ -1508,16 +1591,416 @@ class UbuntuAutonomousAgent:
     # Action Execution on Ubuntu Hands
     # ------------------------------------------------------------------
 
-    def _resolve_mark_xy(self, mark_id: Any, obs: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], str]:
+    @staticmethod
+    def _parse_float(val: Any) -> Optional[float]:
+        if val is None or isinstance(val, bool):
+            return None
         try:
-            mid = int(mark_id)
-        except (ValueError, TypeError):
-            return None, None, ""
-        marks = obs.get("marks") if isinstance(obs.get("marks"), dict) else {}
+            fval = float(val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(fval):
+            return None
+        return fval
+
+    @classmethod
+    def _parse_coord(cls, val: Any) -> Optional[int]:
+        fval = cls._parse_float(val)
+        if fval is None:
+            return None
+        return int(round(fval))
+
+    @staticmethod
+    def _parse_mark_id(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float):
+            if math.isfinite(val) and val.is_integer():
+                return int(val)
+            return None
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            try:
+                return int(s)
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _extract_entry_center(cls, entry: Any) -> Tuple[Optional[int], Optional[int]]:
+        if not isinstance(entry, dict):
+            return None, None
+        cx = cls._parse_coord(entry.get("center_x"))
+        cy = cls._parse_coord(entry.get("center_y"))
+        if cx is not None and cy is not None:
+            return cx, cy
+        raw_bbox = entry.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            bx = cls._parse_float(raw_bbox[0])
+            by = cls._parse_float(raw_bbox[1])
+            bw = cls._parse_float(raw_bbox[2])
+            bh = cls._parse_float(raw_bbox[3])
+            if None not in (bx, by, bw, bh) and bw >= 0.0 and bh >= 0.0:
+                return int(round(bx + bw / 2.0)), int(round(by + bh / 2.0))
+        return None, None
+
+    @classmethod
+    def _lookup_mark_entry(cls, marks: Any, raw_mark_id: Any) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+        mid = cls._parse_mark_id(raw_mark_id)
+        if mid is None or not isinstance(marks, dict):
+            return None, None
         target = marks.get(mid)
-        if not target:
+        if target is None:
+            target = marks.get(str(mid))
+        if isinstance(target, dict):
+            return mid, target
+        return None, None
+
+    @classmethod
+    def _match_label_target(
+        cls,
+        label_str: str,
+        marks: Any,
+        ocr_items: Any,
+    ) -> Optional[Tuple[int, int, Optional[int], str]]:
+        lbl = str(label_str or "").strip()
+        if not lbl:
+            return None
+        lbl_low = lbl.lower()
+        lbl_tokens = set(re.findall(r"[a-z0-9]{2,}", lbl_low))
+
+        def _best_from_candidates(cands: List[Tuple[str, int, int, Optional[int]]]) -> Optional[Tuple[int, int, Optional[int], str]]:
+            if not cands:
+                return None
+            # 1. Exact case-insensitive match
+            for name, cx, cy, mid in cands:
+                if name.lower() == lbl_low:
+                    return cx, cy, mid, name
+            # 2. Substring match
+            sub_matches: List[Tuple[int, int, int, int, Optional[int], str]] = []
+            for name, cx, cy, mid in cands:
+                nlow = name.lower()
+                if lbl_low in nlow or nlow in lbl_low:
+                    sub_matches.append((abs(len(nlow) - len(lbl_low)), len(nlow), cx, cy, mid, name))
+            if sub_matches:
+                sub_matches.sort(key=lambda x: (x[0], x[1]))
+                _, _, cx, cy, mid, name = sub_matches[0]
+                return cx, cy, mid, name
+            # 3. Token overlap
+            if lbl_tokens:
+                tok_matches: List[Tuple[int, int, int, int, Optional[int], str]] = []
+                for name, cx, cy, mid in cands:
+                    ntoks = set(re.findall(r"[a-z0-9]{2,}", name.lower()))
+                    overlap = len(lbl_tokens & ntoks)
+                    if overlap > 0:
+                        tok_matches.append((-overlap, len(name), cx, cy, mid, name))
+                if tok_matches:
+                    tok_matches.sort(key=lambda x: (x[0], x[1]))
+                    _, _, cx, cy, mid, name = tok_matches[0]
+                    return cx, cy, mid, name
+            return None
+
+        mark_cands: List[Tuple[str, int, int, Optional[int]]] = []
+        if isinstance(marks, dict):
+            for raw_id, mdata in marks.items():
+                if not isinstance(mdata, dict):
+                    continue
+                name = str(mdata.get("name") or "").strip()
+                if not name:
+                    continue
+                cx, cy = cls._extract_entry_center(mdata)
+                if cx is None or cy is None:
+                    continue
+                mid = cls._parse_mark_id(raw_id)
+                mark_cands.append((name, cx, cy, mid))
+        matched = _best_from_candidates(mark_cands)
+        if matched is not None:
+            return matched
+
+        ocr_cands: List[Tuple[str, int, int, Optional[int]]] = []
+        if isinstance(ocr_items, list):
+            for item in ocr_items:
+                if not isinstance(item, dict):
+                    continue
+                txt = str(item.get("text") or "").strip()
+                if not txt:
+                    continue
+                cx, cy = cls._extract_entry_center(item)
+                if cx is None or cy is None:
+                    continue
+                ocr_cands.append((txt, cx, cy, None))
+        return _best_from_candidates(ocr_cands)
+
+    @classmethod
+    def _resolve_pointer_target(
+        cls,
+        action: str,
+        args: Dict[str, Any],
+        obs: Dict[str, Any],
+        *,
+        screen_size: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
+        act = str(action or "").strip().lower()
+        params = args if isinstance(args, dict) else {}
+        obs_dict = obs if isinstance(obs, dict) else {}
+        marks = obs_dict.get("marks") if isinstance(obs_dict.get("marks"), dict) else {}
+        ocr_items = obs_dict.get("ocr_items") if isinstance(obs_dict.get("ocr_items"), list) else []
+
+        # Determine screen bounds (sw, sh)
+        sw: Optional[int] = None
+        sh: Optional[int] = None
+        for cand_sz in (
+            obs_dict.get("native_size"),
+            screen_size,
+            getattr(obs_dict.get("screenshot"), "size", None),
+        ):
+            if isinstance(cand_sz, (list, tuple)) and len(cand_sz) == 2:
+                w_val = cls._parse_coord(cand_sz[0])
+                h_val = cls._parse_coord(cand_sz[1])
+                if w_val is not None and h_val is not None and w_val > 0 and h_val > 0:
+                    sw, sh = w_val, h_val
+                    break
+
+        def _clamp(x_val: int, y_val: int) -> Tuple[int, int]:
+            cx = max(0, min(int(x_val), sw - 1)) if (sw is not None and sw > 0) else max(0, int(x_val))
+            cy = max(0, min(int(y_val), sh - 1)) if (sh is not None and sh > 0) else max(0, int(y_val))
+            return cx, cy
+
+        raw_scale = cls._parse_float(obs_dict.get("vision_scale"))
+        v_scale = raw_scale if (raw_scale is not None and raw_scale > 0.0) else 1.0
+        raw_vsize = obs_dict.get("vision_size")
+        vw = vh = 0
+        if isinstance(raw_vsize, (list, tuple)) and len(raw_vsize) == 2:
+            vw_p = cls._parse_coord(raw_vsize[0])
+            vh_p = cls._parse_coord(raw_vsize[1])
+            if vw_p is not None and vh_p is not None and vw_p > 0 and vh_p > 0:
+                vw, vh = vw_p, vh_p
+        coord_space = str(params.get("coord_space") or "").strip().lower()
+
+        def _in_vision_canvas(fx: float, fy: float) -> bool:
+            if vw > 0 and vh > 0:
+                return 0.0 <= fx <= float(vw) and 0.0 <= fy <= float(vh)
+            return 0.0 <= fx <= 1280.0 and 0.0 <= fy <= 720.0
+
+        def _scale_pair(fx: float, fy: float, force_no_scale: bool = False) -> Tuple[int, int, str]:
+            if not force_no_scale and (0.0 < v_scale < 1.0) and coord_space != "native" and _in_vision_canvas(fx, fy):
+                return int(round(fx / v_scale)), int(round(fy / v_scale)), "scaled_vlm"
+            return int(round(fx)), int(round(fy)), "args"
+
+        base_lbl = str(params.get("target_label") or "").strip()
+
+        def _unresolved() -> Dict[str, Any]:
+            return {
+                "resolved": False,
+                "at_current": False,
+                "x": None,
+                "y": None,
+                "x1": None,
+                "y1": None,
+                "x2": None,
+                "y2": None,
+                "mark_id": None,
+                "target_label": base_lbl,
+                "coord_source": "unresolved",
+                "reason": "pointer action without coordinates",
+            }
+
+        # Rule 0 — at_current=True
+        if bool(params.get("at_current")) is True:
+            if act in ("click", "double_click", "right_click", "hover", "move"):
+                return {
+                    "resolved": True,
+                    "at_current": True,
+                    "x": None,
+                    "y": None,
+                    "x1": None,
+                    "y1": None,
+                    "x2": None,
+                    "y2": None,
+                    "mark_id": None,
+                    "target_label": base_lbl,
+                    "coord_source": "at_current",
+                    "reason": "",
+                }
+
+        # Special handling for drag (requires start + end coordinates)
+        if act == "drag":
+            fx1 = cls._parse_float(params.get("x1"))
+            fy1 = cls._parse_float(params.get("y1"))
+            fx2 = cls._parse_float(params.get("x2"))
+            fy2 = cls._parse_float(params.get("y2"))
+            if None not in (fx1, fy1, fx2, fy2):
+                both_in_vision = (
+                    (0.0 < v_scale < 1.0)
+                    and coord_space != "native"
+                    and _in_vision_canvas(fx1, fy1)
+                    and _in_vision_canvas(fx2, fy2)
+                )
+                rx1, ry1, src1 = _scale_pair(fx1, fy1, force_no_scale=not both_in_vision)
+                rx2, ry2, _ = _scale_pair(fx2, fy2, force_no_scale=not both_in_vision)
+                cx1, cy1 = _clamp(rx1, ry1)
+                cx2, cy2 = _clamp(rx2, ry2)
+                return {
+                    "resolved": True,
+                    "at_current": False,
+                    "x": cx1,
+                    "y": cy1,
+                    "x1": cx1,
+                    "y1": cy1,
+                    "x2": cx2,
+                    "y2": cy2,
+                    "mark_id": None,
+                    "target_label": base_lbl,
+                    "coord_source": src1,
+                    "reason": "",
+                }
+
+            # Fallback endpoints via from_mark_id/to_mark_id or from_label/to_label
+            def _resolve_drag_endpoint(mid_key: str, lbl_key: str) -> Optional[Tuple[int, int, str]]:
+                mid, entry = cls._lookup_mark_entry(marks, params.get(mid_key))
+                if entry is not None:
+                    ex, ey = cls._extract_entry_center(entry)
+                    if ex is not None and ey is not None:
+                        return (*_clamp(ex, ey), "mark_id")
+                lbl_val = str(params.get(lbl_key) or "").strip()
+                if lbl_val:
+                    m = cls._match_label_target(lbl_val, marks, ocr_items)
+                    if m is not None:
+                        return (*_clamp(m[0], m[1]), "label")
+                return None
+
+            ep1 = _resolve_drag_endpoint("from_mark_id", "from_label")
+            ep2 = _resolve_drag_endpoint("to_mark_id", "to_label")
+            if ep1 is not None and ep2 is not None:
+                c_src = "mark_id" if (ep1[2] == "mark_id" and ep2[2] == "mark_id") else "label"
+                return {
+                    "resolved": True,
+                    "at_current": False,
+                    "x": ep1[0],
+                    "y": ep1[1],
+                    "x1": ep1[0],
+                    "y1": ep1[1],
+                    "x2": ep2[0],
+                    "y2": ep2[1],
+                    "mark_id": None,
+                    "target_label": base_lbl,
+                    "coord_source": c_src,
+                    "reason": "",
+                }
+            return _unresolved()
+
+        # Single-point actions: click, double_click, right_click, hover, move, click_mark
+        # Step A — Numeric x and y in args
+        fx = cls._parse_float(params.get("x"))
+        fy = cls._parse_float(params.get("y"))
+        if fx is not None and fy is not None:
+            rx, ry, src = _scale_pair(fx, fy)
+            cx, cy = _clamp(rx, ry)
+            mid_opt = cls._parse_mark_id(params.get("mark_id"))
+            return {
+                "resolved": True,
+                "at_current": False,
+                "x": cx,
+                "y": cy,
+                "x1": None,
+                "y1": None,
+                "x2": None,
+                "y2": None,
+                "mark_id": mid_opt,
+                "target_label": base_lbl,
+                "coord_source": src,
+                "reason": "",
+            }
+
+        # Step B — mark_id in args resolved against CURRENT obs["marks"]
+        mid, entry = cls._lookup_mark_entry(marks, params.get("mark_id"))
+        if mid is not None and entry is not None:
+            mx, my = cls._extract_entry_center(entry)
+            if mx is not None and my is not None:
+                cx, cy = _clamp(mx, my)
+                lbl = base_lbl or str(entry.get("name") or "").strip()
+                return {
+                    "resolved": True,
+                    "at_current": False,
+                    "x": cx,
+                    "y": cy,
+                    "x1": None,
+                    "y1": None,
+                    "x2": None,
+                    "y2": None,
+                    "mark_id": mid,
+                    "target_label": lbl,
+                    "coord_source": "mark_id",
+                    "reason": "",
+                }
+
+        # Step C — target_label matched against CURRENT obs["marks"] / obs["ocr_items"]
+        if base_lbl:
+            matched = cls._match_label_target(base_lbl, marks, ocr_items)
+            if matched is not None:
+                lx, ly, matched_mid, matched_name = matched
+                cx, cy = _clamp(lx, ly)
+                return {
+                    "resolved": True,
+                    "at_current": False,
+                    "x": cx,
+                    "y": cy,
+                    "x1": None,
+                    "y1": None,
+                    "x2": None,
+                    "y2": None,
+                    "mark_id": matched_mid,
+                    "target_label": matched_name or base_lbl,
+                    "coord_source": "label",
+                    "reason": "",
+                }
+
+        # Step D — bbox centre in args
+        raw_bbox = params.get("bbox")
+        bx = by = bw = bh = None
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            bx = cls._parse_float(raw_bbox[0])
+            by = cls._parse_float(raw_bbox[1])
+            bw = cls._parse_float(raw_bbox[2])
+            bh = cls._parse_float(raw_bbox[3])
+        elif isinstance(raw_bbox, dict):
+            bx = cls._parse_float(raw_bbox.get("x"))
+            by = cls._parse_float(raw_bbox.get("y"))
+            bw = cls._parse_float(raw_bbox.get("w") if "w" in raw_bbox else raw_bbox.get("width"))
+            bh = cls._parse_float(raw_bbox.get("h") if "h" in raw_bbox else raw_bbox.get("height"))
+        if None not in (bx, by, bw, bh) and bw >= 0.0 and bh >= 0.0:
+            bcx = bx + bw / 2.0
+            bcy = by + bh / 2.0
+            rx, ry, _ = _scale_pair(bcx, bcy)
+            cx, cy = _clamp(rx, ry)
+            return {
+                "resolved": True,
+                "at_current": False,
+                "x": cx,
+                "y": cy,
+                "x1": None,
+                "y1": None,
+                "x2": None,
+                "y2": None,
+                "mark_id": None,
+                "target_label": base_lbl,
+                "coord_source": "bbox",
+                "reason": "",
+            }
+
+        # Step E — Unresolved
+        return _unresolved()
+
+    def _resolve_mark_xy(self, mark_id: Any, obs: Dict[str, Any]) -> Tuple[Optional[int], Optional[int], str]:
+        mid, target = self._lookup_mark_entry(obs.get("marks") if isinstance(obs, dict) else {}, mark_id)
+        if mid is None or target is None:
             return None, None, ""
-        return target.get("center_x"), target.get("center_y"), str(target.get("name") or "")
+        cx, cy = self._extract_entry_center(target)
+        return cx, cy, str(target.get("name") or "")
 
     def _execute_action(
         self,
@@ -1526,6 +2009,7 @@ class UbuntuAutonomousAgent:
         obs: Dict[str, Any],
         *,
         cancel_event: Optional[threading.Event] = None,
+        resolved_target: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if self.gui is None:
             return {"status": "error", "message": "Remote Ubuntu GUI agent is not connected."}
@@ -1535,6 +2019,25 @@ class UbuntuAutonomousAgent:
         is_remote = bool(getattr(self.gui, "is_remote", False))
         default_move_dur = 0.28 if is_remote else 0.0
         default_hover_dly = 0.08 if is_remote else 0.0
+
+        res_tgt: Optional[Dict[str, Any]] = None
+        if act in POINTER_ACTIONS:
+            res_tgt = (
+                resolved_target
+                if isinstance(resolved_target, dict)
+                else self._resolve_pointer_target(
+                    act,
+                    params,
+                    obs,
+                    screen_size=getattr(self.gui, "_last_screen_size", None),
+                )
+            )
+            if not res_tgt.get("resolved"):
+                return {
+                    "status": "error",
+                    "error": "pointer_without_coordinates",
+                    "message": "pointer action without coordinates",
+                }
 
         if act == "launch_app":
             app = str(params.get("app") or "").strip()
@@ -1566,89 +2069,139 @@ class UbuntuAutonomousAgent:
             return {"status": "success" if ok else "error", "focused": ok}
 
         if act == "move":
-            x, y = params.get("x"), params.get("y")
-            if (x is None or y is None) and params.get("mark_id") is not None:
-                x, y, _ = self._resolve_mark_xy(params.get("mark_id"), obs)
-            if x is None or y is None:
-                return {"status": "error", "message": "move requires valid x, y or mark_id."}
+            assert res_tgt is not None
             dur = float(params.get("duration", 0.3))
-            if hasattr(self.gui, "move"):
-                return self.gui.move(int(x), int(y), duration=dur)
-            return {"status": "error", "message": "Remote GUI agent does not support move."}
+            if not hasattr(self.gui, "move"):
+                return {"status": "error", "message": "Remote GUI agent does not support move."}
+            if res_tgt.get("at_current"):
+                cand = {"x": None, "y": None, "duration": dur, "at_current": True}
+                kw = _filter_kwargs_for_callable(self.gui.move, cand)
+                if "at_current" in kw:
+                    return self.gui.move(**kw)
+                return {"status": "success", "action": "move", "at_current": True}
+            kw = _filter_kwargs_for_callable(
+                self.gui.move,
+                {"x": int(res_tgt["x"]), "y": int(res_tgt["y"]), "duration": dur},
+            )
+            return self.gui.move(**kw)
 
         if act == "hover":
-            if params.get("mark_id") is not None and hasattr(self.gui, "hover_mark"):
-                mid = int(params["mark_id"])
-                dur = float(params.get("duration", 0.35))
-                dwell = float(params.get("dwell_sec", 0.25))
-                return self.gui.hover_mark(mid, obs.get("marks") or {}, duration=dur, dwell_sec=dwell)
-            x, y = params.get("x"), params.get("y")
-            if (x is None or y is None) and params.get("mark_id") is not None:
-                x, y, _ = self._resolve_mark_xy(params.get("mark_id"), obs)
-            if x is None or y is None:
-                return {"status": "error", "message": "hover requires valid x, y or mark_id."}
+            assert res_tgt is not None
             dur = float(params.get("duration", 0.35))
             dwell = float(params.get("dwell_sec", 0.25))
+            if (
+                res_tgt.get("coord_source") == "mark_id"
+                and res_tgt.get("mark_id") is not None
+                and hasattr(self.gui, "hover_mark")
+            ):
+                mid = int(res_tgt["mark_id"])
+                return self.gui.hover_mark(mid, obs.get("marks") or {}, duration=dur, dwell_sec=dwell)
+            if res_tgt.get("at_current"):
+                if hasattr(self.gui, "hover"):
+                    cand = {"x": None, "y": None, "duration": dur, "dwell_sec": dwell, "at_current": True}
+                    kw = _filter_kwargs_for_callable(self.gui.hover, cand)
+                    if "at_current" in kw:
+                        return self.gui.hover(**kw)
+                return {"status": "success", "action": "hover", "at_current": True}
+            rx, ry = int(res_tgt["x"]), int(res_tgt["y"])
             if hasattr(self.gui, "hover"):
-                return self.gui.hover(int(x), int(y), duration=dur, dwell_sec=dwell)
+                kw = _filter_kwargs_for_callable(
+                    self.gui.hover,
+                    {"x": rx, "y": ry, "duration": dur, "dwell_sec": dwell},
+                )
+                return self.gui.hover(**kw)
             if hasattr(self.gui, "move"):
-                return self.gui.move(int(x), int(y), duration=dur)
+                return self.gui.move(rx, ry, duration=dur)
             return {"status": "success", "action": "hover", "fallback": "noop"}
 
         if act == "click":
-            cand = {
-                "x": params.get("x"),
-                "y": params.get("y"),
+            assert res_tgt is not None
+            cand: Dict[str, Any] = {
+                "x": res_tgt.get("x"),
+                "y": res_tgt.get("y"),
                 "button": str(params.get("button") or "left"),
                 "clicks": int(params.get("clicks", 1)),
                 "move_duration": float(params.get("move_duration", default_move_dur)),
                 "hover_delay": float(params.get("hover_delay", default_hover_dly)),
             }
+            if res_tgt.get("at_current"):
+                cand["at_current"] = True
             kw = _filter_kwargs_for_callable(self.gui.click, cand)
             return self.gui.click(**kw)
 
         if act == "double_click":
-            x, y = params.get("x"), params.get("y")
-            if (x is None or y is None) and params.get("mark_id") is not None:
-                x, y, _ = self._resolve_mark_xy(params.get("mark_id"), obs)
+            assert res_tgt is not None
             move_dur = float(params.get("move_duration", default_move_dur))
             hover_dly = float(params.get("hover_delay", default_hover_dly))
+            btn = str(params.get("button") or "left")
             if hasattr(self.gui, "double_click"):
-                cand = {"x": x, "y": y, "button": str(params.get("button") or "left"), "move_duration": move_dur, "hover_delay": hover_dly}
+                cand = {
+                    "x": res_tgt.get("x"),
+                    "y": res_tgt.get("y"),
+                    "button": btn,
+                    "move_duration": move_dur,
+                    "hover_delay": hover_dly,
+                }
+                if res_tgt.get("at_current"):
+                    cand["at_current"] = True
                 kw = _filter_kwargs_for_callable(self.gui.double_click, cand)
                 return self.gui.double_click(**kw)
-            cand = {"x": x, "y": y, "button": str(params.get("button") or "left"), "clicks": 2, "move_duration": move_dur, "hover_delay": hover_dly}
+            cand = {
+                "x": res_tgt.get("x"),
+                "y": res_tgt.get("y"),
+                "button": btn,
+                "clicks": 2,
+                "move_duration": move_dur,
+                "hover_delay": hover_dly,
+            }
+            if res_tgt.get("at_current"):
+                cand["at_current"] = True
             kw = _filter_kwargs_for_callable(self.gui.click, cand)
             return self.gui.click(**kw)
 
         if act == "right_click":
-            x, y = params.get("x"), params.get("y")
-            if (x is None or y is None) and params.get("mark_id") is not None:
-                x, y, _ = self._resolve_mark_xy(params.get("mark_id"), obs)
+            assert res_tgt is not None
             move_dur = float(params.get("move_duration", default_move_dur))
             hover_dly = float(params.get("hover_delay", default_hover_dly))
             if hasattr(self.gui, "right_click"):
-                cand = {"x": x, "y": y, "move_duration": move_dur, "hover_delay": hover_dly}
+                cand = {
+                    "x": res_tgt.get("x"),
+                    "y": res_tgt.get("y"),
+                    "move_duration": move_dur,
+                    "hover_delay": hover_dly,
+                }
+                if res_tgt.get("at_current"):
+                    cand["at_current"] = True
                 kw = _filter_kwargs_for_callable(self.gui.right_click, cand)
                 return self.gui.right_click(**kw)
-            cand = {"x": x, "y": y, "button": "right", "clicks": 1, "move_duration": move_dur, "hover_delay": hover_dly}
+            cand = {
+                "x": res_tgt.get("x"),
+                "y": res_tgt.get("y"),
+                "button": "right",
+                "clicks": 1,
+                "move_duration": move_dur,
+                "hover_delay": hover_dly,
+            }
+            if res_tgt.get("at_current"):
+                cand["at_current"] = True
             kw = _filter_kwargs_for_callable(self.gui.click, cand)
             return self.gui.click(**kw)
 
         if act == "drag":
+            assert res_tgt is not None
             if hasattr(self.gui, "drag"):
                 return self.gui.drag(
-                    int(params.get("x1", 0)),
-                    int(params.get("y1", 0)),
-                    int(params.get("x2", 0)),
-                    int(params.get("y2", 0)),
+                    int(res_tgt["x1"]),
+                    int(res_tgt["y1"]),
+                    int(res_tgt["x2"]),
+                    int(res_tgt["y2"]),
                     duration=float(params.get("duration", 0.3)),
                     button=str(params.get("button") or "left"),
                 )
             return {"status": "error", "message": "Remote GUI agent does not support drag."}
 
         if act == "click_mark":
-            mid = int(params.get("mark_id", 0))
+            assert res_tgt is not None
             marks = obs.get("marks") or {}
             cand = {
                 "button": str(params.get("button") or "left"),
@@ -1656,13 +2209,18 @@ class UbuntuAutonomousAgent:
                 "move_duration": float(params.get("move_duration", default_move_dur)),
                 "hover_delay": float(params.get("hover_delay", default_hover_dly)),
             }
-            if hasattr(self.gui, "click_mark"):
+            if (
+                res_tgt.get("coord_source") == "mark_id"
+                and res_tgt.get("mark_id") is not None
+                and hasattr(self.gui, "click_mark")
+            ):
+                mid = int(res_tgt["mark_id"])
                 kw = _filter_kwargs_for_callable(self.gui.click_mark, cand)
                 return self.gui.click_mark(mid, marks, **kw)
-            cx, cy, _ = self._resolve_mark_xy(mid, obs)
-            if cx is None or cy is None:
-                return {"status": "error", "message": f"Mark [{mid}] not found in Set-of-Mark index."}
-            click_kw = _filter_kwargs_for_callable(self.gui.click, {"x": cx, "y": cy, **cand})
+            click_kw = _filter_kwargs_for_callable(
+                self.gui.click,
+                {"x": int(res_tgt["x"]), "y": int(res_tgt["y"]), **cand},
+            )
             return self.gui.click(**click_kw)
 
         if act == "type_text":
@@ -1996,6 +2554,7 @@ class UbuntuAutonomousAgent:
                 # Phase: plan
                 if self._is_cancelled(st):
                     break
+                prev_planner_failures = st.consecutive_planner_failures
                 with _timed_phase(timings, "plan"):
                     plan = self._plan_next_step(
                         clean_goal,
@@ -2014,11 +2573,13 @@ class UbuntuAutonomousAgent:
                 # Phase: repair
                 repair_attempted = False
                 plan, repair_attempted = self._maybe_repair_repeated_failure(plan, obs, st)
+                plan = _normalize_plan_output(plan)
                 if self._is_cancelled(st):
                     break
 
                 act = str(plan.get("action") or "done").strip().lower()
-                args = plan.get("args") if isinstance(plan.get("args"), dict) else {}
+                raw_args = plan.get("args") if isinstance(plan.get("args"), dict) else {}
+                args = dict(raw_args)
                 thought = str(plan.get("thought") or "").strip()
                 tag = plan.get("tag")
                 mark_id, target_label, target_key = self._resolve_target_label_and_key(act, args, obs)
@@ -2332,6 +2893,154 @@ class UbuntuAutonomousAgent:
                         self._last_run_result = copy.deepcopy(out)
                     return out
 
+                # Phase: pointer target resolution (Milestone 7.2)
+                resolved_pointer: Optional[Dict[str, Any]] = None
+                coord_source = ""
+                resolved_x: Optional[int] = None
+                resolved_y: Optional[int] = None
+                if act in POINTER_ACTIONS:
+                    gui_screen_sz = getattr(self.gui, "_last_screen_size", None) if self.gui is not None else None
+                    resolved_pointer = self._resolve_pointer_target(
+                        act,
+                        args,
+                        obs,
+                        screen_size=gui_screen_sz,
+                    )
+                    if not resolved_pointer.get("resolved"):
+                        st.last_pointer_outcome = "unresolved"
+                        st.consecutive_planner_failures = prev_planner_failures + 1
+                        st.failed_attempts.append({
+                            "screen_dhash": obs.get("screen_dhash", ""),
+                            "action": act,
+                            "target_key": target_key or f"unresolved:{act}",
+                            "target_label": target_label,
+                            "reason": "pointer action without coordinates",
+                        })
+                        unres_lesson = f"{act} returned without valid coordinates; specify mark_id or explicit x, y."
+                        if unres_lesson not in st.failure_lessons:
+                            st.failure_lessons.append(unres_lesson)
+
+                        step_timing = self._build_step_timing(timings, plan, step_t0)
+                        step_rec = {
+                            "step": step_num,
+                            "action": act,
+                            "tag": tag,
+                            "args": copy.deepcopy(args),
+                            "thought": thought,
+                            "tier": "green",
+                            "risk_tier": "green",
+                            "status": "error",
+                            "error": "pointer action without coordinates",
+                            "result": {
+                                "status": "error",
+                                "error": "pointer_without_coordinates",
+                                "message": "pointer action without coordinates",
+                            },
+                            "active_window": window_title,
+                            "mark_id": mark_id,
+                            "target_label": target_label,
+                            "element_type": element_type,
+                            "window_title": window_title,
+                            "coord_source": "unresolved",
+                            "resolved_x": None,
+                            "resolved_y": None,
+                            "verification": "error",
+                            "screen_changed": False,
+                            "dhash_distance": 0,
+                            "change_ratio": 0.0,
+                            "retry_reason": "pointer action without coordinates",
+                            "reflection": unres_lesson,
+                            "repair_attempted": repair_attempted,
+                            "train_mode": eff_train_mode,
+                            "timing": copy.deepcopy(step_timing),
+                            "timestamp": _utc_now_iso(),
+                        }
+                        st.steps.append(step_rec)
+                        self._write_audit({
+                            "event": "step",
+                            "job_id": jid,
+                            "step": step_num,
+                            "action": act,
+                            "risk_tier": "green",
+                            "status": "error",
+                            "verification": "error",
+                            "coord_source": "unresolved",
+                            "resolved_x": None,
+                            "resolved_y": None,
+                            "repair_attempted": repair_attempted,
+                            "timing": copy.deepcopy(step_timing),
+                        })
+
+                        if st.consecutive_planner_failures >= 2:
+                            help_msg = "Planner returned pointer action without coordinates twice; needs help"
+                            with st.cond:
+                                st.paused = True
+                                st.status = JobStatus.PAUSED.value
+                                st.summary = help_msg
+                            if self.gui and hasattr(self.gui, "release_all_inputs"):
+                                try:
+                                    self.gui.release_all_inputs()
+                                except Exception:
+                                    pass
+                            self._sync_task_client(st)
+                            self._write_audit({
+                                "event": "needs_help",
+                                "job_id": jid,
+                                "step": step_num,
+                                "summary": help_msg,
+                            })
+                            if on_step_callback:
+                                try:
+                                    on_step_callback(jid, copy.deepcopy(step_rec))
+                                except Exception:
+                                    pass
+                            if not self._wait_while_paused(st):
+                                break
+                            st.consecutive_planner_failures = 0
+                            current_obs = None
+                            continue
+
+                        self._sync_task_client(st)
+                        if on_step_callback:
+                            try:
+                                on_step_callback(jid, copy.deepcopy(step_rec))
+                            except Exception:
+                                pass
+                        current_obs = obs
+                        continue
+
+                    # Pointer target resolved cleanly
+                    st.consecutive_planner_failures = 0
+                    coord_source = str(resolved_pointer.get("coord_source") or "")
+                    resolved_x = resolved_pointer.get("x")
+                    resolved_y = resolved_pointer.get("y")
+                    if resolved_pointer.get("at_current"):
+                        args["at_current"] = True
+                    elif act == "drag":
+                        args["x1"] = resolved_pointer.get("x1")
+                        args["y1"] = resolved_pointer.get("y1")
+                        args["x2"] = resolved_pointer.get("x2")
+                        args["y2"] = resolved_pointer.get("y2")
+                    else:
+                        if resolved_x is not None and resolved_y is not None:
+                            args["x"] = resolved_x
+                            args["y"] = resolved_y
+                        if resolved_pointer.get("mark_id") is not None:
+                            args["mark_id"] = resolved_pointer["mark_id"]
+                        if resolved_pointer.get("target_label"):
+                            args["target_label"] = resolved_pointer["target_label"]
+
+                    if resolved_pointer.get("mark_id") is not None:
+                        mark_id = resolved_pointer["mark_id"]
+                    if resolved_pointer.get("target_label"):
+                        target_label = str(resolved_pointer["target_label"]).strip()
+                    if not target_key:
+                        if mark_id is not None:
+                            target_key = f"mark:{mark_id}"
+                        elif resolved_x is not None and resolved_y is not None:
+                            target_key = f"xy:{int(resolved_x) // 12},{int(resolved_y) // 12}"
+                    element_type = self._resolve_element_type(mark_id, args, obs)
+
                 # Phase: approval (Risk classification & Green/Amber/Red gating)
                 if self._is_cancelled(st):
                     break
@@ -2426,7 +3135,13 @@ class UbuntuAutonomousAgent:
                 if self._is_cancelled(st):
                     break
                 with _timed_phase(timings, "execute"):
-                    res = self._execute_action(act, args, obs, cancel_event=st.cancel_event)
+                    res = self._execute_action(
+                        act,
+                        args,
+                        obs,
+                        cancel_event=st.cancel_event,
+                        resolved_target=resolved_pointer,
+                    )
                 if self._is_cancelled(st):
                     break
                 ok = res.get("status") != "error"
@@ -2561,6 +3276,9 @@ class UbuntuAutonomousAgent:
                     "target_label": target_label,
                     "element_type": element_type,
                     "window_title": window_title or str(after_obs.get("active_window") or ""),
+                    "coord_source": coord_source,
+                    "resolved_x": resolved_x,
+                    "resolved_y": resolved_y,
                     "verification": verification,
                     "screen_changed": screen_changed,
                     "dhash_distance": dhash_distance,

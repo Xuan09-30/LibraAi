@@ -764,6 +764,9 @@ class SpatialGroundingEngine:
                 "catalog_text": "(no screenshot available)",
                 "ocr_ms": 0.0,
                 "som_ms": 0.0,
+                "vision_scale": 1.0,
+                "native_size": (0, 0),
+                "vision_size": (0, 0),
             }
 
         t_ocr0 = time.perf_counter()
@@ -802,6 +805,12 @@ class SpatialGroundingEngine:
             except Exception:
                 pass
         som_ms = round((time.perf_counter() - t_som0) * 1000.0, 2)
+        if som_img is not None and hasattr(som_img, "size"):
+            vision_size = tuple(int(v) for v in som_img.size)
+        elif proc_img is not None and hasattr(proc_img, "size"):
+            vision_size = tuple(int(v) for v in proc_img.size)
+        else:
+            vision_size = (int(native_w), int(native_h))
 
         return {
             "image": som_img or screenshot_img,
@@ -812,6 +821,9 @@ class SpatialGroundingEngine:
             "catalog_text": self.format_marks_catalog(mark_dict),
             "ocr_ms": ocr_ms,
             "som_ms": som_ms,
+            "vision_scale": float(scale),
+            "native_size": (int(native_w), int(native_h)),
+            "vision_size": vision_size,
         }
 
     def grab_fast_frame(self) -> Optional[Any]:
