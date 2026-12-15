@@ -22,6 +22,11 @@ import requests
 
 from tools.remote_gui_control import (
     DEFAULT_REMOTE_EXECUTOR_CONFIG,
+    REQUIRED_EXECUTOR_ROUTES,
+    check_node_routes,
+    format_outdated_build_message,
+    format_outdated_executor_message,
+    is_outdated_executor_build,
     is_remote_token_configured,
     load_remote_executor_config,
 )
@@ -353,23 +358,70 @@ class RemoteTaskClient:
     ) -> Dict[str, Any]:
         if not self.base_url:
             raise RuntimeError("Remote Ubuntu node host is not configured.")
+        method_upper = method.upper()
+        clean_path = "/" + path.split("?", 1)[0].lstrip("/")
         url = f"{self.base_url}{path}"
         resp = self._session.request(
-            method=method.upper(),
+            method=method_upper,
             url=url,
             json=payload,
             headers=self._headers(),
             timeout=timeout or self.timeout_sec,
         )
         if resp.status_code >= 400:
+            body: Dict[str, Any] = {}
             detail = ""
             try:
-                body = resp.json()
-                detail = body.get("detail") or str(body)
+                parsed = resp.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+                    detail = str(parsed.get("detail") or parsed.get("error") or parsed)
+                else:
+                    detail = str(parsed)
             except Exception:
                 detail = (resp.text or "")[:200]
-            err = RuntimeError(self._sanitize_error(f"Remote node HTTP {resp.status_code}: {detail}"))
+
+            err_code = body.get("error")
+            tried = body.get("tried") if isinstance(body.get("tried"), list) else None
+            outdated = False
+            missing_routes: Optional[List[str]] = None
+
+            if resp.status_code == 404 and err_code == "app_not_found":
+                tried_txt = ", ".join(str(t) for t in tried) if tried else str(body.get("app") or "")
+                msg = f"{method_upper} {clean_path} -> 404: app_not_found"
+                if tried_txt:
+                    msg += f" (tried: {tried_txt})"
+            elif resp.status_code == 404:
+                msg = f"{method_upper} {clean_path} -> 404: {detail or 'Not Found'}"
+                if clean_path not in ("/version", "/health"):
+                    try:
+                        ver = self.fetch_version(timeout=min(2.5, float(timeout or self.timeout_sec)))
+                        if ver.get("outdated"):
+                            outdated = True
+                            missing_routes = list(ver.get("missing_routes") or [])
+                            if clean_path not in missing_routes and ver.get("version_missing"):
+                                missing_routes = [clean_path] + missing_routes
+                            missing_for_msg = (
+                                [clean_path]
+                                if (ver.get("version_missing") or clean_path in missing_routes)
+                                else missing_routes
+                            )
+                            msg = f"{method_upper} {clean_path} -> 404: {format_outdated_executor_message(missing_for_msg)}"
+                    except Exception:
+                        pass
+            else:
+                msg = f"{method_upper} {clean_path} -> {resp.status_code}: {detail}"
+
+            err = RuntimeError(self._sanitize_error(msg))
             setattr(err, "status_code", resp.status_code)
+            if err_code is not None:
+                setattr(err, "error_code", err_code)
+            if tried is not None:
+                setattr(err, "tried", tried)
+            if outdated:
+                setattr(err, "outdated", True)
+            if missing_routes is not None:
+                setattr(err, "missing_routes", missing_routes)
             raise err
         data = resp.json()
         return data if isinstance(data, dict) else {"result": data}
@@ -385,6 +437,123 @@ class RemoteTaskClient:
         except Exception as exc:
             return {"ok": False, "healthy": False, "error": self._sanitize_error(exc)}
 
+    def fetch_version(self, timeout: Optional[float] = None) -> Dict[str, Any]:
+        eff_timeout = timeout or 2.5
+        try:
+            data = self._request_json("GET", "/version", timeout=eff_timeout)
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 404:
+                missing: List[str] = list(REQUIRED_EXECUTOR_ROUTES)
+                health_routes: Optional[List[str]] = None
+                try:
+                    hdata = self._request_json("GET", "/health", timeout=eff_timeout)
+                    if isinstance(hdata, dict) and isinstance(hdata.get("routes"), list):
+                        health_routes = [str(r) for r in hdata["routes"]]
+                        missing = check_node_routes(health_routes)
+                        if "/version" not in missing:
+                            missing = ["/version"] + missing
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "version_missing": True,
+                    "missing_routes": missing,
+                    "routes": health_routes or [],
+                    "launch_dry_run": False,
+                    "message": format_outdated_executor_message(["/version"]),
+                }
+            return {
+                "ok": False,
+                "outdated": False,
+                "missing_routes": [],
+                "error": self._sanitize_error(exc),
+                "status_code": status_code,
+            }
+
+        raw_proto = data.get("protocol")
+        proto: Optional[int] = None
+        if raw_proto is not None and not isinstance(raw_proto, bool):
+            try:
+                proto = int(raw_proto)
+            except (TypeError, ValueError):
+                proto = None
+        build = data.get("build")
+        launch_dry_run = bool(data.get("launch_dry_run", False))
+
+        routes = data.get("routes")
+        if isinstance(routes, list):
+            missing = check_node_routes(routes)
+            if missing:
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "missing_routes": missing,
+                    "routes": list(routes),
+                    "protocol": raw_proto,
+                    "build": build,
+                    "launch_dry_run": launch_dry_run,
+                    "message": format_outdated_executor_message(missing),
+                }
+            if (proto is not None and proto < 2) or is_outdated_executor_build(build):
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "missing_routes": [],
+                    "routes": list(routes),
+                    "protocol": raw_proto,
+                    "build": build,
+                    "launch_dry_run": launch_dry_run,
+                    "message": format_outdated_build_message(build),
+                }
+            return {
+                "ok": True,
+                "outdated": False,
+                "missing_routes": [],
+                "routes": list(routes),
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": "",
+            }
+
+        if proto is not None and proto < 2:
+            return {
+                "ok": False,
+                "outdated": True,
+                "version_missing": True,
+                "missing_routes": list(REQUIRED_EXECUTOR_ROUTES),
+                "routes": [],
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": format_outdated_executor_message(["/version"]),
+            }
+
+        if is_outdated_executor_build(build):
+            return {
+                "ok": False,
+                "outdated": True,
+                "missing_routes": [],
+                "routes": [],
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": format_outdated_build_message(build),
+            }
+
+        return {
+            "ok": True,
+            "outdated": False,
+            "missing_routes": [],
+            "routes": [],
+            "protocol": raw_proto,
+            "build": build,
+            "launch_dry_run": launch_dry_run,
+            "message": "",
+        }
+
     def fetch_capabilities(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         try:
             data = self._request_json("GET", "/capabilities", timeout=timeout or 4.0)
@@ -398,6 +567,9 @@ class RemoteTaskClient:
             return {"ok": True, **data}
         except Exception as exc:
             return {"ok": False, "error": self._sanitize_error(exc)}
+
+    async def afetch_version(self, timeout: Optional[float] = None) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.fetch_version, timeout)
 
     async def afetch_capabilities(self, timeout: Optional[float] = None) -> Dict[str, Any]:
         return await asyncio.to_thread(self.fetch_capabilities, timeout)
@@ -501,6 +673,7 @@ class RemoteTaskClient:
         steps: Optional[List[Dict[str, Any]]] = None,
         append_step: Optional[Dict[str, Any]] = None,
         current_step: Optional[int] = None,
+        max_steps: Optional[int] = None,
         pause_after_step: Optional[bool] = None,
         pending_approval: Any = ...,
     ) -> Optional[OffloadJobRecord]:
@@ -522,6 +695,8 @@ class RemoteTaskClient:
                 record.steps.append(copy.deepcopy(append_step))
             if current_step is not None:
                 record.current_step = int(current_step)
+            if max_steps is not None:
+                record.max_steps = max(1, int(max_steps))
             if pause_after_step is not None:
                 record.pause_after_step = bool(pause_after_step)
             if pending_approval is not ...:

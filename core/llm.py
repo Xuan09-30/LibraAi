@@ -21,7 +21,13 @@ from core.text_cleaner import normalize_for_tts
 from tools.places_engine import PlacesDiscoveryEngine
 from tools.system_monitor import SystemMonitor
 from tools.file_manager import FileManager
-from core.model_manager import ModelManager
+from core.model_manager import (
+    ModelManager,
+    OLLAMA_NUM_CTX_DEFAULT,
+    OLLAMA_NUM_CTX_GAMING,
+    get_model_num_ctx,
+    resolve_ollama_host,
+)
 from tools.clipboard_agent import ClipboardAgent
 from tools.document_rag import DocumentRAGEngine
 from tools.security_scanner import SecurityScanner
@@ -81,8 +87,8 @@ def extract_valid_json(text: str) -> dict:
 
 
 class LocalLLM:
-    def __init__(self, host="http://localhost:11434"):
-        self.host = host
+    def __init__(self, host: Optional[str] = None):
+        self.host = resolve_ollama_host(host)
         self.models = {
             "router": "qwen3:8b",
             "chat": "qwen3:8b",
@@ -820,14 +826,15 @@ class LocalLLM:
                 or self.vram_governor.is_pre_game_mode()
             ):
                 return
+            warmup_model = self.models.get("chat", "qwen3:8b")
             requests.post(
                 f"{self.host}/api/chat",
                 json={
-                    "model": self.models.get("chat", "qwen3:8b"),
+                    "model": warmup_model,
                     "messages": [{"role": "user", "content": "hi"}],
                     "stream": False,
                     "keep_alive": "15m",
-                    "options": {"num_predict": 1}
+                    "options": {"num_predict": 1, "num_ctx": get_model_num_ctx(warmup_model)}
                 },
                 timeout=10
             )
@@ -1002,7 +1009,7 @@ class LocalLLM:
 
             opts["num_gpu"] = 0
             opts["num_thread"] = max_threads
-            opts["num_ctx"] = min(int(opts.get("num_ctx", 2048)), 2048)
+            opts["num_ctx"] = min(int(opts.get("num_ctx", OLLAMA_NUM_CTX_GAMING)), OLLAMA_NUM_CTX_GAMING)
             opts["num_predict"] = min(int(opts.get("num_predict", 128)), 128)
             return cpu_model, cpu_ka, opts, True
 
@@ -1058,7 +1065,7 @@ class LocalLLM:
 
         base_options = {
             "temperature": temp,
-            "num_ctx": 8192,           # 8192 context window for expanded reasoning
+            "num_ctx": get_model_num_ctx(model),
             "num_predict": num_predict # Voice turnaround
         }
         target_model, resolved_ka, resolved_opts, started_in_gaming = self._prepare_ollama_target(
@@ -1151,7 +1158,7 @@ class LocalLLM:
         target_model, resolved_ka, resolved_opts, started_in_gaming = self._prepare_ollama_target(
             model=req_model,
             keep_alive="15m",
-            options={"temperature": 0.7, "num_ctx": 8192, "num_predict": 256},
+            options={"temperature": 0.7, "num_ctx": get_model_num_ctx(req_model), "num_predict": 256},
             as_json=False,
         )
         if target_model is None:
@@ -1268,7 +1275,7 @@ class LocalLLM:
         target_model, resolved_ka, resolved_opts, started_in_gaming = self._prepare_ollama_target(
             model=req_model,
             keep_alive=req_ka,
-            options={"temperature": 0.7, "num_ctx": 8192, "num_predict": 256},
+            options={"temperature": 0.7, "num_ctx": get_model_num_ctx(req_model), "num_predict": 256},
             as_json=False,
         )
         if target_model is None:

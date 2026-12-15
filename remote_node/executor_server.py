@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -33,14 +34,15 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
     PIL_AVAILABLE = True
 except ImportError:
     Image = None
+    ImageDraw = None
     PIL_AVAILABLE = False
 
 try:
@@ -58,6 +60,19 @@ except ImportError:
     PSUTIL_AVAILABLE = False
 
 _SERVER_START_TIME = time.monotonic()
+
+EXECUTOR_PROTOCOL_VERSION = 2
+EXECUTOR_BUILD_ID = "2026-12-15-v2.3"
+
+
+class AppNotFoundError(RuntimeError):
+    """Raised when a requested application binary cannot be resolved on the node."""
+
+    def __init__(self, app: str, tried: Optional[List[str]] = None, message: Optional[str] = None):
+        self.app = str(app or "")
+        self.tried = list(tried or [])
+        tried_txt = ", ".join(self.tried) if self.tried else self.app
+        super().__init__(message or f"Application '{self.app}' not found (tried: {tried_txt}).")
 
 
 PLACEHOLDER_TOKENS = frozenset({
@@ -123,17 +138,35 @@ def is_valid_server_token(token: Optional[str]) -> bool:
 # Pydantic Request Models
 # ---------------------------------------------------------------------------
 
+def _reject_bool_coord(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("Boolean is not a valid coordinate")
+    return v
+
+
 class MoveRequest(BaseModel):
-    x: int = Field(..., ge=0)
-    y: int = Field(..., ge=0)
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.0, ge=0.0, le=3.0)
+    at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
 
 class HoverRequest(BaseModel):
-    x: int = Field(..., ge=0)
-    y: int = Field(..., ge=0)
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.35, ge=0.0, le=3.0)
     dwell_sec: float = Field(0.25, ge=0.0, le=5.0)
+    at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
 
 class ClickRequest(BaseModel):
@@ -144,6 +177,12 @@ class ClickRequest(BaseModel):
     verify_change: bool = Field(True)
     move_duration: float = Field(0.0, ge=0.0, le=3.0)
     hover_delay: float = Field(0.0, ge=0.0, le=5.0)
+    at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
     @field_validator("button")
     @classmethod
@@ -161,6 +200,12 @@ class DoubleClickRequest(BaseModel):
     verify_change: bool = Field(True)
     move_duration: float = Field(0.0, ge=0.0, le=3.0)
     hover_delay: float = Field(0.0, ge=0.0, le=5.0)
+    at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
     @field_validator("button")
     @classmethod
@@ -172,12 +217,18 @@ class DoubleClickRequest(BaseModel):
 
 
 class DragRequest(BaseModel):
-    x1: int = Field(..., ge=0)
-    y1: int = Field(..., ge=0)
-    x2: int = Field(..., ge=0)
-    y2: int = Field(..., ge=0)
+    x1: Optional[int] = Field(None, ge=0)
+    y1: Optional[int] = Field(None, ge=0)
+    x2: Optional[int] = Field(None, ge=0)
+    y2: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.3, ge=0.0, le=5.0)
     button: str = Field("left")
+    at_current: bool = Field(False)
+
+    @field_validator("x1", "y1", "x2", "y2", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
     @field_validator("button")
     @classmethod
@@ -264,6 +315,7 @@ class AppLaunchRequest(BaseModel):
     args: List[str] = Field(default_factory=list)
     url: Optional[str] = Field(None, max_length=2048)
     focus_if_running: bool = Field(True)
+    dry_run: bool = Field(False)
 
     @field_validator("url")
     @classmethod
@@ -433,7 +485,7 @@ class ExecutorBackend:
                         k, v = line.split("=", 1)
                         coords[k.strip()] = v.strip()
                 if "X" in coords and "Y" in coords:
-                    return int(coords["X"]), int(coords["Y"])
+                    return int(float(coords["X"])), int(float(coords["Y"]))
             except Exception:
                 pass
         return 0, 0
@@ -844,6 +896,27 @@ class ExecutorBackend:
         self.press_key("enter")
         return {"status": "success", "action": "browser_navigate", "url": clean_url, "method": "address_bar"}
 
+    @staticmethod
+    def _chrome_launch_flags() -> List[str]:
+        """
+        Builds Chrome/Chromium launch flags to avoid interactive GNOME Keyring prompts
+        (configurable via EXECUTOR_CHROME_PASSWORD_STORE and EXECUTOR_CHROME_EXTRA_FLAGS).
+        """
+        flags: List[str] = []
+        pw_store = os.environ.get("EXECUTOR_CHROME_PASSWORD_STORE", "basic").strip().lower()
+        if pw_store not in ("", "none", "default", "system"):
+            flags.append(f"--password-store={pw_store}")
+        flags.extend(["--no-first-run", "--no-default-browser-check"])
+        extra = os.environ.get("EXECUTOR_CHROME_EXTRA_FLAGS", "").strip()
+        if extra:
+            try:
+                for tok in shlex.split(extra):
+                    if tok and tok not in flags:
+                        flags.append(tok)
+            except Exception:
+                pass
+        return flags
+
     def launch_browser(self, url: Optional[str] = None, cdp_port: Optional[int] = None) -> Dict[str, Any]:
         port = int(cdp_port or self.default_cdp_port)
         status = self.get_browser_status(cdp_port=port)
@@ -873,8 +946,7 @@ class ExecutorBackend:
             binary,
             f"--remote-debugging-port={port}",
             f"--user-data-dir={self.browser_profile_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
+            *self._chrome_launch_flags(),
             "--disable-dev-shm-usage",
             "--start-maximized",
         ]
@@ -923,8 +995,12 @@ class ExecutorBackend:
         "spotify": ["spotify"],
         "vscode": ["code"],
         "code": ["code"],
-        "terminal": ["xfce4-terminal", "gnome-terminal", "konsole", "xterm"],
+        "terminal": ["xfce4-terminal", "x-terminal-emulator", "gnome-terminal", "konsole", "xterm"],
         "files": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+        "file manager": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+        "file system": ["thunar", "nautilus", "dolphin", "pcmanfm"],
+        "text editor": ["mousepad", "gedit", "xed", "kate", "nano"],
+        "editor": ["mousepad", "gedit", "xed", "code"],
     }
 
     _WEB_APP_FALLBACK_URLS: Dict[str, str] = {
@@ -1033,12 +1109,14 @@ class ExecutorBackend:
         args: Optional[List[str]] = None,
         url: Optional[str] = None,
         focus_if_running: bool = True,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """Launches or focuses any installed Linux GUI application or web app cleanly (no shell=True)."""
         clean = str(app or "").strip()
         if not clean or any(ch in clean for ch in (";", "|", "&", "`", "$", "\n", "\r")):
             raise ValueError(f"Unsafe or empty application name: {app!r}")
         low = clean.lower()
+        tried: List[str] = []
 
         # 1. Focus existing window if already running
         if focus_if_running:
@@ -1046,6 +1124,19 @@ class ExecutorBackend:
                 w_title = str(win.get("title") or "")
                 w_cls = str(win.get("wm_class") or "")
                 if low in w_title.lower() or low in w_cls.lower():
+                    cmd_desc = [w_title or clean]
+                    if dry_run:
+                        return {
+                            "status": "success",
+                            "dry_run": True,
+                            "already_running": True,
+                            "pid": win.get("pid", 0),
+                            "app": clean,
+                            "command": cmd_desc,
+                            "window_title": w_title,
+                            "navigated_url": url or "",
+                            "method": "focus",
+                        }
                     self.focus_window(w_title or clean)
                     nav_info: Dict[str, Any] = {}
                     if url and low in ("chrome", "chromium", "google-chrome", "browser"):
@@ -1058,6 +1149,7 @@ class ExecutorBackend:
                         "already_running": True,
                         "pid": win.get("pid", 0),
                         "app": clean,
+                        "command": cmd_desc,
                         "window_title": w_title,
                         "navigated_url": url or "",
                         "method": nav_info.get("method", "focus"),
@@ -1065,14 +1157,74 @@ class ExecutorBackend:
 
         # 2. Browser special-case (keeps CDP debug port)
         if low in ("chrome", "chromium", "google-chrome", "browser"):
-            res = self.launch_browser(url=url)
+            if dry_run:
+                status = self.get_browser_status()
+                binary = self.find_browser_binary()
+                if not binary and low == "browser":
+                    for cand in self._FRIENDLY_APP_MAP["browser"]:
+                        if cand not in tried:
+                            tried.append(cand)
+                        found = shutil.which(cand)
+                        if found:
+                            binary = found
+                            break
+                elif not binary:
+                    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                        if cand not in tried:
+                            tried.append(cand)
+                if status.get("running") or binary:
+                    extra_flags = self._chrome_launch_flags() if (binary and ("chrome" in os.path.basename(binary).lower() or "chromium" in os.path.basename(binary).lower())) else self._chrome_launch_flags()
+                    cmd = [binary or clean] + extra_flags + ([str(url)] if url else [])
+                    return {
+                        "status": "success",
+                        "dry_run": True,
+                        "already_running": bool(status.get("running")),
+                        "app": clean,
+                        "command": cmd,
+                        "window_title": "Chrome",
+                    }
+                raise AppNotFoundError(clean, tried)
+
+            try:
+                res = self.launch_browser(url=url)
+            except RuntimeError as exc:
+                for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                    if cand not in tried:
+                        tried.append(cand)
+                if low == "browser":
+                    if "firefox" not in tried:
+                        tried.append("firefox")
+                    ff = shutil.which("firefox")
+                    if ff:
+                        cmd = [ff] + [str(a) for a in (args or [])] + ([str(url)] if url else [])
+                        proc = subprocess.Popen(
+                            cmd,
+                            env=self._x11_env(),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                        time.sleep(0.4)
+                        return {
+                            "status": "success",
+                            "already_running": False,
+                            "pid": proc.pid,
+                            "app": clean,
+                            "command": cmd,
+                            "window_title": self.get_active_window_title() or "Firefox",
+                        }
+                raise AppNotFoundError(clean, tried, str(exc)) from exc
             res.setdefault("app", clean)
             res.setdefault("window_title", "Chrome")
+            res.setdefault("command", [res.get("binary") or clean] + self._chrome_launch_flags() + ([str(url)] if url else []))
             return res
 
         # 3. Resolve binary from friendly map, PATH, or web-app fallback
+        candidates = list(self._FRIENDLY_APP_MAP.get(low, [clean] if clean == low else [clean, low]))
         resolved_bin: Optional[str] = None
-        for cand in self._FRIENDLY_APP_MAP.get(low, [clean, low]):
+        for cand in candidates:
+            if cand not in tried:
+                tried.append(cand)
             found = shutil.which(cand)
             if found:
                 resolved_bin = found
@@ -1081,16 +1233,52 @@ class ExecutorBackend:
         if not resolved_bin:
             web_url = url or self._WEB_APP_FALLBACK_URLS.get(low)
             if web_url:
-                res = self.launch_browser(url=web_url)
+                if dry_run:
+                    browser_bin = self.find_browser_binary()
+                    status = self.get_browser_status()
+                    if browser_bin or status.get("running"):
+                        return {
+                            "status": "success",
+                            "dry_run": True,
+                            "app": clean,
+                            "command": [browser_bin or "chrome", web_url],
+                            "fallback_web_app": web_url,
+                            "window_title": clean.title(),
+                        }
+                    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                        if cand not in tried:
+                            tried.append(cand)
+                    raise AppNotFoundError(clean, tried)
+                try:
+                    res = self.launch_browser(url=web_url)
+                except RuntimeError as exc:
+                    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+                        if cand not in tried:
+                            tried.append(cand)
+                    raise AppNotFoundError(clean, tried, str(exc)) from exc
                 res["app"] = clean
                 res["fallback_web_app"] = web_url
                 res.setdefault("window_title", clean.title())
+                res.setdefault("command", [res.get("binary") or "chrome", web_url])
                 return res
-            raise RuntimeError(f"Application '{clean}' is not installed on this Ubuntu node.")
+            raise AppNotFoundError(clean, tried)
 
-        cmd = [resolved_bin] + [str(a) for a in (args or [])]
+        base_flags: List[str] = []
+        bin_base = os.path.basename(resolved_bin).lower()
+        if "chrome" in bin_base or "chromium" in bin_base:
+            base_flags = self._chrome_launch_flags()
+        cmd = [resolved_bin] + base_flags + [str(a) for a in (args or [])]
         if url:
             cmd.append(str(url))
+        if dry_run:
+            return {
+                "status": "success",
+                "dry_run": True,
+                "already_running": False,
+                "app": clean,
+                "command": cmd,
+                "window_title": clean.title(),
+            }
         proc = subprocess.Popen(
             cmd,
             env=self._x11_env(),
@@ -1104,6 +1292,7 @@ class ExecutorBackend:
             "already_running": False,
             "pid": proc.pid,
             "app": clean,
+            "command": cmd,
             "window_title": self.get_active_window_title() or clean.title(),
         }
 
@@ -1268,6 +1457,11 @@ class ExecutorBackend:
             "smooth_click": True,
             "drag": True,
             "browser_navigate": True,
+            "strict_pointer_coords": True,
+            "cursor_readback": True,
+            "cursor_endpoint": True,
+            "screenshot_cursor_overlay": True,
+            "chrome_basic_password_store": True,
             "supported_targets": targets,
         }
 
@@ -1437,13 +1631,26 @@ def create_app(
                 )
         return jid
 
+    def _registered_routes() -> List[str]:
+        return sorted(
+            {
+                r.path
+                for r in app.routes
+                if hasattr(r, "methods") and not str(getattr(r, "path", "")).startswith("/openapi")
+            }
+        )
+
     @app.get("/health", dependencies=[Depends(require_auth)])
     def health() -> Dict[str, Any]:
         w, h = exec_backend.get_screen_size()
         browser = exec_backend.get_browser_status()
         return {
             "status": "ok",
-            "protocol_version": 2,
+            "protocol_version": EXECUTOR_PROTOCOL_VERSION,
+            "protocol": EXECUTOR_PROTOCOL_VERSION,
+            "build": EXECUTOR_BUILD_ID,
+            "routes": _registered_routes(),
+            "launch_dry_run": True,
             "display": exec_backend.display,
             "screen_size": [w, h],
             "mss_available": MSS_AVAILABLE,
@@ -1452,6 +1659,22 @@ def create_app(
             "wmctrl_available": exec_backend.has_wmctrl(),
             "browser_running": bool(browser.get("running")),
             "cdp_port": browser.get("cdp_port", exec_backend.default_cdp_port),
+        }
+
+    @app.get("/version", dependencies=[Depends(require_auth)])
+    def version() -> Dict[str, Any]:
+        return {
+            "protocol": EXECUTOR_PROTOCOL_VERSION,
+            "build": EXECUTOR_BUILD_ID,
+            "routes": _registered_routes(),
+            "launch_dry_run": True,
+            "capabilities": [
+                "strict_pointer_coords",
+                "cursor_readback",
+                "cursor_endpoint",
+                "screenshot_cursor_overlay",
+                "chrome_basic_password_store",
+            ],
         }
 
     @app.get("/screen_size", dependencies=[Depends(require_auth)])
@@ -1463,6 +1686,11 @@ def create_app(
     def mouse_position() -> Dict[str, Any]:
         x, y = exec_backend.get_mouse_position()
         return {"x": x, "y": y}
+
+    @app.get("/cursor", dependencies=[Depends(require_auth)])
+    def cursor_position() -> Dict[str, Any]:
+        cx, cy = exec_backend.get_mouse_position()
+        return {"x": cx, "y": cy, "cursor_x": cx, "cursor_y": cy}
 
     @app.get("/active_window", dependencies=[Depends(require_auth)])
     def active_window() -> Dict[str, Any]:
@@ -1477,6 +1705,8 @@ def create_app(
         y: Optional[int] = Query(None, ge=0),
         w: Optional[int] = Query(None, ge=1),
         h: Optional[int] = Query(None, ge=1),
+        cursor: bool = Query(False),
+        include_cursor: Optional[bool] = Query(None),
     ) -> Response:
         try:
             bbox = (x, y, w, h) if None not in (x, y, w, h) else None
@@ -1486,6 +1716,43 @@ def create_app(
                 screen_w, screen_h = exec_backend.get_screen_size()
             else:
                 screen_w, screen_h = orig_w, orig_h
+
+            draw_cursor = bool(cursor or include_cursor)
+            if draw_cursor and PIL_AVAILABLE and ImageDraw is not None:
+                try:
+                    px, py = exec_backend.get_mouse_position()
+                    cx = int(px) - int(bbox[0]) if bbox is not None else int(px)
+                    cy = int(py) - int(bbox[1]) if bbox is not None else int(py)
+                    if 0 <= cx < orig_w and 0 <= cy < orig_h:
+                        if getattr(img, "mode", "RGB") not in ("RGB", "RGBA"):
+                            img = img.convert("RGB")
+                        draw = ImageDraw.Draw(img)
+                        r_outer = 5
+                        r_inner = 4
+                        draw.line(
+                            [(max(0, cx - r_outer), cy), (min(orig_w - 1, cx + r_outer), cy)],
+                            fill=(16, 16, 16),
+                            width=1,
+                        )
+                        draw.line(
+                            [(cx, max(0, cy - r_outer)), (cx, min(orig_h - 1, cy + r_outer))],
+                            fill=(16, 16, 16),
+                            width=1,
+                        )
+                        draw.line(
+                            [(max(0, cx - r_inner), cy), (min(orig_w - 1, cx + r_inner), cy)],
+                            fill=(255, 200, 0),
+                            width=1,
+                        )
+                        draw.line(
+                            [(cx, max(0, cy - r_inner)), (cx, min(orig_h - 1, cy + r_inner))],
+                            fill=(255, 200, 0),
+                            width=1,
+                        )
+                        draw.point((cx, cy), fill=(255, 255, 255))
+                except Exception:
+                    pass
+
             if max_width > 0 and orig_w > max_width:
                 scale = max_width / float(orig_w)
                 new_h = max(1, int(orig_h * scale))
@@ -1512,17 +1779,61 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Screenshot failed: {e}")
 
+    def _missing_coords_response(action: str, detail: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "missing_coordinates",
+                "action": action,
+                "detail": detail,
+            },
+        )
+
+    def _attach_cursor_readback(res: Any) -> Dict[str, Any]:
+        out = dict(res) if isinstance(res, dict) else {"status": "success", "result": res}
+        cx, cy = exec_backend.get_mouse_position()
+        out["cursor_x"] = int(cx)
+        out["cursor_y"] = int(cy)
+        out["cursor"] = {"x": int(cx), "y": int(cy)}
+        return out
+
     @app.post("/move", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def move(req: MoveRequest) -> Dict[str, Any]:
+    def move(req: MoveRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response("move", "x and y coordinates are required unless at_current=true.")
+        else:
+            tx, ty = req.x, req.y
         try:
-            return exec_backend.move(req.x, req.y, duration=req.duration)
+            res = exec_backend.move(tx, ty, duration=req.duration)
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.post("/hover", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def hover(req: HoverRequest) -> Dict[str, Any]:
+    def hover(req: HoverRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response("hover", "x and y coordinates are required unless at_current=true.")
+        else:
+            tx, ty = req.x, req.y
         try:
-            return exec_backend.hover(req.x, req.y, duration=req.duration, dwell_sec=req.dwell_sec)
+            res = exec_backend.hover(tx, ty, duration=req.duration, dwell_sec=req.dwell_sec)
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -1555,29 +1866,52 @@ def create_app(
         return exec_backend.click(**kwargs)
 
     @app.post("/click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def click(req: ClickRequest) -> Dict[str, Any]:
+    def click(req: ClickRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response("click", "x and y coordinates are required unless at_current=true.")
+        else:
+            tx, ty = req.x, req.y
         try:
-            return _call_backend_click(
-                x=req.x,
-                y=req.y,
+            res = _call_backend_click(
+                x=tx,
+                y=ty,
                 button=req.button,
                 clicks=req.clicks,
                 verify_change=req.verify_change,
                 move_duration=req.move_duration,
                 hover_delay=req.hover_delay,
             )
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.post("/double_click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def double_click(req: DoubleClickRequest) -> Dict[str, Any]:
+    def double_click(req: DoubleClickRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response(
+                    "double_click",
+                    "x and y coordinates are required unless at_current=true.",
+                )
+        else:
+            tx, ty = req.x, req.y
         try:
             if hasattr(exec_backend, "double_click"):
                 sig = inspect.signature(exec_backend.double_click)
                 has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                 dc_kwargs: Dict[str, Any] = {
-                    "x": req.x,
-                    "y": req.y,
+                    "x": tx,
+                    "y": ty,
                     "button": req.button,
                     "verify_change": req.verify_change,
                 }
@@ -1585,23 +1919,39 @@ def create_app(
                     dc_kwargs["move_duration"] = req.move_duration
                 if has_var_kw or "hover_delay" in sig.parameters:
                     dc_kwargs["hover_delay"] = req.hover_delay
-                return exec_backend.double_click(**dc_kwargs)
-            return _call_backend_click(
-                x=req.x,
-                y=req.y,
-                button=req.button,
-                clicks=2,
-                verify_change=req.verify_change,
-                move_duration=req.move_duration,
-                hover_delay=req.hover_delay,
-            )
+                res = exec_backend.double_click(**dc_kwargs)
+            else:
+                res = _call_backend_click(
+                    x=tx,
+                    y=ty,
+                    button=req.button,
+                    clicks=2,
+                    verify_change=req.verify_change,
+                    move_duration=req.move_duration,
+                    hover_delay=req.hover_delay,
+                )
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.post("/drag", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def drag(req: DragRequest) -> Dict[str, Any]:
+    def drag(req: DragRequest):
+        if None in (req.x1, req.y1, req.x2, req.y2):
+            if req.at_current and req.x1 is None and req.y1 is None and req.x2 is not None and req.y2 is not None:
+                sx, sy = exec_backend.get_mouse_position()
+                ex, ey = req.x2, req.y2
+            else:
+                return _missing_coords_response("drag", "x1, y1, x2, and y2 coordinates are required.")
+        else:
+            sx, sy, ex, ey = req.x1, req.y1, req.x2, req.y2
         try:
-            return exec_backend.drag(req.x1, req.y1, req.x2, req.y2, duration=req.duration, button=req.button)
+            res = exec_backend.drag(sx, sy, ex, ey, duration=req.duration, button=req.button)
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -1682,13 +2032,30 @@ def create_app(
         return {"apps": exec_backend.list_installed_apps()}
 
     @app.post("/apps/launch", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def launch_app(req: AppLaunchRequest) -> Dict[str, Any]:
+    def launch_app(req: AppLaunchRequest):
         try:
-            return exec_backend.launch_app(
-                req.app,
-                args=req.args,
-                url=req.url,
-                focus_if_running=req.focus_if_running,
+            kwargs: Dict[str, Any] = {
+                "args": req.args,
+                "url": req.url,
+                "focus_if_running": req.focus_if_running,
+            }
+            try:
+                sig = inspect.signature(exec_backend.launch_app)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if has_var_kw or "dry_run" in sig.parameters:
+                    kwargs["dry_run"] = req.dry_run
+            except Exception:
+                pass
+            return exec_backend.launch_app(req.app, **kwargs)
+        except AppNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "app_not_found",
+                    "app": exc.app,
+                    "tried": exc.tried,
+                    "detail": f"Application '{exc.app}' not found (tried: {', '.join(exc.tried) or exc.app})",
+                },
             )
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
