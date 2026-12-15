@@ -24,7 +24,9 @@ from tools.remote_gui_control import (
     DEFAULT_REMOTE_EXECUTOR_CONFIG,
     REQUIRED_EXECUTOR_ROUTES,
     check_node_routes,
+    format_outdated_build_message,
     format_outdated_executor_message,
+    is_outdated_executor_build,
     is_remote_token_configured,
     load_remote_executor_config,
 )
@@ -470,33 +472,75 @@ class RemoteTaskClient:
                 "status_code": status_code,
             }
 
+        raw_proto = data.get("protocol")
+        proto: Optional[int] = None
+        if raw_proto is not None and not isinstance(raw_proto, bool):
+            try:
+                proto = int(raw_proto)
+            except (TypeError, ValueError):
+                proto = None
+        build = data.get("build")
+        launch_dry_run = bool(data.get("launch_dry_run", False))
+
         routes = data.get("routes")
         if isinstance(routes, list):
             missing = check_node_routes(routes)
-            outdated = len(missing) > 0
+            if missing:
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "missing_routes": missing,
+                    "routes": list(routes),
+                    "protocol": raw_proto,
+                    "build": build,
+                    "launch_dry_run": launch_dry_run,
+                    "message": format_outdated_executor_message(missing),
+                }
+            if (proto is not None and proto < 2) or is_outdated_executor_build(build):
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "missing_routes": [],
+                    "routes": list(routes),
+                    "protocol": raw_proto,
+                    "build": build,
+                    "launch_dry_run": launch_dry_run,
+                    "message": format_outdated_build_message(build),
+                }
             return {
-                "ok": not outdated,
-                "outdated": outdated,
-                "missing_routes": missing,
+                "ok": True,
+                "outdated": False,
+                "missing_routes": [],
                 "routes": list(routes),
-                "protocol": data.get("protocol"),
-                "build": data.get("build"),
-                "launch_dry_run": bool(data.get("launch_dry_run", False)),
-                "message": format_outdated_executor_message(missing) if outdated else "",
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": "",
             }
 
-        proto = data.get("protocol")
-        if proto is not None and int(proto) < 2:
+        if proto is not None and proto < 2:
             return {
                 "ok": False,
                 "outdated": True,
                 "version_missing": True,
                 "missing_routes": list(REQUIRED_EXECUTOR_ROUTES),
                 "routes": [],
-                "protocol": proto,
-                "build": data.get("build"),
-                "launch_dry_run": bool(data.get("launch_dry_run", False)),
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
                 "message": format_outdated_executor_message(["/version"]),
+            }
+
+        if is_outdated_executor_build(build):
+            return {
+                "ok": False,
+                "outdated": True,
+                "missing_routes": [],
+                "routes": [],
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": format_outdated_build_message(build),
             }
 
         return {
@@ -504,9 +548,9 @@ class RemoteTaskClient:
             "outdated": False,
             "missing_routes": [],
             "routes": [],
-            "protocol": proto,
-            "build": data.get("build"),
-            "launch_dry_run": bool(data.get("launch_dry_run", False)),
+            "protocol": raw_proto,
+            "build": build,
+            "launch_dry_run": launch_dry_run,
             "message": "",
         }
 

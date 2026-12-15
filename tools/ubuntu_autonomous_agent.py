@@ -172,6 +172,7 @@ class _JobControlState:
     last_obs_summary: str = ""
     consecutive_planner_failures: int = 0
     last_pointer_outcome: str = ""
+    executor_outdated_notice: str = ""
     skill_decay_recorded: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
@@ -2493,6 +2494,28 @@ class UbuntuAutonomousAgent:
             "unattended": unattended,
             "train_mode": eff_train_mode,
         })
+
+        if self.gui is not None and hasattr(self.gui, "ensure_version_checked"):
+            try:
+                ver_info = self.gui.ensure_version_checked() or {}
+            except Exception:
+                ver_info = {}
+            if isinstance(ver_info, dict) and ver_info.get("outdated"):
+                ver_msg = str(
+                    ver_info.get("message")
+                    or "Ubuntu executor is outdated (executor outdated)."
+                )
+                if "executor outdated" not in ver_msg.lower():
+                    ver_msg = f"executor outdated: {ver_msg}"
+                st.executor_outdated_notice = ver_msg
+                self._write_audit({
+                    "event": "executor_outdated",
+                    "job_id": jid,
+                    "message": ver_msg,
+                    "build": ver_info.get("build"),
+                    "missing_routes": list(ver_info.get("missing_routes") or []),
+                })
+
         self._sync_task_client(st)
 
         consecutive_failures = 0
@@ -3146,6 +3169,37 @@ class UbuntuAutonomousAgent:
                     break
                 ok = res.get("status") != "error"
 
+                node_cursor: Optional[Dict[str, int]] = None
+                pointer_mismatch = False
+                if isinstance(res, dict):
+                    cx_raw = res.get("cursor_x")
+                    cy_raw = res.get("cursor_y")
+                    if (cx_raw is None or cy_raw is None) and isinstance(res.get("cursor"), dict):
+                        cx_raw = res["cursor"].get("x")
+                        cy_raw = res["cursor"].get("y")
+                    cx_val = self._parse_coord(cx_raw)
+                    cy_val = self._parse_coord(cy_raw)
+                    if cx_val is not None and cy_val is not None:
+                        node_cursor = {"x": cx_val, "y": cy_val}
+                    if act in POINTER_ACTIONS and ok and node_cursor is not None:
+                        if "pointer_mismatch" in res:
+                            pointer_mismatch = bool(res.get("pointer_mismatch"))
+                        elif not (resolved_pointer and resolved_pointer.get("at_current")):
+                            tx = self._parse_coord(res.get("x2") if act == "drag" else res.get("x"))
+                            ty = self._parse_coord(res.get("y2") if act == "drag" else res.get("y"))
+                            if tx is None or ty is None:
+                                if act == "drag" and resolved_pointer:
+                                    tx = resolved_pointer.get("x2")
+                                    ty = resolved_pointer.get("y2")
+                                else:
+                                    tx = resolved_x
+                                    ty = resolved_y
+                            if tx is not None and ty is not None:
+                                pointer_mismatch = (
+                                    abs(node_cursor["x"] - int(tx)) > 8
+                                    or abs(node_cursor["y"] - int(ty)) > 8
+                                )
+
                 # Phase: settle + post-action observation (captured once, reused on next iteration)
                 if self._is_cancelled(st):
                     break
@@ -3220,6 +3274,8 @@ class UbuntuAutonomousAgent:
                         err_msg = str(res.get("message") or res.get("error") or f"Action {act} failed")
                         retry_reason = err_msg
                         reflection = f"{act} failed ({err_msg}); avoiding identical retry."
+                        if act in POINTER_ACTIONS:
+                            st.last_pointer_outcome = "error"
                         st.failed_attempts.append({
                             "screen_dhash": obs.get("screen_dhash", ""),
                             "action": act,
@@ -3228,6 +3284,39 @@ class UbuntuAutonomousAgent:
                             "reason": retry_reason,
                         })
                         st.failure_lessons.append(reflection)
+                        consecutive_failures += 1
+                        consecutive_no_change = 0
+                    elif pointer_mismatch:
+                        ok = False
+                        verification = "pointer_mismatch"
+                        tx_disp = (
+                            resolved_pointer.get("x2")
+                            if (act == "drag" and resolved_pointer)
+                            else resolved_x
+                        )
+                        ty_disp = (
+                            resolved_pointer.get("y2")
+                            if (act == "drag" and resolved_pointer)
+                            else resolved_y
+                        )
+                        cur_disp = f"({node_cursor['x']}, {node_cursor['y']})" if node_cursor else "unknown"
+                        retry_reason = (
+                            f"pointer_mismatch: expected ({tx_disp}, {ty_disp}), node cursor at {cur_disp}"
+                        )
+                        reflection = (
+                            f"{act} pointer_mismatch (cursor at {cur_disp} instead of "
+                            f"({tx_disp}, {ty_disp})); re-grounding target."
+                        )
+                        st.last_pointer_outcome = "pointer_mismatch"
+                        st.failed_attempts.append({
+                            "screen_dhash": obs.get("screen_dhash", ""),
+                            "action": act,
+                            "target_key": target_key,
+                            "target_label": target_label,
+                            "reason": retry_reason,
+                        })
+                        if reflection not in st.failure_lessons:
+                            st.failure_lessons.append(reflection)
                         consecutive_failures += 1
                         consecutive_no_change = 0
                     elif (
@@ -3240,6 +3329,8 @@ class UbuntuAutonomousAgent:
                         retry_reason = f"No visual, OCR, or window change after {act}"
                         desc_target = f"'{target_label}'" if target_label else (target_key or act)
                         reflection = f"Tried {act} on {desc_target} with no visible change; will try a different target or strategy."
+                        if act in POINTER_ACTIONS:
+                            st.last_pointer_outcome = "no_change"
                         st.failed_attempts.append({
                             "screen_dhash": obs.get("screen_dhash", ""),
                             "action": act,
@@ -3253,10 +3344,14 @@ class UbuntuAutonomousAgent:
                         consecutive_no_change += 1
                     elif act in ("wait", "hover", "move") and not any_change:
                         verification = "skipped"
+                        if act in POINTER_ACTIONS:
+                            st.last_pointer_outcome = ""
                         consecutive_failures = 0
                         consecutive_no_change = 0
                     else:
                         verification = "verified"
+                        if act in POINTER_ACTIONS or act in ("launch_app", "open_url", "focus_window"):
+                            st.last_pointer_outcome = ""
                         consecutive_failures = 0
                         consecutive_no_change = 0
 
@@ -3279,6 +3374,8 @@ class UbuntuAutonomousAgent:
                     "coord_source": coord_source,
                     "resolved_x": resolved_x,
                     "resolved_y": resolved_y,
+                    "node_cursor": copy.deepcopy(node_cursor),
+                    "pointer_mismatch": bool(pointer_mismatch),
                     "verification": verification,
                     "screen_changed": screen_changed,
                     "dhash_distance": dhash_distance,
@@ -3300,6 +3397,11 @@ class UbuntuAutonomousAgent:
                     "risk_tier": risk["tier"],
                     "status": step_rec["status"],
                     "verification": verification,
+                    "coord_source": coord_source,
+                    "resolved_x": resolved_x,
+                    "resolved_y": resolved_y,
+                    "node_cursor": copy.deepcopy(node_cursor),
+                    "pointer_mismatch": bool(pointer_mismatch),
                     "repair_attempted": repair_attempted,
                     "timing": copy.deepcopy(step_timing),
                 })

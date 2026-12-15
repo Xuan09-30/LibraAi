@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -58,6 +59,7 @@ REQUIRED_EXECUTOR_ROUTES: Tuple[str, ...] = (
     "/version",
     "/capabilities",
     "/screenshot",
+    "/cursor",
     "/click",
     "/move",
     "/hover",
@@ -75,6 +77,42 @@ REQUIRED_EXECUTOR_ROUTES: Tuple[str, ...] = (
     "/clipboard",
     "/input/release_all",
 )
+
+MIN_EXECUTOR_BUILD_ID = "2026-12-15-v2.2"
+POINTER_MISMATCH_TOLERANCE_PX = 8
+
+
+def is_outdated_executor_build(build: Any) -> bool:
+    """Returns True when a reported node `build` string is known older than MIN_EXECUTOR_BUILD_ID."""
+    if not isinstance(build, str):
+        return False
+    b = build.strip()
+    if not b:
+        return False
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})(?:-v(\d+)(?:\.(\d+))?)?", b)
+    if m:
+        date_part = m.group(1)
+        if date_part < "2026-12-15":
+            return True
+        if date_part > "2026-12-15":
+            return False
+        if m.group(2) is not None:
+            ver = (int(m.group(2)), int(m.group(3) or 0))
+            return ver < (2, 2)
+        return b < MIN_EXECUTOR_BUILD_ID
+    low = b.lower()
+    if low.startswith(("old", "v1", "legacy")):
+        return True
+    return False
+
+
+def format_outdated_build_message(build: Any = None) -> str:
+    """Formats an outdated-executor message for an older node build/protocol."""
+    b = str(build or "unknown").strip() or "unknown"
+    return (
+        f"Ubuntu executor is outdated (executor outdated: old node build {b}). "
+        "Copy remote_node/executor_server.py to the node and restart it."
+    )
 
 
 def check_node_routes(
@@ -382,6 +420,9 @@ class RemoteGUIControlAgent:
         self._session = session or requests.Session()
         self._last_screen_size: Tuple[int, int] = (1280, 720)
         self._caps_cache: Optional[Dict[str, Any]] = None
+        self._version_check_cache: Optional[Dict[str, Any]] = None
+        self._node_outdated: bool = False
+        self._version_notice_emitted: bool = False
         self.on_action_callback: Optional[Callable[[Dict[str, Any]], None]] = on_action_callback
         self.active_job_id: Optional[str] = None
 
@@ -564,23 +605,53 @@ class RemoteGUIControlAgent:
         if not isinstance(data, dict):
             return {"ok": True, "outdated": False, "missing_routes": [], "routes": []}
 
+        raw_proto = data.get("protocol")
+        proto: Optional[int] = None
+        if raw_proto is not None and not isinstance(raw_proto, bool):
+            try:
+                proto = int(raw_proto)
+            except (TypeError, ValueError):
+                proto = None
+        build = data.get("build")
+        launch_dry_run = bool(data.get("launch_dry_run", False))
+
         routes = data.get("routes")
         if isinstance(routes, list):
             missing = check_node_routes(routes)
-            outdated = len(missing) > 0
+            if missing:
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "missing_routes": missing,
+                    "routes": list(routes),
+                    "protocol": raw_proto,
+                    "build": build,
+                    "launch_dry_run": launch_dry_run,
+                    "message": format_outdated_executor_message(missing),
+                }
+            if (proto is not None and proto < 2) or is_outdated_executor_build(build):
+                return {
+                    "ok": False,
+                    "outdated": True,
+                    "missing_routes": [],
+                    "routes": list(routes),
+                    "protocol": raw_proto,
+                    "build": build,
+                    "launch_dry_run": launch_dry_run,
+                    "message": format_outdated_build_message(build),
+                }
             return {
-                "ok": not outdated,
-                "outdated": outdated,
-                "missing_routes": missing,
+                "ok": True,
+                "outdated": False,
+                "missing_routes": [],
                 "routes": list(routes),
-                "protocol": data.get("protocol"),
-                "build": data.get("build"),
-                "launch_dry_run": bool(data.get("launch_dry_run", False)),
-                "message": format_outdated_executor_message(missing) if outdated else "",
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": "",
             }
 
-        proto = data.get("protocol")
-        if proto is not None and int(proto) < 2:
+        if proto is not None and proto < 2:
             missing = list(REQUIRED_EXECUTOR_ROUTES)
             return {
                 "ok": False,
@@ -588,10 +659,22 @@ class RemoteGUIControlAgent:
                 "version_missing": True,
                 "missing_routes": missing,
                 "routes": [],
-                "protocol": proto,
-                "build": data.get("build"),
-                "launch_dry_run": bool(data.get("launch_dry_run", False)),
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
                 "message": format_outdated_executor_message(["/version"]),
+            }
+
+        if is_outdated_executor_build(build):
+            return {
+                "ok": False,
+                "outdated": True,
+                "missing_routes": [],
+                "routes": [],
+                "protocol": raw_proto,
+                "build": build,
+                "launch_dry_run": launch_dry_run,
+                "message": format_outdated_build_message(build),
             }
 
         return {
@@ -599,11 +682,43 @@ class RemoteGUIControlAgent:
             "outdated": False,
             "missing_routes": [],
             "routes": [],
-            "protocol": proto,
-            "build": data.get("build"),
-            "launch_dry_run": bool(data.get("launch_dry_run", False)),
+            "protocol": raw_proto,
+            "build": build,
+            "launch_dry_run": launch_dry_run,
             "message": "",
         }
+
+    def ensure_version_checked(self, timeout: float = 2.5) -> Dict[str, Any]:
+        """Checks node version/routes once per client instance; non-fatal on transient errors."""
+        if self._version_check_cache is not None:
+            return dict(self._version_check_cache)
+        if not self.base_url:
+            return {
+                "ok": False,
+                "outdated": False,
+                "missing_routes": [],
+                "error": "Remote executor host is not configured.",
+            }
+        ver = self.check_version(timeout=timeout)
+        if ver.get("outdated"):
+            self._node_outdated = True
+            self._version_check_cache = dict(ver)
+            if not self._version_notice_emitted:
+                self._version_notice_emitted = True
+                raw_msg = str(ver.get("message") or format_outdated_executor_message(ver.get("missing_routes")))
+                detail = raw_msg if "executor outdated" in raw_msg.lower() else f"executor outdated: {raw_msg}"
+                self._emit_action(
+                    "executor_version",
+                    detail,
+                    False,
+                    outdated=True,
+                    missing_routes=list(ver.get("missing_routes") or []),
+                )
+            return dict(ver)
+        if ver.get("ok"):
+            self._node_outdated = False
+            self._version_check_cache = dict(ver)
+        return dict(ver)
 
     def get_capabilities(self, force_refresh: bool = False, timeout: float = 3.0) -> Dict[str, Any]:
         if not force_refresh and isinstance(self._caps_cache, dict):
@@ -768,6 +883,51 @@ class RemoteGUIControlAgent:
                     pass
         return None, None
 
+    @staticmethod
+    def _parse_int_coord(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(round(float(val)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _annotate_cursor_verification(
+        self,
+        res: Any,
+        target_x: Optional[int],
+        target_y: Optional[int],
+        *,
+        is_drag: bool = False,
+    ) -> Dict[str, Any]:
+        if not isinstance(res, dict):
+            return {"status": "success", "result": res, "remote": True}
+        px_raw = res.get("cursor_x")
+        py_raw = res.get("cursor_y")
+        if (px_raw is None or py_raw is None) and isinstance(res.get("cursor"), dict):
+            px_raw = res["cursor"].get("x")
+            py_raw = res["cursor"].get("y")
+        px = self._parse_int_coord(px_raw)
+        py = self._parse_int_coord(py_raw)
+        if px is None or py is None:
+            return res
+
+        res["cursor_x"] = px
+        res["cursor_y"] = py
+
+        tx = self._parse_int_coord(res.get("x2") if is_drag else res.get("x"))
+        ty = self._parse_int_coord(res.get("y2") if is_drag else res.get("y"))
+        if tx is None or ty is None:
+            tx = self._parse_int_coord(target_x)
+            ty = self._parse_int_coord(target_y)
+        if tx is not None and ty is not None:
+            mismatch = (
+                abs(px - tx) > POINTER_MISMATCH_TOLERANCE_PX
+                or abs(py - ty) > POINTER_MISMATCH_TOLERANCE_PX
+            )
+            res["pointer_mismatch"] = bool(mismatch)
+        return res
+
     def move(
         self,
         x: Optional[int] = None,
@@ -811,6 +971,7 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, dur + 4.0),
             )
             res["remote"] = True
+            self._annotate_cursor_verification(res, x, y)
             coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
             self._emit_action("move", f"Moved cursor to {coords}", res.get("status", "success") != "error")
             return res
@@ -866,6 +1027,7 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, dur + dwell + 4.0),
             )
             res["remote"] = True
+            self._annotate_cursor_verification(res, x, y)
             coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
             self._emit_action("hover", f"Hovered cursor at {coords}", res.get("status", "success") != "error")
             return res
@@ -878,7 +1040,7 @@ class RemoteGUIControlAgent:
                     time.sleep(min(dwell, 5.0))
                 coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
                 self._emit_action("hover", f"Hovered cursor at {coords} (fallback)", True)
-                return {
+                out: Dict[str, Any] = {
                     "status": "success",
                     "action": "hover",
                     "x": int(x) if x is not None else mv.get("x"),
@@ -888,6 +1050,10 @@ class RemoteGUIControlAgent:
                     "remote": True,
                     "fallback": True,
                 }
+                for ck in ("cursor_x", "cursor_y", "cursor", "pointer_mismatch"):
+                    if ck in mv:
+                        out[ck] = mv[ck]
+                return out
             msg = self._sanitize_error(e)
             self._emit_action("hover", f"Hover at ({x}, {y}) failed: {msg}", False)
             return self._error_response("hover", e, x=x, y=y)
@@ -981,6 +1147,7 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, dur + 4.0),
             )
             res["remote"] = True
+            self._annotate_cursor_verification(res, int(x2), int(y2), is_drag=True)
             self._emit_action(
                 "drag",
                 f"Dragged {button} from ({int(x1)}, {int(y1)}) to ({int(x2)}, {int(y2)})",
@@ -1076,6 +1243,7 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, move_dur + hover_dly + 4.0),
             )
             res["remote"] = True
+            self._annotate_cursor_verification(res, x, y)
             coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
             self._emit_action(
                 "click",
@@ -1155,6 +1323,7 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, move_dur + hover_dly + 4.0),
             )
             res["remote"] = True
+            self._annotate_cursor_verification(res, x, y)
             coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
             self._emit_action("double_click", f"{button} double_click at {coords}", res.get("status", "success") != "error")
             return res

@@ -60,7 +60,7 @@ except ImportError:
 _SERVER_START_TIME = time.monotonic()
 
 EXECUTOR_PROTOCOL_VERSION = 2
-EXECUTOR_BUILD_ID = "2026-12-14-v2.1"
+EXECUTOR_BUILD_ID = "2026-12-15-v2.2"
 
 
 class AppNotFoundError(RuntimeError):
@@ -137,16 +137,18 @@ def is_valid_server_token(token: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 class MoveRequest(BaseModel):
-    x: int = Field(..., ge=0)
-    y: int = Field(..., ge=0)
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.0, ge=0.0, le=3.0)
+    at_current: bool = Field(False)
 
 
 class HoverRequest(BaseModel):
-    x: int = Field(..., ge=0)
-    y: int = Field(..., ge=0)
+    x: Optional[int] = Field(None, ge=0)
+    y: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.35, ge=0.0, le=3.0)
     dwell_sec: float = Field(0.25, ge=0.0, le=5.0)
+    at_current: bool = Field(False)
 
 
 class ClickRequest(BaseModel):
@@ -157,6 +159,7 @@ class ClickRequest(BaseModel):
     verify_change: bool = Field(True)
     move_duration: float = Field(0.0, ge=0.0, le=3.0)
     hover_delay: float = Field(0.0, ge=0.0, le=5.0)
+    at_current: bool = Field(False)
 
     @field_validator("button")
     @classmethod
@@ -174,6 +177,7 @@ class DoubleClickRequest(BaseModel):
     verify_change: bool = Field(True)
     move_duration: float = Field(0.0, ge=0.0, le=3.0)
     hover_delay: float = Field(0.0, ge=0.0, le=5.0)
+    at_current: bool = Field(False)
 
     @field_validator("button")
     @classmethod
@@ -185,12 +189,13 @@ class DoubleClickRequest(BaseModel):
 
 
 class DragRequest(BaseModel):
-    x1: int = Field(..., ge=0)
-    y1: int = Field(..., ge=0)
-    x2: int = Field(..., ge=0)
-    y2: int = Field(..., ge=0)
+    x1: Optional[int] = Field(None, ge=0)
+    y1: Optional[int] = Field(None, ge=0)
+    x2: Optional[int] = Field(None, ge=0)
+    y2: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.3, ge=0.0, le=5.0)
     button: str = Field("left")
+    at_current: bool = Field(False)
 
     @field_validator("button")
     @classmethod
@@ -447,7 +452,7 @@ class ExecutorBackend:
                         k, v = line.split("=", 1)
                         coords[k.strip()] = v.strip()
                 if "X" in coords and "Y" in coords:
-                    return int(coords["X"]), int(coords["Y"])
+                    return int(float(coords["X"])), int(float(coords["Y"]))
             except Exception:
                 pass
         return 0, 0
@@ -1394,6 +1399,10 @@ class ExecutorBackend:
             "smooth_click": True,
             "drag": True,
             "browser_navigate": True,
+            "strict_pointer_coords": True,
+            "cursor_readback": True,
+            "cursor_endpoint": True,
+            "screenshot_cursor_overlay": True,
             "supported_targets": targets,
         }
 
@@ -1600,6 +1609,12 @@ def create_app(
             "build": EXECUTOR_BUILD_ID,
             "routes": _registered_routes(),
             "launch_dry_run": True,
+            "capabilities": [
+                "strict_pointer_coords",
+                "cursor_readback",
+                "cursor_endpoint",
+                "screenshot_cursor_overlay",
+            ],
         }
 
     @app.get("/screen_size", dependencies=[Depends(require_auth)])
@@ -1611,6 +1626,11 @@ def create_app(
     def mouse_position() -> Dict[str, Any]:
         x, y = exec_backend.get_mouse_position()
         return {"x": x, "y": y}
+
+    @app.get("/cursor", dependencies=[Depends(require_auth)])
+    def cursor_position() -> Dict[str, Any]:
+        cx, cy = exec_backend.get_mouse_position()
+        return {"x": cx, "y": cy, "cursor_x": cx, "cursor_y": cy}
 
     @app.get("/active_window", dependencies=[Depends(require_auth)])
     def active_window() -> Dict[str, Any]:
@@ -1660,17 +1680,61 @@ def create_app(
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Screenshot failed: {e}")
 
+    def _missing_coords_response(action: str, detail: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "missing_coordinates",
+                "action": action,
+                "detail": detail,
+            },
+        )
+
+    def _attach_cursor_readback(res: Any) -> Dict[str, Any]:
+        out = dict(res) if isinstance(res, dict) else {"status": "success", "result": res}
+        cx, cy = exec_backend.get_mouse_position()
+        out["cursor_x"] = int(cx)
+        out["cursor_y"] = int(cy)
+        out["cursor"] = {"x": int(cx), "y": int(cy)}
+        return out
+
     @app.post("/move", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def move(req: MoveRequest) -> Dict[str, Any]:
+    def move(req: MoveRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response("move", "x and y coordinates are required unless at_current=true.")
+        else:
+            tx, ty = req.x, req.y
         try:
-            return exec_backend.move(req.x, req.y, duration=req.duration)
+            res = exec_backend.move(tx, ty, duration=req.duration)
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.post("/hover", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def hover(req: HoverRequest) -> Dict[str, Any]:
+    def hover(req: HoverRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response("hover", "x and y coordinates are required unless at_current=true.")
+        else:
+            tx, ty = req.x, req.y
         try:
-            return exec_backend.hover(req.x, req.y, duration=req.duration, dwell_sec=req.dwell_sec)
+            res = exec_backend.hover(tx, ty, duration=req.duration, dwell_sec=req.dwell_sec)
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -1703,29 +1767,52 @@ def create_app(
         return exec_backend.click(**kwargs)
 
     @app.post("/click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def click(req: ClickRequest) -> Dict[str, Any]:
+    def click(req: ClickRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response("click", "x and y coordinates are required unless at_current=true.")
+        else:
+            tx, ty = req.x, req.y
         try:
-            return _call_backend_click(
-                x=req.x,
-                y=req.y,
+            res = _call_backend_click(
+                x=tx,
+                y=ty,
                 button=req.button,
                 clicks=req.clicks,
                 verify_change=req.verify_change,
                 move_duration=req.move_duration,
                 hover_delay=req.hover_delay,
             )
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.post("/double_click", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def double_click(req: DoubleClickRequest) -> Dict[str, Any]:
+    def double_click(req: DoubleClickRequest):
+        if req.x is None or req.y is None:
+            if req.at_current:
+                tx, ty = exec_backend.get_mouse_position()
+            else:
+                return _missing_coords_response(
+                    "double_click",
+                    "x and y coordinates are required unless at_current=true.",
+                )
+        else:
+            tx, ty = req.x, req.y
         try:
             if hasattr(exec_backend, "double_click"):
                 sig = inspect.signature(exec_backend.double_click)
                 has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                 dc_kwargs: Dict[str, Any] = {
-                    "x": req.x,
-                    "y": req.y,
+                    "x": tx,
+                    "y": ty,
                     "button": req.button,
                     "verify_change": req.verify_change,
                 }
@@ -1733,23 +1820,39 @@ def create_app(
                     dc_kwargs["move_duration"] = req.move_duration
                 if has_var_kw or "hover_delay" in sig.parameters:
                     dc_kwargs["hover_delay"] = req.hover_delay
-                return exec_backend.double_click(**dc_kwargs)
-            return _call_backend_click(
-                x=req.x,
-                y=req.y,
-                button=req.button,
-                clicks=2,
-                verify_change=req.verify_change,
-                move_duration=req.move_duration,
-                hover_delay=req.hover_delay,
-            )
+                res = exec_backend.double_click(**dc_kwargs)
+            else:
+                res = _call_backend_click(
+                    x=tx,
+                    y=ty,
+                    button=req.button,
+                    clicks=2,
+                    verify_change=req.verify_change,
+                    move_duration=req.move_duration,
+                    hover_delay=req.hover_delay,
+                )
+            if isinstance(res, dict):
+                if res.get("x") is None:
+                    res["x"] = tx
+                if res.get("y") is None:
+                    res["y"] = ty
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
     @app.post("/drag", dependencies=[Depends(require_auth), Depends(check_job_gate)])
-    def drag(req: DragRequest) -> Dict[str, Any]:
+    def drag(req: DragRequest):
+        if None in (req.x1, req.y1, req.x2, req.y2):
+            if req.at_current and req.x1 is None and req.y1 is None and req.x2 is not None and req.y2 is not None:
+                sx, sy = exec_backend.get_mouse_position()
+                ex, ey = req.x2, req.y2
+            else:
+                return _missing_coords_response("drag", "x1, y1, x2, and y2 coordinates are required.")
+        else:
+            sx, sy, ex, ey = req.x1, req.y1, req.x2, req.y2
         try:
-            return exec_backend.drag(req.x1, req.y1, req.x2, req.y2, duration=req.duration, button=req.button)
+            res = exec_backend.drag(sx, sy, ex, ey, duration=req.duration, button=req.button)
+            return _attach_cursor_readback(res)
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
