@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -61,7 +62,7 @@ except ImportError:
 _SERVER_START_TIME = time.monotonic()
 
 EXECUTOR_PROTOCOL_VERSION = 2
-EXECUTOR_BUILD_ID = "2026-12-15-v2.2"
+EXECUTOR_BUILD_ID = "2026-12-15-v2.3"
 
 
 class AppNotFoundError(RuntimeError):
@@ -895,6 +896,27 @@ class ExecutorBackend:
         self.press_key("enter")
         return {"status": "success", "action": "browser_navigate", "url": clean_url, "method": "address_bar"}
 
+    @staticmethod
+    def _chrome_launch_flags() -> List[str]:
+        """
+        Builds Chrome/Chromium launch flags to avoid interactive GNOME Keyring prompts
+        (configurable via EXECUTOR_CHROME_PASSWORD_STORE and EXECUTOR_CHROME_EXTRA_FLAGS).
+        """
+        flags: List[str] = []
+        pw_store = os.environ.get("EXECUTOR_CHROME_PASSWORD_STORE", "basic").strip().lower()
+        if pw_store not in ("", "none", "default", "system"):
+            flags.append(f"--password-store={pw_store}")
+        flags.extend(["--no-first-run", "--no-default-browser-check"])
+        extra = os.environ.get("EXECUTOR_CHROME_EXTRA_FLAGS", "").strip()
+        if extra:
+            try:
+                for tok in shlex.split(extra):
+                    if tok and tok not in flags:
+                        flags.append(tok)
+            except Exception:
+                pass
+        return flags
+
     def launch_browser(self, url: Optional[str] = None, cdp_port: Optional[int] = None) -> Dict[str, Any]:
         port = int(cdp_port or self.default_cdp_port)
         status = self.get_browser_status(cdp_port=port)
@@ -924,8 +946,7 @@ class ExecutorBackend:
             binary,
             f"--remote-debugging-port={port}",
             f"--user-data-dir={self.browser_profile_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
+            *self._chrome_launch_flags(),
             "--disable-dev-shm-usage",
             "--start-maximized",
         ]
@@ -1152,7 +1173,8 @@ class ExecutorBackend:
                         if cand not in tried:
                             tried.append(cand)
                 if status.get("running") or binary:
-                    cmd = [binary or clean] + ([str(url)] if url else [])
+                    extra_flags = self._chrome_launch_flags() if (binary and ("chrome" in os.path.basename(binary).lower() or "chromium" in os.path.basename(binary).lower())) else self._chrome_launch_flags()
+                    cmd = [binary or clean] + extra_flags + ([str(url)] if url else [])
                     return {
                         "status": "success",
                         "dry_run": True,
@@ -1194,7 +1216,7 @@ class ExecutorBackend:
                 raise AppNotFoundError(clean, tried, str(exc)) from exc
             res.setdefault("app", clean)
             res.setdefault("window_title", "Chrome")
-            res.setdefault("command", [res.get("binary") or clean] + ([str(url)] if url else []))
+            res.setdefault("command", [res.get("binary") or clean] + self._chrome_launch_flags() + ([str(url)] if url else []))
             return res
 
         # 3. Resolve binary from friendly map, PATH, or web-app fallback
@@ -1241,7 +1263,11 @@ class ExecutorBackend:
                 return res
             raise AppNotFoundError(clean, tried)
 
-        cmd = [resolved_bin] + [str(a) for a in (args or [])]
+        base_flags: List[str] = []
+        bin_base = os.path.basename(resolved_bin).lower()
+        if "chrome" in bin_base or "chromium" in bin_base:
+            base_flags = self._chrome_launch_flags()
+        cmd = [resolved_bin] + base_flags + [str(a) for a in (args or [])]
         if url:
             cmd.append(str(url))
         if dry_run:
@@ -1435,6 +1461,7 @@ class ExecutorBackend:
             "cursor_readback": True,
             "cursor_endpoint": True,
             "screenshot_cursor_overlay": True,
+            "chrome_basic_password_store": True,
             "supported_targets": targets,
         }
 
@@ -1646,6 +1673,7 @@ def create_app(
                 "cursor_readback",
                 "cursor_endpoint",
                 "screenshot_cursor_overlay",
+                "chrome_basic_password_store",
             ],
         }
 

@@ -64,7 +64,14 @@ def format_step_feed_detail(step_rec: Dict[str, Any]) -> str:
         if obs_err and act == "observe":
             return f"observe failed: {obs_err}"
         reason = str(step_rec.get("plan_failure_reason") or "").strip()
+        if reason == "password_prompt_detected":
+            return "Password prompt detected. Use Take Over to enter it yourself."
         text = str(step_rec.get("summary") or step_rec.get("thought") or "").strip()
+        if act in ("type_text", "paste_text"):
+            err_code = str(((step_rec.get("result") or {}) if isinstance(step_rec.get("result"), dict) else {}).get("error") or "")
+            if err_code == "password_prompt_blocked":
+                return "Password prompt detected. Use Take Over to enter it yourself."
+            return f"{act} (content redacted)"
         if reason:
             if reason in text:
                 return text

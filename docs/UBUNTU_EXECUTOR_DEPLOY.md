@@ -85,3 +85,18 @@ DISPLAY=:1 xdotool mousemove 500 300
 ## 5. Restarting Libra Desktop After Branch Changes
 
 While `CodeReloader` monitors `.py` files during active development, switching git branches or editing multiple interconnected modules (`core/model_manager.py`, `tools/ubuntu_autonomous_agent.py`, `ui/services/remote_node_controller.py`) can leave background threads with half-reloaded modules. Always **restart Libra Desktop after branch changes** (`Alt+F4` / tray exit and relaunch `start_libra.bat`).
+
+## 6. Chrome Keyring & Credentials Security
+
+To avoid interactive GNOME Keyring unlock prompts on headless/VNC sessions, `remote_node/executor_server.py` launches Chrome/Chromium with:
+
+```text
+--password-store=basic --no-first-run --no-default-browser-check
+```
+
+Configurable via `EXECUTOR_CHROME_PASSWORD_STORE` (defaults to `basic`; set to `system` to re-enable OS keyring integration).
+
+> **Security trade-off:** With `--password-store=basic`, any passwords saved inside the node's isolated Chrome profile (`/srv/homelab/libra-executor/chrome-profile`) are stored unencrypted (not protected by GNOME Keyring). **Use the node's browser only for non-personal accounts.**
+
+- Never store passwords or secrets in any config file, prompt, test, or log. LIBRA automatically pauses with `needs_help` (`Password prompt detected. Use Take Over to enter it yourself.`) if a password, keyring, `sudo`, or `polkit` prompt appears.
+- If a node maintenance command requires root privileges, rely on the `libra-executor.service` systemd unit or a narrowly scoped `/etc/sudoers.d/libra-executor` `NOPASSWD` rule for that exact binary (never store or pipe a user password).

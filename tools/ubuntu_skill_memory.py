@@ -196,6 +196,13 @@ def _infer_app_and_domain(goal: str, steps: List[Dict[str, Any]]) -> Tuple[str, 
 
 
 _POSITIONAL_ARG_KEYS = frozenset({"mark_id", "x", "y", "x1", "y1", "x2", "y2"})
+_SENSITIVE_SKILL_KEYS = frozenset({
+    "password", "passwd", "passcode", "secret", "token", "api_key", "private_key", "credential", "otp", "totp",
+})
+_CREDENTIAL_SKILL_RE = re.compile(
+    r"\b(?:password|passwd|passcode|credential|secret|api[_\s-]?key|private[_\s-]?key|auth[_\s-]?token|totp|otp)\b",
+    re.IGNORECASE,
+)
 
 
 def _sanitize_steps_for_storage(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -207,9 +214,19 @@ def _sanitize_steps_for_storage(steps: List[Dict[str, Any]]) -> List[Dict[str, A
         if not raw_action:
             continue
         raw_args = step.get("args") if isinstance(step.get("args"), dict) else {}
+        is_cred_step = bool(
+            _CREDENTIAL_SKILL_RE.search(
+                f"{step.get('thought', '')} {step.get('target_label', '')} {raw_args.get('target_field', '')}"
+            )
+            or str(step.get("plan_failure_reason") or "") == "password_prompt_detected"
+        )
         clean_args: Dict[str, Any] = {}
         for k, v in raw_args.items():
             if k in _POSITIONAL_ARG_KEYS:
+                continue
+            k_low = str(k).strip().lower()
+            if k_low in _SENSITIVE_SKILL_KEYS or (is_cred_step and k_low in ("text", "follow_text", "message")):
+                clean_args[k] = "[REDACTED]" if v else ""
                 continue
             # Never store giant base64 images or overly long secrets in skill playbooks
             if isinstance(v, str) and len(v) > 512:

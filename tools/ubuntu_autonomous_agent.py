@@ -98,6 +98,10 @@ _CREDENTIAL_RE = re.compile(
     r"\b(?:password|passwd|passcode|credential|secret|api[_\s-]?key|private[_\s-]?key|auth[_\s-]?token|totp|otp|pin\s+code|2fa|credit\s+card|cvv|ssn)\b",
     re.IGNORECASE,
 )
+_PASSWORD_DIALOG_RE = re.compile(
+    r"\b(?:password|authentication\s+required|unlock|keyring|enter\s+(?:your\s+)?password|sudo|polkit|policykit|authenticate)\b",
+    re.IGNORECASE,
+)
 _DESTRUCTIVE_RE = re.compile(
     r"\b(?:rm\s+-rf|mkfs|dd\s+if=|shutdown|reboot|poweroff|format\s+|sudo\s+rm|wipe|erase\s+(?:all|disk|data|account)|delete\s+(?:all|account|repo|files)|drop\s+table)\b",
     re.IGNORECASE,
@@ -1124,7 +1128,14 @@ class UbuntuAutonomousAgent:
         """Best-effort reads current cursor coordinates from `self.gui` for diff masking."""
         if not self.gui:
             return None
+        ver_cache = getattr(self.gui, "_version_check_cache", None)
+        cursor_missing = bool(
+            getattr(self.gui, "_node_outdated", False)
+            or (isinstance(ver_cache, dict) and "/cursor" in (ver_cache.get("missing_routes") or ()))
+        )
         for attr in ("get_cursor", "get_mouse_position"):
+            if attr == "get_mouse_position" and cursor_missing:
+                continue
             fn = getattr(self.gui, attr, None)
             if not callable(fn):
                 continue
@@ -2094,6 +2105,38 @@ class UbuntuAutonomousAgent:
             logger.debug(f"[UbuntuAgent] completion judge error: {exc}")
         return None
 
+    @staticmethod
+    def _detect_password_prompt(obs: Optional[Dict[str, Any]]) -> Optional[str]:
+        """
+        Detects OS/desktop/browser password, keyring unlock, sudo, or polkit authentication
+        prompts from active window title, open window titles, or OCR text.
+        """
+        if not isinstance(obs, dict):
+            return None
+        candidates: List[str] = []
+        aw = str(obs.get("active_window") or "").strip()
+        if aw:
+            candidates.append(aw)
+        for w in (obs.get("windows") or []):
+            if not isinstance(w, dict):
+                continue
+            if w.get("active") or not aw:
+                wt = str(w.get("title") or "").strip()
+                wc = str(w.get("wm_class") or "").strip()
+                if wt:
+                    candidates.append(wt)
+                if wc:
+                    candidates.append(wc)
+        for row in (obs.get("ocr_text") or []):
+            txt = str(row or "").strip()
+            if txt:
+                candidates.append(txt)
+        for text in candidates:
+            m = _PASSWORD_DIALOG_RE.search(text)
+            if m:
+                return m.group(0)
+        return None
+
     def _finalize_completed_goal(
         self,
         *,
@@ -3039,9 +3082,23 @@ class UbuntuAutonomousAgent:
             return self.gui.click(**click_kw)
 
         if act == "type_text":
+            if self._detect_password_prompt(obs):
+                return {
+                    "status": "error",
+                    "error": "password_prompt_blocked",
+                    "verification": "blocked",
+                    "message": "Password prompt detected. Use Take Over to enter it yourself.",
+                }
             return self.gui.type_text(str(params.get("text") or ""))
 
         if act == "paste_text":
+            if self._detect_password_prompt(obs):
+                return {
+                    "status": "error",
+                    "error": "password_prompt_blocked",
+                    "verification": "blocked",
+                    "message": "Password prompt detected. Use Take Over to enter it yourself.",
+                }
             text = str(params.get("text") or "")
             if hasattr(self.gui, "paste_unicode_text"):
                 return self.gui.paste_unicode_text(text)
@@ -3577,6 +3634,33 @@ class UbuntuAutonomousAgent:
                     f"win={obs.get('active_window') or 'desktop'}; "
                     f"ocr={', '.join((obs.get('ocr_text') or [])[:4])}"
                 )
+
+                # Phase: password / authentication dialog safety guard (Part 9.4)
+                pw_match = self._detect_password_prompt(obs)
+                if pw_match:
+                    pw_msg = "Password prompt detected. Use Take Over to enter it yourself."
+                    pw_timing = self._build_step_timing(
+                        timings,
+                        {},
+                        step_t0,
+                        skill_lookup_extra_ms=(skill_retrieval_ms if step_num == 1 else 0.0),
+                    )
+                    resumed = self._pause_for_needs_help(
+                        jid=jid,
+                        step_num=step_num,
+                        st=st,
+                        help_msg=pw_msg,
+                        reason="password_prompt_detected",
+                        detail=f"matched:{pw_match}",
+                        window_title=str(obs.get("active_window") or "").strip(),
+                        step_timing=pw_timing,
+                        eff_train_mode=eff_train_mode,
+                        on_step_callback=on_step_callback,
+                    )
+                    if not resumed:
+                        break
+                    current_obs = None
+                    continue
 
                 # Phase: plan
                 if self._is_cancelled(st):
@@ -4497,11 +4581,23 @@ class UbuntuAutonomousAgent:
                 step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                 post_observe_err = str(after_obs.get("observe_error") or "").strip() if isinstance(after_obs, dict) else ""
                 combined_obs_err = step_observe_error or post_observe_err
+                safe_step_args = (
+                    self._sanitize_audit_args(act, args)
+                    if (
+                        act in ("type_text", "paste_text")
+                        and (
+                            res.get("error") == "password_prompt_blocked"
+                            or _CREDENTIAL_RE.search(f"{thought} {target_label} {args.get('target_field', '')}")
+                            or any(k in _SENSITIVE_AUDIT_KEYS and k not in ("text", "message", "follow_text") for k in args)
+                        )
+                    )
+                    else copy.deepcopy(args)
+                )
                 step_rec = {
                     "step": step_num,
                     "action": act,
                     "tag": tag,
-                    "args": copy.deepcopy(args),
+                    "args": safe_step_args,
                     "thought": thought,
                     "tier": risk["tier"],
                     "risk_tier": risk["tier"],
@@ -4592,6 +4688,7 @@ class UbuntuAutonomousAgent:
                     and not self._is_cancelled(st)
                     and not st.paused
                     and act not in ("wait", "needs_help", "done")
+                    and not self._detect_password_prompt(after_obs)
                 ):
                     post_progress = self._goal_progress_check(clean_goal, after_obs, st.steps)
                     post_win_title = str(after_obs.get("active_window") or window_title or "").strip()
@@ -4676,7 +4773,11 @@ class UbuntuAutonomousAgent:
                                 "recent_actions": [list(x) for x in st.recent_action_sigs],
                             })
                         else:
-                            judge = self._judge_goal_completion(clean_goal, after_obs, st.steps, st)
+                            judge = (
+                                None
+                                if self._detect_password_prompt(after_obs)
+                                else self._judge_goal_completion(clean_goal, after_obs, st.steps, st)
+                            )
                             if isinstance(judge, dict) and judge.get("complete") is True:
                                 j_reason = str(judge.get("reason") or "Completion judge confirmed goal on repeat").strip()
                                 return self._finalize_completed_goal(

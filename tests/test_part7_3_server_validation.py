@@ -464,7 +464,7 @@ def test_version_and_capabilities_bump_and_routes():
     assert v_resp.status_code == 200
     v_body = v_resp.json()
     assert v_body["protocol"] == 2
-    assert v_body["build"] == "2026-12-15-v2.2"
+    assert v_body["build"] == "2026-12-15-v2.3"
     assert "/cursor" in v_body["routes"]
     caps_list = v_body.get("capabilities") or []
     for cap in ("strict_pointer_coords", "cursor_readback", "cursor_endpoint"):
