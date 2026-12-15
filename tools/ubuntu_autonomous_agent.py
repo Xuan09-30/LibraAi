@@ -1828,19 +1828,24 @@ class UbuntuAutonomousAgent:
         if val is None or isinstance(val, bool):
             return None
         if isinstance(val, int):
-            return val
+            return val if val > 0 else None
         if isinstance(val, float):
             if math.isfinite(val) and val.is_integer():
-                return int(val)
+                ival = int(val)
+                return ival if ival > 0 else None
             return None
         if isinstance(val, str):
             s = val.strip()
             if not s:
                 return None
-            try:
-                return int(s)
-            except ValueError:
-                return None
+            if s.isdigit():
+                ival = int(s)
+                return ival if ival > 0 else None
+            m = re.match(r"^\s*\[(\d+)\]", s)
+            if m:
+                ival = int(m.group(1))
+                return ival if ival > 0 else None
+            return None
         return None
 
     @classmethod

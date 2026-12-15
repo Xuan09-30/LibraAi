@@ -414,6 +414,7 @@ class SpotlightBar(QWidget):
 
     def _resolve_ollama_model_and_options(self) -> tuple[str, dict]:
         """Respects Gaming Shield VRAMAutoGovernor so Spotlight never wakes GPU VRAM during games."""
+        from core.model_manager import get_model_num_ctx
         try:
             from core.vram_governor import get_vram_governor
 
@@ -421,10 +422,15 @@ class SpotlightBar(QWidget):
             if gov and gov.is_gaming_lite_mode():
                 cpu_model = getattr(gov, "cpu_model", "qwen3:1.7b")
                 cpu_threads = int(getattr(gov, "max_cpu_threads", 2))
-                return cpu_model, {"num_gpu": 0, "num_thread": cpu_threads, "temperature": 0.2}
+                return cpu_model, {
+                    "num_gpu": 0,
+                    "num_thread": cpu_threads,
+                    "num_ctx": get_model_num_ctx(cpu_model),
+                    "temperature": 0.2,
+                }
         except Exception:
             pass
-        return "qwen3:8b", {"temperature": 0.2}
+        return "qwen3:8b", {"temperature": 0.2, "num_ctx": get_model_num_ctx("qwen3:8b")}
 
     def trigger_spotlight(self):
         """Called when Alt + Space or Ctrl + Shift + L global hotkey fires."""
