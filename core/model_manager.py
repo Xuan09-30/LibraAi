@@ -187,8 +187,12 @@ class ModelManager:
         self.eviction_history: List[Dict[str, Any]] = []
         self._tags_cache_ttl_sec: float = 30.0
         self._available_models_fetched_at: float = time.monotonic()
+        self._tags_reachable: bool = False
         self._ps_check_interval_sec: float = 60.0
         self._last_ps_check_ts: float = 0.0
+        self.last_failure_reason: str = ""
+        self.last_failure_detail: str = ""
+        self._logged_failure_reasons: set[str] = set()
         self.available_models = self._fetch_available_models()
         startup_note = (
             "[ModelManager] Co-residency enabled for fast_chat + vision. "
@@ -228,12 +232,21 @@ class ModelManager:
             return 2048
         return DEFAULT_NUM_CTX
 
+    def _set_failure(self, reason: str, detail: str = "") -> None:
+        self.last_failure_reason = str(reason or "").strip()
+        self.last_failure_detail = str(detail or "").strip()
+        if self.last_failure_reason and self.last_failure_reason not in self._logged_failure_reasons:
+            self._logged_failure_reasons.add(self.last_failure_reason)
+            suffix = f" ({self.last_failure_detail})" if self.last_failure_detail else ""
+            logger.warning(f"[ModelManager] Planner failure [{self.last_failure_reason}]{suffix}")
+
     def _fetch_available_models(self) -> List[str]:
         """Queries local Ollama tags to check which models are pulled."""
         self._available_models_fetched_at = time.monotonic()
         try:
             resp = self._http_get(f"{self.ollama_host}/api/tags", timeout=2.5)
             if resp.status_code == 200:
+                self._tags_reachable = True
                 raw_models = resp.json().get("models", [])
                 names = []
                 for m in raw_models:
@@ -244,6 +257,7 @@ class ModelManager:
                         names.append(raw_name.split(":")[0])
                 return list(set(names))
         except Exception as e:
+            self._tags_reachable = False
             print(f"[ModelManager Tags Warning]: {e}")
         return ["qwen3:8b", "nomic-embed-text"]
 
@@ -900,7 +914,11 @@ class ModelManager:
         Prefers `qwen2.5vl:7b` via `acquire_model('vision')` when a Set-of-Mark screenshot is
         provided and available; otherwise falls back to `fast_chat` (`qwen3:8b`) with SoM catalog + OCR.
         """
+        self.last_failure_reason = ""
+        self.last_failure_detail = ""
+
         if cancel_event is not None and cancel_event.is_set():
+            self._set_failure("cancelled")
             return None
 
         plan_timing: Dict[str, float] = {
@@ -920,21 +938,34 @@ class ModelManager:
         attach_image = False
         if use_vision:
             if cancel_event is not None and cancel_event.is_set():
+                self._set_failure("cancelled")
                 return None
             spec = self.acquire_model("vision", dry_run=False)
-            cand = str(spec.get("active_model") or "")
+            if isinstance(spec, dict) and spec.get("status") == "blocked_by_gaming":
+                self._set_failure("blocked_by_gaming", "a game process is running")
+                return None
+            cand = str(spec.get("active_model") or "") if isinstance(spec, dict) else ""
             if cand and "vl" in cand.lower():
                 active_model = cand
                 attach_image = True
 
         if not active_model:
             if cancel_event is not None and cancel_event.is_set():
+                self._set_failure("cancelled")
                 return None
             spec = self.acquire_model("fast_chat", dry_run=False)
-            if spec.get("status") == "blocked_by_gaming":
+            if isinstance(spec, dict) and spec.get("status") == "blocked_by_gaming":
+                self._set_failure("blocked_by_gaming", "a game process is running")
                 return None
-            active_model = str(spec.get("active_model") or MODEL_PROFILES["fast_chat"]["model"])
+            active_model = str(spec.get("active_model") or MODEL_PROFILES["fast_chat"]["model"]) if isinstance(spec, dict) else ""
             attach_image = False
+
+        if not active_model:
+            self._set_failure("model_unavailable", "no active model resolved")
+            return None
+        if getattr(self, "_tags_reachable", False) and not self.is_model_available(active_model):
+            self._set_failure("model_unavailable", f"model={active_model}")
+            return None
 
         keep_alive = str(spec.get("keep_alive") or ("5m" if attach_image else "15m"))
 
@@ -1038,6 +1069,7 @@ class ModelManager:
         plan_timing["prompt_build"] = round((time.perf_counter() - t_prompt0) * 1000.0, 2)
 
         if cancel_event is not None and cancel_event.is_set():
+            self._set_failure("cancelled")
             return None
 
         resp = None
@@ -1054,8 +1086,13 @@ class ModelManager:
                 f"{self.ollama_host}/api/chat",
                 **post_kwargs,
             )
-            if getattr(resp, "status_code", None) != 200:
+            status_code = getattr(resp, "status_code", None)
+            if status_code != 200:
                 plan_timing["http_wait"] = round((time.perf_counter() - t_http0) * 1000.0, 2)
+                raw_err = getattr(resp, "text", "")
+                body_snip = raw_err.strip()[:200] if isinstance(raw_err, str) else ""
+                reason = f"http_{status_code}" if status_code is not None else "http_error"
+                self._set_failure(reason, body_snip)
                 return None
 
             raw_parts: List[str] = []
@@ -1068,6 +1105,7 @@ class ModelManager:
                     iter_kwargs["decode_unicode"] = True
                 for raw_line in resp.iter_lines(**iter_kwargs):
                     if cancel_event is not None and cancel_event.is_set():
+                        self._set_failure("cancelled")
                         return None
                     if not raw_line:
                         continue
@@ -1093,6 +1131,7 @@ class ModelManager:
                             break
 
             if cancel_event is not None and cancel_event.is_set():
+                self._set_failure("cancelled")
                 return None
 
             if used_stream_lines:
@@ -1102,6 +1141,7 @@ class ModelManager:
                 data_obj = resp.json()
                 if not isinstance(data_obj, dict):
                     plan_timing["http_wait"] = round((time.perf_counter() - t_http0) * 1000.0, 2)
+                    self._set_failure("invalid_json", "response payload is not a JSON object")
                     return None
                 raw = str((data_obj.get("message") or {}).get("content") or "").strip()
                 meta_obj = data_obj
@@ -1109,6 +1149,9 @@ class ModelManager:
 
             t_parse0 = time.perf_counter()
             raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+            if not raw:
+                self._set_failure("empty_response", f"model={active_model}")
+                return None
             fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL)
             if fence:
                 raw = fence.group(1).strip()
@@ -1131,8 +1174,18 @@ class ModelManager:
                 plan_timing["parse"] = round((time.perf_counter() - t_parse0) * 1000.0, 2)
                 if isinstance(norm, dict):
                     norm["plan_timing"] = plan_timing
+                self.last_failure_reason = ""
+                self.last_failure_detail = ""
                 return norm
+            self._set_failure("invalid_json", "missing action field")
+        except (requests.exceptions.Timeout, TimeoutError) as e:
+            self._set_failure("timeout", f"{type(e).__name__}: {e}")
+        except requests.exceptions.ConnectionError as e:
+            self._set_failure("ollama_unreachable", f"{type(e).__name__}: {e}")
+        except json.JSONDecodeError as e:
+            self._set_failure("invalid_json", str(e)[:160])
         except Exception as e:
+            self._set_failure("planner_exception", f"{type(e).__name__}: {e}")
             print(f"[ModelManager plan_ubuntu_vision_step Error]: {e}")
         finally:
             if resp is not None and hasattr(resp, "close"):

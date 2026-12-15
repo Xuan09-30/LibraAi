@@ -102,10 +102,9 @@ def test_query_ollama_planner_removed_and_never_invoked(tmp_path):
 
     assert len(mm.calls) == 2
     assert plan1["action"] == "wait"
-    assert plan2 == {
-        "action": "needs_help",
-        "summary": "Planner unavailable or returned invalid output",
-    }
+    assert plan2["action"] == "needs_help"
+    assert plan2["plan_failure_reason"] == "planner_exception"
+    assert "planner timeout" in plan2["summary"]
 
 
 def test_cold_and_warm_planner_timeouts(tmp_path):
@@ -182,12 +181,11 @@ def test_consecutive_planner_failures_wait_then_needs_help_and_reset(tmp_path, b
     p3 = agent._plan_next_step("check calendar", 3, [], _base_obs(), [])
     assert p3["action"] == "wait"
 
-    # 2nd consecutive failure -> exact needs_help payload
+    # 2nd consecutive failure -> needs_help with explicit failure reason
     p4 = agent._plan_next_step("check calendar", 4, [], _base_obs(), [])
-    assert p4 == {
-        "action": "needs_help",
-        "summary": "Planner unavailable or returned invalid output",
-    }
+    assert p4["action"] == "needs_help"
+    assert p4["plan_failure_reason"] in ("invalid_response", "planner_exception")
+    assert "Planner unavailable:" in p4["summary"]
 
 
 def test_heuristic_plan_messaging_fast_path_and_never_fabricates_done(tmp_path):

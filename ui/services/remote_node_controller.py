@@ -60,7 +60,18 @@ def format_step_feed_detail(step_rec: Dict[str, Any]) -> str:
         return ""
     act = str(step_rec.get("action") or "step").strip().lower()
     if act not in _POINTER_FEED_ACTIONS:
-        return str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}")
+        obs_err = str(step_rec.get("observe_error") or "").strip()
+        if obs_err and act == "observe":
+            return f"observe failed: {obs_err}"
+        reason = str(step_rec.get("plan_failure_reason") or "").strip()
+        text = str(step_rec.get("summary") or step_rec.get("thought") or "").strip()
+        if reason:
+            if reason in text:
+                return text
+            return f"{act}: {reason}" + (f" ({text})" if text else "")
+        if obs_err:
+            return (f"{text} [observe_error: {obs_err}]" if text else f"observe_error: {obs_err}")
+        return text or f"Step {step_rec.get('step')}"
 
     args = step_rec.get("args") if isinstance(step_rec.get("args"), dict) else {}
     coord_source = str(step_rec.get("coord_source") or "").strip()

@@ -22,6 +22,7 @@ import contextlib
 import copy
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -44,6 +45,8 @@ def _utc_now_iso() -> str:
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_AUDIT_LOG_PATH = os.path.join(PROJECT_ROOT, "logs", "ubuntu_agent_audit.jsonl")
+logger = logging.getLogger(__name__)
+_NON_COUNTING_FAILURE_REASONS = frozenset({"blocked_by_gaming", "cancelled", "no_planner_configured"})
 
 ALLOWED_AUTONOMOUS_ACTIONS = frozenset({
     "hover",
@@ -481,6 +484,9 @@ class UbuntuAutonomousAgent:
         pointer_mismatch: bool = False,
         repair_attempted: bool = False,
         timing: Optional[Dict[str, Any]] = None,
+        plan_failure_reason: str = "",
+        plan_failure_detail: str = "",
+        observe_error: str = "",
     ) -> Dict[str, Any]:
         entry: Dict[str, Any] = {
             "event": "step",
@@ -499,6 +505,12 @@ class UbuntuAutonomousAgent:
             "repair_attempted": repair_attempted,
             "timing": copy.deepcopy(timing) if isinstance(timing, dict) else {},
         }
+        if plan_failure_reason:
+            entry["plan_failure_reason"] = str(plan_failure_reason)
+        if plan_failure_detail:
+            entry["plan_failure_detail"] = str(plan_failure_detail)[:200]
+        if observe_error:
+            entry["observe_error"] = str(observe_error)[:300]
         if action == "drag" and isinstance(args, dict):
             for k in ("x1", "y1", "x2", "y2"):
                 if args.get(k) is not None:
@@ -894,7 +906,7 @@ class UbuntuAutonomousAgent:
         vision_scale = 1.0
         raw_native_size: Any = None
         raw_vision_size: Any = None
-        observe_error = ""
+        observe_errors: List[str] = []
         obs_timings: Dict[str, float] = {"capture": 0.0, "ocr": 0.0, "som": 0.0}
 
         if active_window is not None:
@@ -902,8 +914,10 @@ class UbuntuAutonomousAgent:
         elif self.gui and hasattr(self.gui, "get_active_window_title"):
             try:
                 active_title = self.sanitize_screen_text(self.gui.get_active_window_title() or "")
-            except Exception:
-                pass
+            except Exception as exc:
+                err_txt = f"get_active_window_title: {type(exc).__name__}: {exc}"
+                logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                observe_errors.append(err_txt)
 
         if windows is not None:
             for w in windows[:20]:
@@ -922,8 +936,10 @@ class UbuntuAutonomousAgent:
                         "wm_class": self.sanitize_screen_text(w.get("wm_class", "")),
                         "active": bool(w.get("active", False)),
                     })
-            except Exception:
-                pass
+            except Exception as exc:
+                err_txt = f"list_windows: {type(exc).__name__}: {exc}"
+                logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                observe_errors.append(err_txt)
 
         if screenshot is None and not skip_capture and self.gui and hasattr(self.gui, "capture_screenshot"):
             with _timed_phase(obs_timings, "capture"):
@@ -933,7 +949,10 @@ class UbuntuAutonomousAgent:
                         {"include_cursor": True},
                     )
                     screenshot = self.gui.capture_screenshot(**cap_kw)
-                except Exception:
+                except Exception as exc:
+                    err_txt = f"capture_screenshot: {type(exc).__name__}: {exc}"
+                    logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                    observe_errors.append(err_txt)
                     screenshot = None
 
         if screenshot is not None:
@@ -942,11 +961,14 @@ class UbuntuAutonomousAgent:
                     screen_dhash = str(self.spatial.compute_frame_dhash(screenshot) or "")
                 else:
                     screen_dhash = str(SpatialGroundingEngine._compute_dhash_str(screenshot) or "")
-            except Exception:
+            except Exception as exc:
+                err_txt = f"compute_frame_dhash: {type(exc).__name__}: {exc}"
+                logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                observe_errors.append(err_txt)
                 screen_dhash = ""
 
         if self.spatial is None:
-            observe_error = "no_spatial_engine"
+            observe_errors.append("no_spatial_engine")
         elif screenshot is not None:
             used_annotated = False
             if hasattr(self.spatial, "annotate_remote_screen"):
@@ -983,8 +1005,14 @@ class UbuntuAutonomousAgent:
                                 if txt and len(ocr_items) < 35:
                                     ocr_items.append(txt)
                         used_annotated = True
-                except Exception:
-                    pass
+                    else:
+                        observe_errors.append("annotate_remote_screen returned non-dict")
+                        used_annotated = True
+                except Exception as exc:
+                    err_txt = f"annotate_remote_screen: {type(exc).__name__}: {exc}"
+                    logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                    observe_errors.append(err_txt)
+                    used_annotated = True
 
             if not used_annotated:
                 raw_ocr_rows: List[Dict[str, Any]] = []
@@ -999,8 +1027,10 @@ class UbuntuAutonomousAgent:
                                         if len(ocr_items) < 35:
                                             ocr_items.append(txt)
                                         ocr_rows_with_coords.append({**row, "text": txt})
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            err_txt = f"extract_screen_text_ocr: {type(exc).__name__}: {exc}"
+                            logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                            observe_errors.append(err_txt)
                 if hasattr(self.spatial, "capture_and_annotate"):
                     with _timed_phase(obs_timings, "som"):
                         try:
@@ -1009,14 +1039,20 @@ class UbuntuAutonomousAgent:
                                 {"mode": "som", "screenshot_img": screenshot, "ocr_items": raw_ocr_rows},
                             )
                             _, mark_dict = self.spatial.capture_and_annotate(**ca_kw)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            err_txt = f"capture_and_annotate: {type(exc).__name__}: {exc}"
+                            logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                            observe_errors.append(err_txt)
 
             if not catalog_text and mark_dict and hasattr(self.spatial, "format_marks_catalog"):
                 try:
                     catalog_text = str(self.spatial.format_marks_catalog(mark_dict) or "")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    err_txt = f"format_marks_catalog: {type(exc).__name__}: {exc}"
+                    logger.warning(f"[UbuntuAgent _observe] {err_txt}")
+                    observe_errors.append(err_txt)
+
+        observe_error = "; ".join(observe_errors)
 
         fallback_size = (0, 0)
         if screenshot is not None and hasattr(screenshot, "size"):
@@ -1658,9 +1694,11 @@ class UbuntuAutonomousAgent:
 
         if self.use_llm_planner:
             if st is not None and self._is_cancelled(st):
-                return {"action": "wait", "args": {"seconds": 0.0}}
+                return {"action": "wait", "args": {"seconds": 0.0}, "plan_failure_reason": "cancelled", "thought": "Planner cancelled."}
             plan_timeout = 60.0 if not self._planner_warm else 20.0
             vlm_plan = None
+            exc_reason = ""
+            exc_detail = ""
             if not self.model_mgr or not hasattr(self.model_mgr, "plan_ubuntu_vision_step"):
                 return {
                     "action": "needs_help",
@@ -1691,11 +1729,14 @@ class UbuntuAutonomousAgent:
                     vlm_plan = _normalize_plan_output(
                         self.model_mgr.plan_ubuntu_vision_step(goal, **call_kwargs)
                     )
-                except Exception:
+                except Exception as exc:
+                    exc_reason = "planner_exception"
+                    exc_detail = f"{type(exc).__name__}: {exc}"
+                    logger.warning(f"[UbuntuAgent Planner Exception] {exc_detail}")
                     vlm_plan = None
 
             if st is not None and self._is_cancelled(st):
-                return {"action": "wait", "args": {"seconds": 0.0}}
+                return {"action": "wait", "args": {"seconds": 0.0}, "plan_failure_reason": "cancelled", "thought": "Planner cancelled."}
 
             if isinstance(vlm_plan, dict) and vlm_plan.get("action") in ALLOWED_AUTONOMOUS_ACTIONS:
                 self._planner_warm = True
@@ -1703,16 +1744,46 @@ class UbuntuAutonomousAgent:
                     _reset_failures()
                 return vlm_plan
 
+            reason = exc_reason or str(getattr(self.model_mgr, "last_failure_reason", "") or "").strip() or "invalid_response"
+            detail = exc_detail or str(getattr(self.model_mgr, "last_failure_detail", "") or "").strip()
+
+            if reason in _NON_COUNTING_FAILURE_REASONS:
+                if reason == "cancelled":
+                    return {
+                        "action": "wait",
+                        "args": {"seconds": 0.0},
+                        "plan_failure_reason": "cancelled",
+                        "thought": "Planner cancelled.",
+                    }
+                if reason == "blocked_by_gaming":
+                    return {
+                        "action": "needs_help",
+                        "plan_failure_reason": "blocked_by_gaming",
+                        "plan_failure_detail": detail,
+                        "summary": "Planner unavailable: blocked_by_gaming (a game process is running)",
+                    }
+                return {
+                    "action": "needs_help",
+                    "plan_failure_reason": reason,
+                    "plan_failure_detail": detail,
+                    "summary": f"Planner unavailable: {reason}" + (f" ({detail})" if detail else ""),
+                }
+
             failures = _record_failure()
+            summary_txt = f"Planner unavailable: {reason}" + (f" ({detail})" if detail else "")
             if failures == 1:
                 return {
-                    "thought": "Planner unavailable; waiting briefly to retry.",
+                    "thought": summary_txt,
                     "action": "wait",
                     "args": {"seconds": 1.0},
+                    "plan_failure_reason": reason,
+                    "plan_failure_detail": detail,
                 }
             return {
                 "action": "needs_help",
-                "summary": "Planner unavailable or returned invalid output",
+                "plan_failure_reason": reason,
+                "plan_failure_detail": detail,
+                "summary": summary_txt,
             }
 
         return self._build_heuristic_plan(goal, step_idx, history, obs)
@@ -2724,7 +2795,7 @@ class UbuntuAutonomousAgent:
                 # Phase: observe (reuse post-action observation from previous step when available)
                 if self._is_cancelled(st):
                     break
-                if current_obs is None:
+                if current_obs is None or str(current_obs.get("observe_error") or "").strip():
                     pre_obs_timings: Dict[str, float] = {}
                     with _timed_phase(pre_obs_timings, "obs_call"):
                         obs = self._observe()
@@ -2739,6 +2810,105 @@ class UbuntuAutonomousAgent:
                     obs = current_obs
                 if self._is_cancelled(st):
                     break
+
+                obs_err = str(obs.get("observe_error") or "").strip() if isinstance(obs, dict) else ""
+                has_screenshot = isinstance(obs, dict) and obs.get("screenshot") is not None
+                ocr_som_failed = (self.spatial is not None) and bool(obs_err) and has_screenshot
+                unconfigured_empty = (
+                    obs_err == "no_spatial_engine"
+                    and bool(self.use_llm_planner)
+                    and self.planner_fn is None
+                    and (not self.model_mgr or not hasattr(self.model_mgr, "plan_ubuntu_vision_step"))
+                )
+                if ocr_som_failed:
+                    if not self._is_cancelled(st):
+                        retry_timings: Dict[str, float] = {}
+                        with _timed_phase(retry_timings, "obs_call"):
+                            obs_retry = self._observe()
+                        rt = obs_retry.get("obs_timing") if isinstance(obs_retry, dict) else None
+                        if isinstance(rt, dict):
+                            timings["capture"] = round(timings["capture"] + float(rt.get("capture", 0.0)), 2)
+                            timings["ocr"] = round(timings["ocr"] + float(rt.get("ocr", 0.0)), 2)
+                            timings["som"] = round(timings["som"] + float(rt.get("som", 0.0)), 2)
+                        else:
+                            timings["capture"] = round(timings["capture"] + float(retry_timings.get("obs_call", 0.0)), 2)
+                        obs = obs_retry
+                        obs_err = str(obs.get("observe_error") or "").strip() if isinstance(obs, dict) else ""
+                        has_screenshot = isinstance(obs, dict) and obs.get("screenshot") is not None
+                        ocr_som_failed = (self.spatial is not None) and bool(obs_err) and has_screenshot
+
+                if ocr_som_failed or unconfigured_empty:
+                    obs_summary = f"Observation failed: {obs_err}"
+                    step_timing = self._build_step_timing(
+                        timings,
+                        {},
+                        step_t0,
+                        skill_lookup_extra_ms=(skill_retrieval_ms if step_num == 1 else 0.0),
+                    )
+                    step_rec = {
+                        "step": step_num,
+                        "action": "observe",
+                        "args": {},
+                        "thought": obs_summary,
+                        "tier": "green",
+                        "risk_tier": "green",
+                        "status": "error",
+                        "summary": obs_summary,
+                        "error": obs_err,
+                        "observe_error": obs_err,
+                        "result": {"status": "error", "message": obs_err},
+                        "active_window": str(obs.get("active_window") or "") if isinstance(obs, dict) else "",
+                        "mark_id": None,
+                        "target_label": "",
+                        "element_type": "",
+                        "window_title": str(obs.get("active_window") or "") if isinstance(obs, dict) else "",
+                        "coord_source": "",
+                        "resolved_x": None,
+                        "resolved_y": None,
+                        "node_cursor": None,
+                        "pointer_mismatch": False,
+                        "verification": "error",
+                        "screen_changed": False,
+                        "dhash_distance": 0,
+                        "change_ratio": 0.0,
+                        "retry_reason": obs_err,
+                        "reflection": obs_summary,
+                        "repair_attempted": False,
+                        "train_mode": eff_train_mode,
+                        "timing": copy.deepcopy(step_timing),
+                        "timestamp": _utc_now_iso(),
+                    }
+                    st.steps.append(step_rec)
+                    st.summary = obs_summary
+                    self._write_audit(self._build_step_audit_entry(
+                        job_id=jid,
+                        step=step_num,
+                        action="observe",
+                        args={},
+                        risk_tier="green",
+                        status="error",
+                        verification="error",
+                        timing=step_timing,
+                        observe_error=obs_err,
+                    ))
+                    consecutive_failures += 1
+                    if on_step_callback:
+                        try:
+                            on_step_callback(jid, copy.deepcopy(step_rec))
+                        except Exception:
+                            pass
+                    if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES or obs_err == "no_spatial_engine":
+                        with st.cond:
+                            st.paused = True
+                            st.status = JobStatus.PAUSED.value
+                            st.summary = obs_summary
+                        self._sync_task_client(st)
+                        if not self._wait_while_paused(st):
+                            break
+                        consecutive_failures = 0
+                    current_obs = None
+                    continue
+
                 st.last_obs_summary = (
                     f"win={obs.get('active_window') or 'desktop'}; "
                     f"ocr={', '.join((obs.get('ocr_text') or [])[:4])}"
@@ -2775,6 +2945,9 @@ class UbuntuAutonomousAgent:
                 args = dict(raw_args)
                 thought = str(plan.get("thought") or "").strip()
                 tag = plan.get("tag")
+                plan_failure_reason = str(plan.get("plan_failure_reason") or "").strip()
+                plan_failure_detail = str(plan.get("plan_failure_detail") or "").strip()
+                step_observe_error = str(obs.get("observe_error") or "").strip() if isinstance(obs, dict) else ""
                 mark_id, target_label, target_key = self._resolve_target_label_and_key(act, args, obs)
                 element_type = self._resolve_element_type(mark_id, args, obs)
                 window_title = str(obs.get("active_window") or "").strip()
@@ -2869,6 +3042,9 @@ class UbuntuAutonomousAgent:
                         "status": "paused",
                         "summary": help_msg,
                         "result": {"status": "needs_help", "summary": help_msg},
+                        "plan_failure_reason": plan_failure_reason,
+                        "plan_failure_detail": plan_failure_detail,
+                        "observe_error": step_observe_error,
                         "mark_id": mark_id,
                         "target_label": target_label,
                         "element_type": element_type,
@@ -2915,8 +3091,14 @@ class UbuntuAutonomousAgent:
                         pointer_mismatch=False,
                         repair_attempted=repair_attempted,
                         timing=step_timing,
+                        plan_failure_reason=plan_failure_reason,
+                        plan_failure_detail=plan_failure_detail,
+                        observe_error=step_observe_error,
                     ))
-                    self._write_audit({"event": "needs_help", "job_id": jid, "step": step_num, "summary": help_msg})
+                    help_audit = {"event": "needs_help", "job_id": jid, "step": step_num, "summary": help_msg}
+                    if plan_failure_reason:
+                        help_audit["plan_failure_reason"] = plan_failure_reason
+                    self._write_audit(help_audit)
                     if on_step_callback:
                         try:
                             on_step_callback(jid, copy.deepcopy(step_rec))
@@ -3717,6 +3899,8 @@ class UbuntuAutonomousAgent:
                     step_status = "success"
 
                 step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
+                post_observe_err = str(after_obs.get("observe_error") or "").strip() if isinstance(after_obs, dict) else ""
+                combined_obs_err = step_observe_error or post_observe_err
                 step_rec = {
                     "step": step_num,
                     "action": act,
@@ -3727,6 +3911,9 @@ class UbuntuAutonomousAgent:
                     "risk_tier": risk["tier"],
                     "status": step_status,
                     "result": copy.deepcopy(res),
+                    "plan_failure_reason": plan_failure_reason,
+                    "plan_failure_detail": plan_failure_detail,
+                    "observe_error": combined_obs_err,
                     "active_window": after_obs.get("active_window") or obs.get("active_window", ""),
                     "mark_id": mark_id,
                     "target_label": target_label,
@@ -3765,6 +3952,9 @@ class UbuntuAutonomousAgent:
                     pointer_mismatch=bool(pointer_mismatch),
                     repair_attempted=repair_attempted,
                     timing=step_timing,
+                    plan_failure_reason=plan_failure_reason,
+                    plan_failure_detail=plan_failure_detail,
+                    observe_error=combined_obs_err,
                 ))
 
                 if on_step_callback:
@@ -3773,7 +3963,7 @@ class UbuntuAutonomousAgent:
                     except Exception:
                         pass
 
-                current_obs = after_obs
+                current_obs = None if post_observe_err else after_obs
 
                 # Cooperative Pause-After-Current-Step boundary!
                 if st.pause_after_step and not self._is_cancelled(st):
