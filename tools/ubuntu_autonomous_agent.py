@@ -162,6 +162,13 @@ def _timed_phase(timings_dict: Dict[str, float], phase_name: str):
         timings_dict[phase_name] = round(float(timings_dict.get(phase_name, 0.0)) + elapsed_ms, 2)
 
 
+_KNOWNSITE_KEYWORDS = frozenset({
+    "youtube", "google", "github", "gmail", "discord", "whatsapp",
+    "reddit", "wikipedia", "amazon", "twitter", "x.com", "netflix",
+})
+_BROWSER_WINDOW_ALIASES = ("chrome", "chromium", "google-chrome", "firefox")
+
+
 @dataclass
 class _JobControlState:
     job_id: str
@@ -1637,6 +1644,369 @@ class UbuntuAutonomousAgent:
             "summary": "Planner unavailable or returned invalid output",
         }
 
+    def _parse_goal_subgoals(self, goal: str) -> List[Dict[str, Any]]:
+        """Parses a natural-language goal into ordered deterministic sub-goals."""
+        clean = str(goal or "").strip()
+        if not clean or self.parse_messaging_goal(clean) is not None:
+            return []
+
+        subgoals: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+
+        def _add_subgoal(sg_id: str, kind: str, target: str, label: str, **extra: Any) -> None:
+            if not target or sg_id in seen_ids:
+                return
+            seen_ids.add(sg_id)
+            item: Dict[str, Any] = {
+                "id": sg_id,
+                "kind": kind,
+                "target": target,
+                "label": label,
+                "satisfied": False,
+            }
+            item.update(extra)
+            subgoals.append(item)
+
+        clauses = re.split(r"(?:\s*[,;]\s*|\s+\bthen\b\s+|\s+\band\b\s+)", clean, flags=re.IGNORECASE)
+        for raw_clause in clauses:
+            clause = re.sub(r"[\.\?!]+$", "", str(raw_clause or "").strip())
+            if not clause:
+                continue
+
+            m_open = re.match(
+                r"^(?:please\s+)?(?:open|launch|start)\s+(?:up\s+)?(?:the\s+)?(?:app\s+)?(.+)$",
+                clause,
+                re.IGNORECASE,
+            )
+            if m_open:
+                raw_tgt = m_open.group(1).strip().strip("'\"")
+                low_tgt = raw_tgt.lower()
+                if re.search(r"\b(?:web\s+browser|internet\s+browser|browser)\b", low_tgt):
+                    _add_subgoal("open:browser", "open_app", "browser", f"Open browser ({raw_tgt})", aliases=list(_BROWSER_WINDOW_ALIASES))
+                elif re.match(r"^(?:https?://)?(?:www\.)?[a-z0-9-]+\.[a-z]{2,}", low_tgt):
+                    dom = re.sub(r"^https?://(?:www\.)?", "", low_tgt).split("/")[0]
+                    _add_subgoal(f"nav:{dom}", "navigate", dom, f"Navigate to {dom}")
+                elif low_tgt in _KNOWNSITE_KEYWORDS and low_tgt not in ("google",):
+                    _add_subgoal(f"nav:{low_tgt}", "navigate", low_tgt, f"Open/visit {raw_tgt}")
+                else:
+                    aliases = list(_KNOWN_POST_CONDITION_APPS.get(low_tgt, (low_tgt,)))
+                    tokens = [t for t in re.findall(r"[a-z0-9]{2,}", low_tgt) if t not in ("the", "app", "my")]
+                    _add_subgoal(f"open:{low_tgt}", "open_app", low_tgt, f"Open {raw_tgt}", aliases=aliases, tokens=tokens)
+                continue
+
+            m_nav = re.match(
+                r"^(?:go\s+to|visit|navigate\s+to|browse\s+to|load)\s+['\"]?(.+?)['\"]?$",
+                clause,
+                re.IGNORECASE,
+            )
+            if m_nav:
+                raw_tgt = m_nav.group(1).strip().strip("'\"")
+                low_tgt = re.sub(r"^https?://(?:www\.)?", "", raw_tgt.lower()).split("/")[0]
+                _add_subgoal(f"nav:{low_tgt}", "navigate", low_tgt, f"Go to {raw_tgt}")
+                continue
+
+            m_search = re.match(
+                r"^(?:search(?:\s+for)?|find|look\s+up)\s+['\"]?(.+?)['\"]?$",
+                clause,
+                re.IGNORECASE,
+            )
+            if m_search:
+                raw_term = m_search.group(1).strip().strip("'\"")
+                m_site_for = re.match(r"^([a-z0-9.-]+)\s+for\s+(.+)$", raw_term, re.IGNORECASE)
+                if m_site_for and (m_site_for.group(1).lower() in _KNOWNSITE_KEYWORDS or "." in m_site_for.group(1)):
+                    site_tok = m_site_for.group(1).lower()
+                    query_tok = m_site_for.group(2).strip()
+                    _add_subgoal(f"nav:{site_tok}", "navigate", site_tok, f"Open {site_tok}")
+                    _add_subgoal(f"search:{query_tok.lower()}", "search", query_tok.lower(), f"Search '{query_tok}'")
+                else:
+                    _add_subgoal(f"search:{raw_term.lower()}", "search", raw_term.lower(), f"Search '{raw_term}'")
+                continue
+
+            clause_tokens = [
+                t for t in re.findall(r"[a-z0-9]{2,}", clause.lower())
+                if t not in ("the", "and", "then", "please", "on", "in", "to", "for", "with")
+            ]
+            if clause_tokens:
+                _add_subgoal(
+                    f"task:{clause.lower()[:40]}",
+                    "action_clause",
+                    clause.lower(),
+                    clause,
+                )
+
+        # Also extract explicit domains in the full goal if not yet captured
+        for dom in re.findall(r"(?:https?://)?(?:www\.)?([a-z0-9-]+\.[a-z]{2,})", clean.lower()):
+            if not any(sg["target"] == dom or sg["target"].split(".")[0] == dom.split(".")[0] for sg in subgoals):
+                _add_subgoal(f"nav:{dom}", "navigate", dom, f"Visit {dom}")
+
+        return subgoals
+
+    def _goal_progress_check(
+        self,
+        goal: str,
+        obs: Dict[str, Any],
+        history: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Deterministically evaluates parsed sub-goals against the current observation
+        (active window title, open windows, URL, and OCR text).
+        """
+        subgoals = self._parse_goal_subgoals(goal)
+        if not subgoals:
+            return {
+                "subgoals": [],
+                "satisfied_count": 0,
+                "total": 0,
+                "all_satisfied": False,
+                "inconclusive": True,
+                "summary": "No structured sub-goals parsed from goal.",
+            }
+
+        active_win = str(obs.get("active_window") or "").strip().lower()
+        obs_windows = [w for w in (obs.get("windows") or []) if isinstance(w, dict)]
+        win_texts: List[str] = []
+        if active_win:
+            win_texts.append(active_win)
+        for w in obs_windows:
+            wt = f"{w.get('title', '')} {w.get('wm_class', '')}".strip().lower()
+            if wt:
+                win_texts.append(wt)
+        win_blob = " ".join(win_texts).strip()
+        non_desktop_win = bool(active_win) and active_win not in ("desktop", "ubuntu desktop", "xfdesktop", "n/a")
+        url_blob = str(obs.get("url") or "").strip().lower()
+        ocr_list = [str(x).strip() for x in (obs.get("ocr_text") or []) if str(x).strip()]
+        ocr_blob = " ".join(ocr_list).lower()
+
+        satisfied_count = 0
+        for sg in subgoals:
+            kind = sg["kind"]
+            target = str(sg.get("target") or "").lower()
+            sat = False
+            if kind == "open_app":
+                aliases = [str(a).lower() for a in (sg.get("aliases") or []) if str(a).strip()]
+                tokens = [str(t).lower() for t in (sg.get("tokens") or []) if str(t).strip()]
+                if target == "browser" or target in _KNOWN_POST_CONDITION_APPS:
+                    sat = any(alias in win_blob for alias in aliases)
+                    if not sat and url_blob:
+                        sat = target in url_blob
+                elif tokens:
+                    sat = bool(win_blob) and all(tok in win_blob for tok in tokens)
+                else:
+                    sat = bool(target) and (target in win_blob)
+            elif kind == "navigate":
+                dom_base = target.split(".")[0]
+                sat = (
+                    target in url_blob
+                    or target in win_blob
+                    or (len(dom_base) >= 3 and (dom_base in url_blob or dom_base in win_blob))
+                    or (non_desktop_win and (target in ocr_blob or (len(dom_base) >= 3 and dom_base in ocr_blob)))
+                )
+            elif kind == "search":
+                q_tokens = [
+                    tok
+                    for tok in re.findall(r"[a-z0-9]{2,}", target)
+                    if tok not in ("for", "the", "and", "on", "in", "to", "a", "an")
+                ]
+                if q_tokens:
+                    sat = all(
+                        tok in url_blob or tok in win_blob or (non_desktop_win and tok in ocr_blob)
+                        for tok in q_tokens
+                    )
+                else:
+                    sat = bool(target) and (target in url_blob or target in win_blob or (non_desktop_win and target in ocr_blob))
+            elif kind == "action_clause":
+                sat = False
+
+            sg["satisfied"] = bool(sat)
+            if sat:
+                satisfied_count += 1
+
+        verifiable_count = sum(1 for sg in subgoals if sg.get("kind") in ("open_app", "navigate", "search"))
+        if verifiable_count == 0:
+            return {
+                "subgoals": subgoals,
+                "satisfied_count": 0,
+                "total": len(subgoals),
+                "all_satisfied": False,
+                "inconclusive": True,
+                "summary": "No deterministically verifiable sub-goals parsed from goal.",
+            }
+
+        total = len(subgoals)
+        all_sat = total > 0 and satisfied_count == total
+        done_labels = [f"{'[x]' if s['satisfied'] else '[ ]'} {s['label']}" for s in subgoals]
+        return {
+            "subgoals": subgoals,
+            "satisfied_count": satisfied_count,
+            "total": total,
+            "all_satisfied": all_sat,
+            "inconclusive": False,
+            "summary": "; ".join(done_labels),
+        }
+
+    def _judge_goal_completion(
+        self,
+        goal: str,
+        obs: Dict[str, Any],
+        history: List[Dict[str, Any]],
+        st: Optional[_JobControlState] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Runs a single cheap completion judge when deterministic checking is inconclusive or looping."""
+        if not self.model_mgr or not hasattr(self.model_mgr, "judge_ubuntu_goal_completion"):
+            return None
+        try:
+            cand_kw: Dict[str, Any] = {
+                "som_image_b64": obs.get("som_image_b64", ""),
+                "active_window": obs.get("active_window", ""),
+                "ocr_text": obs.get("ocr_text", []),
+                "recent_history": history,
+                "timeout": 10.0,
+            }
+            if st is not None:
+                cand_kw["cancel_event"] = st.cancel_event
+            call_kw = _filter_kwargs_for_callable(self.model_mgr.judge_ubuntu_goal_completion, cand_kw)
+            res = self.model_mgr.judge_ubuntu_goal_completion(goal, **call_kw)
+            if isinstance(res, dict) and isinstance(res.get("complete"), bool):
+                return res
+        except Exception as exc:
+            logger.debug(f"[UbuntuAgent] completion judge error: {exc}")
+        return None
+
+    def _finalize_completed_goal(
+        self,
+        *,
+        jid: str,
+        clean_goal: str,
+        step_num: int,
+        st: _JobControlState,
+        done_summary: str,
+        is_verified: bool,
+        verify_reason: str,
+        window_title: str,
+        step_timing: Dict[str, Any],
+        eff_train_mode: bool,
+        eff_post_condition: Optional[Dict[str, Any]],
+        save_skill_allowed: bool,
+        goal_reached_auto: bool = False,
+        thought: str = "",
+        args: Optional[Dict[str, Any]] = None,
+        mark_id: Optional[int] = None,
+        target_label: str = "",
+        element_type: str = "",
+        coord_source: str = "",
+        resolved_x: Optional[int] = None,
+        resolved_y: Optional[int] = None,
+        repair_attempted: bool = False,
+        on_step_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Finalizes a completed job, emits audit/feed records, and optionally saves a distilled skill."""
+        step_rec = {
+            "step": step_num,
+            "action": "done",
+            "args": copy.deepcopy(args or {}),
+            "thought": thought or done_summary,
+            "tier": "green",
+            "risk_tier": "green",
+            "status": "success",
+            "summary": done_summary,
+            "result": {"status": "success", "summary": done_summary},
+            "active_window": window_title,
+            "mark_id": mark_id,
+            "target_label": target_label,
+            "element_type": element_type,
+            "window_title": window_title,
+            "coord_source": coord_source,
+            "resolved_x": resolved_x,
+            "resolved_y": resolved_y,
+            "node_cursor": None,
+            "pointer_mismatch": False,
+            "verification": "verified" if is_verified else "unverified",
+            "screen_changed": False,
+            "dhash_distance": 0,
+            "change_ratio": 0.0,
+            "retry_reason": "" if is_verified else verify_reason,
+            "reflection": "" if is_verified else verify_reason,
+            "repair_attempted": repair_attempted,
+            "train_mode": eff_train_mode,
+            "max_steps": st.max_steps,
+            "timing": copy.deepcopy(step_timing),
+            "timestamp": _utc_now_iso(),
+        }
+        st.steps.append(step_rec)
+        st.status = JobStatus.COMPLETED.value
+        st.summary = done_summary
+
+        saved_skill: Optional[Dict[str, Any]] = None
+        if is_verified and save_skill_allowed:
+            distilled_steps = [
+                s
+                for s in st.steps
+                if s.get("action") not in ("done", "wait", "needs_help")
+                and s.get("status") == "success"
+                and s.get("verification") != "no_change"
+            ]
+            if self.skill_memory and hasattr(self.skill_memory, "save_skill") and distilled_steps:
+                try:
+                    saved_skill = self.skill_memory.save_skill(
+                        goal=clean_goal,
+                        steps=distilled_steps,
+                        failure_lessons=st.failure_lessons,
+                        post_condition=eff_post_condition,
+                        source="train_mode" if eff_train_mode else "autonomous",
+                        success=True,
+                    )
+                except Exception:
+                    saved_skill = None
+
+        self._sync_task_client(st)
+        self._write_audit(self._build_step_audit_entry(
+            job_id=jid,
+            step=step_num,
+            action="done",
+            args=args or {},
+            risk_tier="green",
+            status="success",
+            verification=step_rec["verification"],
+            coord_source=coord_source,
+            resolved_x=resolved_x,
+            resolved_y=resolved_y,
+            node_cursor=None,
+            pointer_mismatch=False,
+            repair_attempted=repair_attempted,
+            timing=step_timing,
+        ))
+        self._write_audit({
+            "event": "goal_completed",
+            "job_id": jid,
+            "steps": step_num,
+            "verified": is_verified,
+            "verification": step_rec["verification"],
+            "goal_reached_auto": bool(goal_reached_auto),
+            "summary": done_summary,
+        })
+        if on_step_callback:
+            try:
+                on_step_callback(jid, copy.deepcopy(step_rec))
+            except Exception:
+                pass
+        out = {
+            "job_id": jid,
+            "status": JobStatus.COMPLETED.value,
+            "goal": clean_goal,
+            "train_mode": eff_train_mode,
+            "steps": copy.deepcopy(st.steps),
+            "failure_lessons": list(st.failure_lessons),
+            "learned_skill": saved_skill,
+            "verified": is_verified,
+            "verification_reason": verify_reason,
+            "goal_reached_auto": bool(goal_reached_auto),
+            "summary": done_summary,
+            "result_artifacts": [{"type": "step_trace", "count": len(st.steps)}],
+        }
+        with self._lock:
+            self._last_run_result = copy.deepcopy(out)
+        return out
+
     def _plan_next_step(
         self,
         goal: str,
@@ -1665,6 +2035,9 @@ class UbuntuAutonomousAgent:
             self._consecutive_planner_failures += 1
             return self._consecutive_planner_failures
 
+        progress = self._goal_progress_check(goal, obs, history)
+        subgoals = progress.get("subgoals") or []
+
         if self.planner_fn is not None:
             plan_ctx = {
                 "goal": goal,
@@ -1679,6 +2052,7 @@ class UbuntuAutonomousAgent:
                 "steering_instructions": list(steering),
                 "matched_skills": copy.deepcopy(matched_skills or []),
                 "failed_attempts": copy.deepcopy(failed_attempts or []),
+                "subgoal_checklist": copy.deepcopy(subgoals),
                 "train_mode": bool(train_mode),
             }
             planned = _normalize_plan_output(self.planner_fn(plan_ctx))
@@ -1718,6 +2092,7 @@ class UbuntuAutonomousAgent:
                         "steering_instructions": steering,
                         "failed_attempts": failed_attempts,
                         "train_mode": bool(train_mode),
+                        "subgoal_checklist": subgoals,
                         "timeout": plan_timeout,
                     }
                     if st is not None:
@@ -3217,110 +3592,31 @@ class UbuntuAutonomousAgent:
                         if is_verified or "unverified" in final_summary.lower()
                         else f"Unverified completion: {final_summary}"
                     )
-                    step_rec = {
-                        "step": step_num,
-                        "action": "done",
-                        "args": copy.deepcopy(args),
-                        "thought": thought,
-                        "tier": "green",
-                        "risk_tier": "green",
-                        "status": "success",
-                        "summary": done_summary,
-                        "result": {"status": "success", "summary": done_summary},
-                        "active_window": window_title,
-                        "mark_id": mark_id,
-                        "target_label": target_label,
-                        "element_type": element_type,
-                        "window_title": window_title,
-                        "coord_source": coord_source,
-                        "resolved_x": resolved_x,
-                        "resolved_y": resolved_y,
-                        "node_cursor": None,
-                        "pointer_mismatch": False,
-                        "verification": "verified" if is_verified else "unverified",
-                        "screen_changed": False,
-                        "dhash_distance": 0,
-                        "change_ratio": 0.0,
-                        "retry_reason": "" if is_verified else verify_reason,
-                        "reflection": "" if is_verified else verify_reason,
-                        "repair_attempted": repair_attempted,
-                        "train_mode": eff_train_mode,
-                        "timing": copy.deepcopy(step_timing),
-                        "timestamp": _utc_now_iso(),
-                    }
-                    st.steps.append(step_rec)
-                    st.status = JobStatus.COMPLETED.value
-                    st.summary = done_summary
-
-                    # Persist distilled workflow as a reusable Ubuntu UI skill ONLY when verified
-                    saved_skill: Optional[Dict[str, Any]] = None
-                    if is_verified:
-                        distilled_steps = [
-                            s
-                            for s in st.steps
-                            if s.get("action") not in ("done", "wait", "needs_help")
-                            and s.get("status") == "success"
-                            and s.get("verification") != "no_change"
-                        ]
-                        if self.skill_memory and hasattr(self.skill_memory, "save_skill") and distilled_steps:
-                            try:
-                                saved_skill = self.skill_memory.save_skill(
-                                    goal=clean_goal,
-                                    steps=distilled_steps,
-                                    failure_lessons=st.failure_lessons,
-                                    post_condition=eff_post_condition,
-                                    source="train_mode" if eff_train_mode else "autonomous",
-                                    success=True,
-                                )
-                            except Exception:
-                                saved_skill = None
-
-                    self._sync_task_client(st)
-                    self._write_audit(self._build_step_audit_entry(
-                        job_id=jid,
-                        step=step_num,
-                        action="done",
+                    return self._finalize_completed_goal(
+                        jid=jid,
+                        clean_goal=clean_goal,
+                        step_num=step_num,
+                        st=st,
+                        done_summary=done_summary,
+                        is_verified=is_verified,
+                        verify_reason=verify_reason,
+                        window_title=window_title,
+                        step_timing=step_timing,
+                        eff_train_mode=eff_train_mode,
+                        eff_post_condition=eff_post_condition,
+                        save_skill_allowed=is_verified,
+                        goal_reached_auto=False,
+                        thought=thought,
                         args=args,
-                        risk_tier="green",
-                        status="success",
-                        verification=step_rec["verification"],
+                        mark_id=mark_id,
+                        target_label=target_label,
+                        element_type=element_type,
                         coord_source=coord_source,
                         resolved_x=resolved_x,
                         resolved_y=resolved_y,
-                        node_cursor=None,
-                        pointer_mismatch=False,
                         repair_attempted=repair_attempted,
-                        timing=step_timing,
-                    ))
-                    self._write_audit({
-                        "event": "goal_completed",
-                        "job_id": jid,
-                        "steps": step_num,
-                        "verified": is_verified,
-                        "verification": step_rec["verification"],
-                        "summary": done_summary,
-                    })
-                    if on_step_callback:
-                        try:
-                            on_step_callback(jid, copy.deepcopy(step_rec))
-                        except Exception:
-                            pass
-                    out = {
-                        "job_id": jid,
-                        "status": JobStatus.COMPLETED.value,
-                        "goal": clean_goal,
-                        "train_mode": eff_train_mode,
-                        "steps": copy.deepcopy(st.steps),
-                        "failure_lessons": list(st.failure_lessons),
-                        "learned_skill": saved_skill,
-                        "verified": is_verified,
-                        "verification_reason": verify_reason,
-                        "summary": done_summary,
-                        "result_artifacts": [{"type": "step_trace", "count": len(st.steps)}],
-                    }
-                    with self._lock:
-                        self._last_run_result = copy.deepcopy(out)
-                    return out
+                        on_step_callback=on_step_callback,
+                    )
 
                 # Phase: pointer target resolution (Milestone 7.2)
                 resolved_pointer: Optional[Dict[str, Any]] = None
@@ -4017,6 +4313,67 @@ class UbuntuAutonomousAgent:
                     current_obs = None
                 else:
                     self._sync_task_client(st)
+
+                # Phase: post-step goal completion check (Part 9.1)
+                if (
+                    ok
+                    and not post_observe_err
+                    and not self._is_cancelled(st)
+                    and not st.paused
+                    and act not in ("wait", "needs_help", "done")
+                ):
+                    post_progress = self._goal_progress_check(clean_goal, after_obs, st.steps)
+                    post_win_title = str(after_obs.get("active_window") or window_title or "").strip()
+                    if post_progress.get("all_satisfied"):
+                        status_tag, verify_reason = self._verify_done_post_condition(
+                            clean_goal,
+                            after_obs,
+                            st,
+                            {"action": "done", "summary": f"Goal reached at step {step_num}"},
+                            post_condition=eff_post_condition,
+                        )
+                        if status_tag != "failed":
+                            is_v = status_tag == "verified"
+                            goal_done_summary = f"Goal reached at step {step_num}: {clean_goal}"
+                            return self._finalize_completed_goal(
+                                jid=jid,
+                                clean_goal=clean_goal,
+                                step_num=step_num,
+                                st=st,
+                                done_summary=goal_done_summary,
+                                is_verified=is_v,
+                                verify_reason=verify_reason,
+                                window_title=post_win_title,
+                                step_timing=step_timing,
+                                eff_train_mode=eff_train_mode,
+                                eff_post_condition=eff_post_condition,
+                                save_skill_allowed=is_v,
+                                goal_reached_auto=True,
+                                thought=f"Goal reached at step {step_num}",
+                                on_step_callback=on_step_callback,
+                            )
+                    elif post_progress.get("inconclusive") and (step_num % 3 == 0):
+                        judge = self._judge_goal_completion(clean_goal, after_obs, st.steps, st)
+                        if isinstance(judge, dict) and judge.get("complete") is True:
+                            j_reason = str(judge.get("reason") or "Completion judge confirmed goal").strip()
+                            judge_summary = f"Unverified completion: {j_reason}"
+                            return self._finalize_completed_goal(
+                                jid=jid,
+                                clean_goal=clean_goal,
+                                step_num=step_num,
+                                st=st,
+                                done_summary=judge_summary,
+                                is_verified=False,
+                                verify_reason=j_reason,
+                                window_title=post_win_title,
+                                step_timing=step_timing,
+                                eff_train_mode=eff_train_mode,
+                                eff_post_condition=eff_post_condition,
+                                save_skill_allowed=False,
+                                goal_reached_auto=True,
+                                thought=f"Completion judge at step {step_num}: {j_reason}",
+                                on_step_callback=on_step_callback,
+                            )
 
                 if self.step_delay_sec > 0 and not self._is_cancelled(st):
                     if st.cancel_event.wait(timeout=self.step_delay_sec):
