@@ -2216,6 +2216,11 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                     runner=self.remote_controller.get_autonomous_runner(),
                     submit_callback=self.remote_controller.submit_autonomous_task,
                 )
+            except ImportError as exc:
+                print(
+                    f"[Desktop Ubuntu Glue Warning] Half-loaded module during hot-reload ({exc}); "
+                    "restart Libra Desktop after branch changes."
+                )
             except Exception as exc:
                 print(f"[Desktop Ubuntu Glue Warning]: {exc}")
         self.memory_vault_view.set_memory(self._get_memory())

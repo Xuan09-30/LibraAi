@@ -894,6 +894,7 @@ class UbuntuAutonomousAgent:
         vision_scale = 1.0
         raw_native_size: Any = None
         raw_vision_size: Any = None
+        observe_error = ""
         obs_timings: Dict[str, float] = {"capture": 0.0, "ocr": 0.0, "som": 0.0}
 
         if active_window is not None:
@@ -944,7 +945,9 @@ class UbuntuAutonomousAgent:
             except Exception:
                 screen_dhash = ""
 
-        if self.spatial and screenshot is not None:
+        if self.spatial is None:
+            observe_error = "no_spatial_engine"
+        elif screenshot is not None:
             used_annotated = False
             if hasattr(self.spatial, "annotate_remote_screen"):
                 t_sp0 = time.perf_counter()
@@ -1047,6 +1050,7 @@ class UbuntuAutonomousAgent:
             "vision_scale": float(vision_scale),
             "native_size": native_size,
             "vision_size": vision_size,
+            "observe_error": observe_error,
             "obs_timing": {
                 "capture": obs_timings["capture"],
                 "ocr": obs_timings["ocr"],
@@ -1657,6 +1661,12 @@ class UbuntuAutonomousAgent:
                 return {"action": "wait", "args": {"seconds": 0.0}}
             plan_timeout = 60.0 if not self._planner_warm else 20.0
             vlm_plan = None
+            if not self.model_mgr or not hasattr(self.model_mgr, "plan_ubuntu_vision_step"):
+                return {
+                    "action": "needs_help",
+                    "plan_failure_reason": "no_planner_configured",
+                    "summary": "Planner unavailable: no_planner_configured (Libra is still loading, try again in a few seconds)",
+                }
             if self.model_mgr and hasattr(self.model_mgr, "plan_ubuntu_vision_step"):
                 try:
                     candidate_kwargs: Dict[str, Any] = {

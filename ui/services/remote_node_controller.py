@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import inspect
+import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
@@ -33,6 +34,9 @@ from tools.remote_gui_control import (
     save_remote_executor_config,
 )
 from tools.ubuntu_skill_memory import UbuntuSkillMemory
+
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
@@ -161,6 +165,7 @@ class RemoteNodeController(QObject):
 
         self._agent: Optional[RemoteGUIControlAgent] = None
         self._runner: Optional[Any] = autonomous_runner
+        self._runner_explicitly_set: bool = autonomous_runner is not None
         self._rebuild_agent_from_config()
 
         self.snapshot_timer = QTimer(self)
@@ -749,11 +754,9 @@ class RemoteNodeController(QObject):
     def set_autonomous_runner(self, runner: Any) -> None:
         with self._lock:
             self._runner = runner
+            self._runner_explicitly_set = runner is not None
 
     def get_autonomous_runner(self) -> Any:
-        with self._lock:
-            if self._runner is not None:
-                return self._runner
         from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
 
         llm = self._llm_provider() if callable(self._llm_provider) else None
@@ -762,24 +765,87 @@ class RemoteNodeController(QObject):
         model_mgr = (getattr(llm, "model_mgr", None) or getattr(llm, "model_manager", None)) if llm is not None else None
         mem = getattr(llm, "memory", None) if llm is not None else None
         sk_mem = self.get_skill_memory()
-        if spatial is not None and gui is not None and getattr(gui, "is_remote", False):
-            if hasattr(spatial, "set_remote_frame_provider") and hasattr(gui, "capture_screenshot"):
+        conn_reg = getattr(llm, "connector_registry", None) if llm is not None else None
+
+        with self._lock:
+            existing_runner = self._runner
+            explicit_runner = bool(getattr(self, "_runner_explicitly_set", False))
+
+        if existing_runner is not None and explicit_runner:
+            if getattr(existing_runner, "gui", None) is None and gui is not None:
+                existing_runner.gui = gui
+            if getattr(existing_runner, "spatial", None) is None and spatial is not None:
+                existing_runner.spatial = spatial
+            if getattr(existing_runner, "model_mgr", None) is None and model_mgr is not None:
+                existing_runner.model_mgr = model_mgr
+            if getattr(existing_runner, "memory", None) is None and mem is not None:
+                existing_runner.memory = mem
+            if getattr(existing_runner, "skill_memory", None) is None and sk_mem is not None:
+                existing_runner.skill_memory = sk_mem
+            if getattr(existing_runner, "connector_registry", None) is None and conn_reg is not None:
+                existing_runner.connector_registry = conn_reg
+            return existing_runner
+
+        eff_spatial = spatial or (getattr(existing_runner, "spatial", None) if existing_runner is not None else None)
+        if eff_spatial is None:
+            try:
+                from core.spatial import SpatialGroundingEngine
+                eff_spatial = SpatialGroundingEngine()
+            except Exception as exc:
+                logger.warning(f"[RemoteNodeController] Lazy SpatialGroundingEngine init failed: {exc}")
+                eff_spatial = None
+
+        eff_model_mgr = model_mgr or (getattr(existing_runner, "model_mgr", None) if existing_runner is not None else None)
+        if eff_model_mgr is None:
+            try:
+                from core.model_manager import ModelManager
+                eff_model_mgr = ModelManager()
+            except Exception as exc:
+                logger.warning(f"[RemoteNodeController] Lazy ModelManager init failed: {exc}")
+                eff_model_mgr = None
+
+        if eff_spatial is not None and gui is not None and getattr(gui, "is_remote", False):
+            if hasattr(eff_spatial, "set_remote_frame_provider") and hasattr(gui, "capture_screenshot"):
                 try:
-                    spatial.set_remote_frame_provider(gui.capture_screenshot)
+                    eff_spatial.set_remote_frame_provider(gui.capture_screenshot)
                 except Exception:
                     pass
-        runner = UbuntuAutonomousAgent(
-            gui_control=gui,
-            spatial=spatial,
-            model_mgr=model_mgr,
-            memory=mem,
-            skill_memory=sk_mem,
-            train_mode=self._train_mode,
-            task_client=self.task_client,
-            connector_registry=getattr(llm, "connector_registry", None) if llm is not None else None,
+
+        if existing_runner is not None:
+            if getattr(existing_runner, "gui", None) is None and gui is not None:
+                existing_runner.gui = gui
+            if eff_spatial is not None:
+                existing_runner.spatial = eff_spatial
+            if eff_model_mgr is not None:
+                existing_runner.model_mgr = eff_model_mgr
+            if getattr(existing_runner, "memory", None) is None and mem is not None:
+                existing_runner.memory = mem
+            if getattr(existing_runner, "skill_memory", None) is None and sk_mem is not None:
+                existing_runner.skill_memory = sk_mem
+            if getattr(existing_runner, "connector_registry", None) is None and conn_reg is not None:
+                existing_runner.connector_registry = conn_reg
+            runner = existing_runner
+        else:
+            runner = UbuntuAutonomousAgent(
+                gui_control=gui,
+                spatial=eff_spatial,
+                model_mgr=eff_model_mgr,
+                memory=mem,
+                skill_memory=sk_mem,
+                train_mode=self._train_mode,
+                task_client=self.task_client,
+                connector_registry=conn_reg,
+            )
+
+        is_complete = (
+            getattr(runner, "spatial", None) is not None
+            and (
+                getattr(runner, "model_mgr", None) is not None
+                or getattr(runner, "planner_fn", None) is not None
+            )
         )
         with self._lock:
-            self._runner = runner
+            self._runner = runner if is_complete else None
         return runner
 
     # ------------------------------------------------------------------
@@ -942,6 +1008,45 @@ class RemoteNodeController(QObject):
             return {"status": "error", "error": "Goal cannot be empty."}
         eff_train = self._train_mode if train_mode is None else bool(train_mode)
 
+        runner = self.get_autonomous_runner()
+        # Keep runner's gui_control synced to latest remote agent
+        if hasattr(runner, "gui") and runner.gui is None:
+            runner.gui = self._get_agent()
+
+        has_spatial = getattr(runner, "spatial", None) is not None
+        has_model_planner = (
+            getattr(runner, "model_mgr", None) is not None
+            and hasattr(runner.model_mgr, "plan_ubuntu_vision_step")
+        )
+        has_custom_planner = getattr(runner, "planner_fn", None) is not None
+        use_llm = bool(getattr(runner, "use_llm_planner", True))
+        messaging_fastpath = (
+            (not use_llm)
+            and bool(getattr(self, "_runner_explicitly_set", False))
+            and hasattr(runner, "parse_messaging_goal")
+            and runner.parse_messaging_goal(clean_goal) is not None
+        )
+        planner_ok = has_custom_planner or has_model_planner or messaging_fastpath
+        spatial_ok = has_spatial or messaging_fastpath
+
+        if not planner_ok or not spatial_ok:
+            missing: List[str] = []
+            if not planner_ok:
+                missing.append("no_planner_configured")
+            if not spatial_ok:
+                missing.append("no_spatial_engine")
+            primary_reason = missing[0]
+            msg = f"Libra is still loading, try again in a few seconds ({', '.join(missing)})."
+            logger.warning(f"[RemoteNodeController] Refusing Ubuntu task '{clean_goal}': {msg}")
+            self.record_action({
+                "timestamp": _utc_now_iso(),
+                "action": "autonomous_task",
+                "detail": msg,
+                "ok": False,
+                "reason": primary_reason,
+            })
+            return {"status": "error", "reason": primary_reason, "missing": missing, "error": msg}
+
         rec = self.task_client.create_job(
             title=clean_goal[:90],
             target=ExecutionTarget.UBUNTU_REMOTE,
@@ -970,11 +1075,6 @@ class RemoteNodeController(QObject):
                 )
             except Exception:
                 pass
-
-        runner = self.get_autonomous_runner()
-        # Keep runner's gui_control synced to latest remote agent
-        if hasattr(runner, "gui") and runner.gui is None:
-            runner.gui = self._get_agent()
 
         self.record_action({
             "timestamp": _utc_now_iso(),

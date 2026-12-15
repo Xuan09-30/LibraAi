@@ -81,3 +81,7 @@ Manual pointer movement check (run interactively by the owner to confirm cursor 
 ```bash
 DISPLAY=:1 xdotool mousemove 500 300
 ```
+
+## 5. Restarting Libra Desktop After Branch Changes
+
+While `CodeReloader` monitors `.py` files during active development, switching git branches or editing multiple interconnected modules (`core/model_manager.py`, `tools/ubuntu_autonomous_agent.py`, `ui/services/remote_node_controller.py`) can leave background threads with half-reloaded modules. Always **restart Libra Desktop after branch changes** (`Alt+F4` / tray exit and relaunch `start_libra.bat`).

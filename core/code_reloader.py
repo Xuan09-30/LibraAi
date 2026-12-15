@@ -1,9 +1,13 @@
+import ast
+import logging
 import os
 import sys
-import time
-import ast
 import threading
+import time
 from typing import Callable, Optional, Dict
+
+
+logger = logging.getLogger(__name__)
 
 try:
     from watchdog.observers import Observer
@@ -77,9 +81,15 @@ class CodeChangeHandler(FileSystemEventHandler):
                 ast.parse(content, filename=filepath)
                 return True
             except SyntaxError as syn_err:
-                print(f"[CodeReloader] Syntax error in {filepath}: {syn_err}. Waiting for file fix before reload.")
+                msg = (
+                    f"[CodeReloader] Syntax error in {filepath}: {syn_err}. "
+                    "Waiting for file fix before reload; restart Libra Desktop after branch changes."
+                )
+                logger.warning(msg)
+                print(msg)
                 return False
-            except Exception:
+            except Exception as exc:
+                logger.warning(f"[CodeReloader] Validation warning for {filepath}: {exc}")
                 return True
         return True
 
@@ -93,7 +103,12 @@ class CodeChangeHandler(FileSystemEventHandler):
             try:
                 self.reload_callback(target)
             except Exception as e:
-                print(f"[CodeReloader] Error invoking reload callback: {e}")
+                msg = (
+                    f"[CodeReloader] Error invoking reload callback ({type(e).__name__}: {e}). "
+                    "Desktop state may be half-loaded; restart Libra Desktop after branch changes."
+                )
+                logger.warning(msg)
+                print(msg)
 
     def _debounce(self, filepath: str):
         if not self._is_relevant_path(filepath):
