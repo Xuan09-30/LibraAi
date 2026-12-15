@@ -6,7 +6,7 @@ import os
 import re
 import time
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageGrab
@@ -898,11 +898,47 @@ class SpatialGroundingEngine:
         """Computes a fast 8x8 difference hash (dHash) to detect screen state shifts."""
         return self._compute_dhash_str(img)
 
+    @staticmethod
+    def _apply_diff_masks(img: Any, mask_boxes: Sequence[Tuple[int, int, int, int]]) -> Any:
+        """Returns a copy of `img` with each `(x, y, w, h)` mask box filled uniformly so cursors are ignored."""
+        if not mask_boxes or not PIL_AVAILABLE:
+            return img
+        masked = img.convert("RGB").copy()
+        w, h = masked.size
+        if w <= 0 or h <= 0:
+            return masked
+        draw = ImageDraw.Draw(masked)
+        for box in mask_boxes:
+            if not (isinstance(box, (list, tuple)) and len(box) == 4):
+                continue
+            try:
+                bx, by, bw, bh = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+            except (TypeError, ValueError):
+                continue
+            if bw <= 0 or bh <= 0:
+                continue
+            x0 = max(0, min(w - 1, bx))
+            y0 = max(0, min(h - 1, by))
+            x1 = max(0, min(w - 1, bx + bw - 1))
+            y1 = max(0, min(h - 1, by + bh - 1))
+            if x1 >= x0 and y1 >= y0:
+                draw.rectangle([(x0, y0), (x1, y1)], fill=(128, 128, 128))
+        return masked
+
     @classmethod
-    def compute_screen_diff(cls, before_img: Any, after_img: Any) -> Dict[str, Any]:
+    def compute_screen_diff(
+        cls,
+        before_img: Any,
+        after_img: Any,
+        *,
+        mask_boxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+        change_ratio_threshold: float = 0.006,
+        max_tile_diff_threshold: float = 0.025,
+    ) -> Dict[str, Any]:
         """
         Multi-cue perceptual screen diff (dHash + pixel change ratio + 16x9 tile-max diff)
-        so localized UI feedback (focus ring, typed text, hover highlight) is reliably detected.
+        so localized UI feedback (focus ring, typed text, hover highlight) is reliably detected,
+        while optionally masking cursor regions (`mask_boxes`) so pointer movement alone is `no_change`.
         """
         empty = {
             "changed": False,
@@ -919,15 +955,21 @@ class SpatialGroundingEngine:
             return empty
 
         try:
-            dh_before = cls._compute_dhash_str(before_img)
-            dh_after = cls._compute_dhash_str(after_img)
+            proc_before = before_img
+            proc_after = after_img
+            if mask_boxes:
+                proc_before = cls._apply_diff_masks(before_img, mask_boxes)
+                proc_after = cls._apply_diff_masks(after_img, mask_boxes)
+
+            dh_before = cls._compute_dhash_str(proc_before)
+            dh_after = cls._compute_dhash_str(proc_after)
             h_dist = 0
             if dh_before and dh_after:
                 h_dist = bin(int(dh_before, 16) ^ int(dh_after, 16)).count("1")
 
             resample = Image.Resampling.BILINEAR if hasattr(Image, "Resampling") else Image.BILINEAR
-            g_b = before_img.convert("L").resize((320, 180), resample)
-            g_a = after_img.convert("L").resize((320, 180), resample)
+            g_b = proc_before.convert("L").resize((320, 180), resample)
+            g_a = proc_after.convert("L").resize((320, 180), resample)
 
             if NUMPY_AVAILABLE and np is not None:
                 arr_b = np.asarray(g_b, dtype=np.int16)
@@ -950,7 +992,11 @@ class SpatialGroundingEngine:
 
             score = round(min(1.0, max(change_ratio, max_tile_diff * 0.85, (h_dist / 64.0))), 4)
             identical = (h_dist == 0 and mean_abs < 0.0005 and max_tile_diff == 0.0)
-            changed = (h_dist >= 2) or (change_ratio >= 0.006) or (max_tile_diff >= 0.025)
+            changed = (
+                (h_dist >= 2)
+                or (change_ratio >= float(change_ratio_threshold))
+                or (max_tile_diff >= float(max_tile_diff_threshold))
+            )
 
             return {
                 "changed": bool(changed and not identical),
@@ -1013,9 +1059,22 @@ class SpatialGroundingEngine:
         return None
 
 
-def compute_screen_diff(before_img: Any, after_img: Any) -> Dict[str, Any]:
+def compute_screen_diff(
+    before_img: Any,
+    after_img: Any,
+    *,
+    mask_boxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    change_ratio_threshold: float = 0.006,
+    max_tile_diff_threshold: float = 0.025,
+) -> Dict[str, Any]:
     """Module-level alias delegating to `SpatialGroundingEngine.compute_screen_diff`."""
-    return SpatialGroundingEngine.compute_screen_diff(before_img, after_img)
+    return SpatialGroundingEngine.compute_screen_diff(
+        before_img,
+        after_img,
+        mask_boxes=mask_boxes,
+        change_ratio_threshold=change_ratio_threshold,
+        max_tile_diff_threshold=max_tile_diff_threshold,
+    )
 
 
 

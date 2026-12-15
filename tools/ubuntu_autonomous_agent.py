@@ -199,6 +199,9 @@ class _JobControlState:
     consecutive_post_pointer_blocks: int = 0
     executor_outdated_notice: str = ""
     skill_decay_recorded: bool = False
+    recent_action_sigs: List[Tuple[str, str]] = field(default_factory=list)
+    loop_replan_injected: bool = False
+    loop_detected_count: int = 0
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
@@ -238,6 +241,7 @@ class UbuntuAutonomousAgent:
         audit_log_path: Optional[str] = None,
         wait_poll_sec: float = 0.05,
         step_delay_sec: float = 0.15,
+        diff_change_threshold: Optional[float] = None,
     ):
         self.gui = gui_control
         self.spatial = spatial
@@ -263,6 +267,13 @@ class UbuntuAutonomousAgent:
 
         self.wait_poll_sec = max(0.01, float(wait_poll_sec))
         self.step_delay_sec = max(0.0, float(step_delay_sec))
+        if diff_change_threshold is not None:
+            self.diff_change_threshold = max(0.0, float(diff_change_threshold))
+        else:
+            try:
+                self.diff_change_threshold = max(0.0, float(os.environ.get("LIBRA_DIFF_CHANGE_THRESHOLD", "0.006")))
+            except (TypeError, ValueError):
+                self.diff_change_threshold = 0.006
 
         self._lock = threading.RLock()
         self._jobs: Dict[str, _JobControlState] = {}
@@ -1061,6 +1072,8 @@ class UbuntuAutonomousAgent:
 
         observe_error = "; ".join(observe_errors)
 
+        cursor_pos = self._read_gui_cursor_pos()
+
         fallback_size = (0, 0)
         if screenshot is not None and hasattr(screenshot, "size"):
             try:
@@ -1093,6 +1106,7 @@ class UbuntuAutonomousAgent:
             "vision_scale": float(vision_scale),
             "native_size": native_size,
             "vision_size": vision_size,
+            "cursor_pos": cursor_pos,
             "observe_error": observe_error,
             "obs_timing": {
                 "capture": obs_timings["capture"],
@@ -1100,6 +1114,209 @@ class UbuntuAutonomousAgent:
                 "som": obs_timings["som"],
             },
         }
+
+    def _read_gui_cursor_pos(self) -> Optional[Tuple[int, int]]:
+        """Best-effort reads current cursor coordinates from `self.gui` for diff masking."""
+        if not self.gui:
+            return None
+        for attr in ("get_cursor", "get_mouse_position"):
+            fn = getattr(self.gui, attr, None)
+            if not callable(fn):
+                continue
+            try:
+                res = fn()
+            except Exception:
+                continue
+            if isinstance(res, dict):
+                cx = self._parse_coord(res.get("x") if res.get("x") is not None else res.get("cursor_x"))
+                cy = self._parse_coord(res.get("y") if res.get("y") is not None else res.get("cursor_y"))
+                if cx is not None and cy is not None:
+                    return (cx, cy)
+            elif isinstance(res, (list, tuple)) and len(res) >= 2:
+                cx = self._parse_coord(res[0])
+                cy = self._parse_coord(res[1])
+                if cx is not None and cy is not None:
+                    return (cx, cy)
+        return None
+
+    @staticmethod
+    def _build_cursor_mask_boxes(
+        before_obs: Dict[str, Any],
+        after_obs: Dict[str, Any],
+        node_cursor: Optional[Dict[str, int]] = None,
+        radius: int = 24,
+    ) -> List[Tuple[int, int, int, int]]:
+        """Builds pixel mask boxes around before/after pointer positions for cursor-agnostic diffs."""
+        pts: List[Tuple[int, int]] = []
+        for cand in (
+            before_obs.get("cursor_pos") if isinstance(before_obs, dict) else None,
+            after_obs.get("cursor_pos") if isinstance(after_obs, dict) else None,
+        ):
+            if isinstance(cand, (list, tuple)) and len(cand) >= 2:
+                try:
+                    pts.append((int(cand[0]), int(cand[1])))
+                except (TypeError, ValueError):
+                    pass
+        if isinstance(node_cursor, dict) and node_cursor.get("x") is not None and node_cursor.get("y") is not None:
+            try:
+                pts.append((int(node_cursor["x"]), int(node_cursor["y"])))
+            except (TypeError, ValueError):
+                pass
+        boxes: List[Tuple[int, int, int, int]] = []
+        seen: set = set()
+        r = max(4, int(radius))
+        for cx, cy in pts:
+            key = (cx, cy)
+            if key in seen:
+                continue
+            seen.add(key)
+            boxes.append((max(0, cx - r), max(0, cy - r), r * 2, r * 2))
+        return boxes
+
+    @staticmethod
+    def _build_action_sig(
+        act: str,
+        args: Dict[str, Any],
+        target_label: str = "",
+        resolved_x: Optional[int] = None,
+        resolved_y: Optional[int] = None,
+    ) -> Tuple[str, str]:
+        """Normalizes `(action_group, target_descriptor)` for rolling 6-action loop detection."""
+        a = str(act or "").strip().lower()
+        act_group = "click" if a in ("click", "click_mark", "double_click", "right_click") else a
+        lbl = str(target_label or (args.get("target_label") if isinstance(args, dict) else "") or "").strip().lower()
+        if lbl:
+            tgt = f"lbl:{lbl[:48]}"
+        elif isinstance(args, dict) and args.get("mark_id") is not None:
+            tgt = f"mark:{args.get('mark_id')}"
+        elif resolved_x is not None and resolved_y is not None:
+            tgt = f"xy:{int(resolved_x) // 16},{int(resolved_y) // 16}"
+        elif a in ("press_key", "hotkey") and isinstance(args, dict):
+            val = args.get("key") if a == "press_key" else args.get("keys")
+            tgt = f"key:{str(val).lower()[:32]}"
+        elif a == "scroll" and isinstance(args, dict):
+            tgt = f"scroll:{args.get('clicks', 0)}"
+        elif a == "launch_app" and isinstance(args, dict):
+            tgt = f"app:{str(args.get('app') or '').lower()[:32]}"
+        elif a == "open_url" and isinstance(args, dict):
+            tgt = f"url:{str(args.get('url') or '').lower()[:48]}"
+        else:
+            tgt = act_group
+        return (act_group, tgt)
+
+    @staticmethod
+    def _detect_action_loop(recent_sigs: List[Tuple[str, str]]) -> Optional[str]:
+        """
+        Inspects the rolling window (last 6 actions) and returns:
+          - `'action_cycle'` if a 2-action or 3-action sequence repeats twice consecutively,
+          - `'repeated_target'` if the same `(action_group, target)` or pointer target repeats 3+ times,
+          - or `None`.
+        """
+        sigs = [s for s in recent_sigs[-6:] if s and s[0] != "wait"]
+        if len(sigs) >= 6 and sigs[-6:-3] == sigs[-3:]:
+            return "action_cycle"
+        if len(sigs) >= 4 and sigs[-4:-2] == sigs[-2:]:
+            return "action_cycle"
+        counts: Dict[Tuple[str, str], int] = {}
+        ptr_targets: Dict[str, int] = {}
+        for ag, tgt in sigs:
+            counts[(ag, tgt)] = counts.get((ag, tgt), 0) + 1
+            if counts[(ag, tgt)] >= 3:
+                return "repeated_target"
+            if ag in ("click", "hover", "move", "drag") and tgt:
+                ptr_targets[tgt] = ptr_targets.get(tgt, 0) + 1
+                if ptr_targets[tgt] >= 3:
+                    return "repeated_target"
+        return None
+
+    def _pause_for_needs_help(
+        self,
+        *,
+        jid: str,
+        step_num: int,
+        st: _JobControlState,
+        help_msg: str,
+        reason: str = "",
+        detail: str = "",
+        window_title: str = "",
+        step_timing: Optional[Dict[str, Any]] = None,
+        eff_train_mode: bool = False,
+        on_step_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    ) -> bool:
+        """Transitions job into PAUSED (`needs_help`), logs step & audit, and waits for resume/cancel."""
+        step_rec = {
+            "step": step_num,
+            "action": "needs_help",
+            "args": {},
+            "thought": help_msg,
+            "tier": "green",
+            "risk_tier": "green",
+            "status": "paused",
+            "summary": help_msg,
+            "result": {"status": "needs_help", "summary": help_msg, "reason": reason},
+            "plan_failure_reason": reason,
+            "plan_failure_detail": detail,
+            "observe_error": "",
+            "mark_id": None,
+            "target_label": "",
+            "element_type": "",
+            "window_title": window_title,
+            "coord_source": "",
+            "resolved_x": None,
+            "resolved_y": None,
+            "node_cursor": None,
+            "pointer_mismatch": False,
+            "verification": "skipped",
+            "screen_changed": False,
+            "dhash_distance": 0,
+            "change_ratio": 0.0,
+            "retry_reason": help_msg,
+            "reflection": help_msg,
+            "repair_attempted": False,
+            "train_mode": eff_train_mode,
+            "max_steps": st.max_steps,
+            "timing": copy.deepcopy(step_timing or {}),
+            "timestamp": _utc_now_iso(),
+        }
+        st.steps.append(step_rec)
+        with st.cond:
+            st.paused = True
+            st.status = JobStatus.PAUSED.value
+            st.summary = help_msg
+        if self.gui and hasattr(self.gui, "release_all_inputs"):
+            try:
+                self.gui.release_all_inputs()
+            except Exception:
+                pass
+        self._sync_task_client(st)
+        self._write_audit(self._build_step_audit_entry(
+            job_id=jid,
+            step=step_num,
+            action="needs_help",
+            args={},
+            risk_tier="green",
+            status="paused",
+            verification="skipped",
+            timing=step_timing or {},
+            plan_failure_reason=reason,
+            plan_failure_detail=detail,
+        ))
+        help_audit: Dict[str, Any] = {
+            "event": "needs_help",
+            "job_id": jid,
+            "step": step_num,
+            "summary": help_msg,
+        }
+        if reason:
+            help_audit["reason"] = reason
+            help_audit["plan_failure_reason"] = reason
+        self._write_audit(help_audit)
+        if on_step_callback:
+            try:
+                on_step_callback(jid, copy.deepcopy(step_rec))
+            except Exception:
+                pass
+        return self._wait_while_paused(st)
 
     def _capture_settled(
         self,
@@ -4086,7 +4303,18 @@ class UbuntuAutonomousAgent:
                     }
                     if obs.get("screenshot") is not None and after_obs.get("screenshot") is not None:
                         try:
-                            diff = compute_screen_diff(obs.get("screenshot"), after_obs.get("screenshot"))
+                            mask_boxes = self._build_cursor_mask_boxes(obs, after_obs, node_cursor)
+                            diff_kw: Dict[str, Any] = {
+                                "change_ratio_threshold": self.diff_change_threshold,
+                            }
+                            if mask_boxes:
+                                diff_kw["mask_boxes"] = mask_boxes
+                            filtered_diff_kw = _filter_kwargs_for_callable(compute_screen_diff, diff_kw)
+                            diff = compute_screen_diff(
+                                obs.get("screenshot"),
+                                after_obs.get("screenshot"),
+                                **filtered_diff_kw,
+                            )
                         except Exception:
                             pass
                     screen_changed = bool(diff.get("changed"))
@@ -4288,31 +4516,6 @@ class UbuntuAutonomousAgent:
                     if not self._wait_while_paused(st):
                         break
                     current_obs = None
-                elif consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES and not self._is_cancelled(st):
-                    with st.cond:
-                        st.paused = True
-                        st.status = JobStatus.PAUSED.value
-                        st.summary = f"Auto-paused after {consecutive_failures} consecutive errors at step {step_num}."
-                    self._sync_task_client(st)
-                    if not self._wait_while_paused(st):
-                        break
-                    consecutive_failures = 0
-                    current_obs = None
-                elif consecutive_no_change >= self.MAX_CONSECUTIVE_NO_CHANGE and not self._is_cancelled(st):
-                    with st.cond:
-                        st.paused = True
-                        st.status = JobStatus.PAUSED.value
-                        st.summary = (
-                            f"Auto-paused after {consecutive_no_change} steps produced no visible change at step {step_num}. "
-                            "You can steer Libra or Take Over to show the next click."
-                        )
-                    self._sync_task_client(st)
-                    if not self._wait_while_paused(st):
-                        break
-                    consecutive_no_change = 0
-                    current_obs = None
-                else:
-                    self._sync_task_client(st)
 
                 # Phase: post-step goal completion check (Part 9.1)
                 if (
@@ -4374,6 +4577,98 @@ class UbuntuAutonomousAgent:
                                 thought=f"Completion judge at step {step_num}: {j_reason}",
                                 on_step_callback=on_step_callback,
                             )
+
+                # Phase: rolling 6-action loop & stagnation detection (Part 9.2)
+                if not self._is_cancelled(st) and not st.paused and act not in ("needs_help", "done"):
+                    sig = self._build_action_sig(
+                        act,
+                        args,
+                        target_label=target_label,
+                        resolved_x=resolved_x,
+                        resolved_y=resolved_y,
+                    )
+                    st.recent_action_sigs = (st.recent_action_sigs + [sig])[-6:]
+                    loop_kind = self._detect_action_loop(st.recent_action_sigs)
+                    if loop_kind:
+                        st.loop_detected_count += 1
+                        if not st.loop_replan_injected:
+                            st.loop_replan_injected = True
+                            loop_warn = "you are repeating; if the goal is already achieved return done, otherwise choose a different strategy"
+                            with st.cond:
+                                st.steering_queue.append(loop_warn)
+                            if loop_warn not in st.failure_lessons:
+                                st.failure_lessons.append(loop_warn)
+                            self._write_audit({
+                                "event": "loop_warning",
+                                "job_id": jid,
+                                "step": step_num,
+                                "loop_kind": loop_kind,
+                                "recent_actions": [list(x) for x in st.recent_action_sigs],
+                            })
+                        else:
+                            judge = self._judge_goal_completion(clean_goal, after_obs, st.steps, st)
+                            if isinstance(judge, dict) and judge.get("complete") is True:
+                                j_reason = str(judge.get("reason") or "Completion judge confirmed goal on repeat").strip()
+                                return self._finalize_completed_goal(
+                                    jid=jid,
+                                    clean_goal=clean_goal,
+                                    step_num=step_num,
+                                    st=st,
+                                    done_summary=f"Unverified completion: {j_reason}",
+                                    is_verified=False,
+                                    verify_reason=j_reason,
+                                    window_title=str(after_obs.get("active_window") or window_title or ""),
+                                    step_timing=step_timing,
+                                    eff_train_mode=eff_train_mode,
+                                    eff_post_condition=eff_post_condition,
+                                    save_skill_allowed=False,
+                                    goal_reached_auto=True,
+                                    thought=f"Completion judge on loop at step {step_num}: {j_reason}",
+                                    on_step_callback=on_step_callback,
+                                )
+                            resumed = self._pause_for_needs_help(
+                                jid=jid,
+                                step_num=step_num,
+                                st=st,
+                                help_msg="Loop detected: repeated actions without progress.",
+                                reason="loop_detected",
+                                detail=loop_kind,
+                                window_title=str(after_obs.get("active_window") or window_title or ""),
+                                step_timing=step_timing,
+                                eff_train_mode=eff_train_mode,
+                                on_step_callback=on_step_callback,
+                            )
+                            if not resumed:
+                                break
+                            st.recent_action_sigs.clear()
+                            st.loop_replan_injected = False
+                            current_obs = None
+
+                if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES and not self._is_cancelled(st):
+                    with st.cond:
+                        st.paused = True
+                        st.status = JobStatus.PAUSED.value
+                        st.summary = f"Auto-paused after {consecutive_failures} consecutive errors at step {step_num}."
+                    self._sync_task_client(st)
+                    if not self._wait_while_paused(st):
+                        break
+                    consecutive_failures = 0
+                    current_obs = None
+                elif consecutive_no_change >= self.MAX_CONSECUTIVE_NO_CHANGE and not self._is_cancelled(st):
+                    with st.cond:
+                        st.paused = True
+                        st.status = JobStatus.PAUSED.value
+                        st.summary = (
+                            f"Auto-paused after {consecutive_no_change} steps produced no visible change at step {step_num}. "
+                            "You can steer Libra or Take Over to show the next click."
+                        )
+                    self._sync_task_client(st)
+                    if not self._wait_while_paused(st):
+                        break
+                    consecutive_no_change = 0
+                    current_obs = None
+                elif not st.paused:
+                    self._sync_task_client(st)
 
                 if self.step_delay_sec > 0 and not self._is_cancelled(st):
                     if st.cancel_event.wait(timeout=self.step_delay_sec):
