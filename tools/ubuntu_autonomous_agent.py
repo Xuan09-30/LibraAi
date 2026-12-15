@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.model_manager import normalize_plan_output as _normalize_plan_output
+from core.model_manager import normalize_plan_output as _normalize_plan_output, resolve_ollama_host
 from core.remote_task_client import JobStatus
 from core.spatial import SpatialGroundingEngine, compute_screen_diff
 from tools.computer_use_agent import AutonomousComputerUseAgent
@@ -103,6 +103,20 @@ _AMBER_LABEL_RE = re.compile(
     r"\b(?:send(?:\s+(?:message|reply|email|mail))?|submit(?:\s+form)?|post(?:\s+(?:reply|comment|update))?|publish|pay\s+now|confirm\s+purchase|checkout|place\s+order|buy\s+now)\b",
     re.IGNORECASE,
 )
+_SENSITIVE_AUDIT_KEYS = frozenset({
+    "text",
+    "message",
+    "follow_text",
+    "password",
+    "passcode",
+    "secret",
+    "token",
+})
+_SENSITIVE_AUDIT_ACTIONS = frozenset({
+    "type_text",
+    "paste_text",
+    "send_message",
+})
 _KNOWN_POST_CONDITION_APPS: Dict[str, Tuple[str, ...]] = {
     "discord": ("discord",),
     "whatsapp": ("whatsapp",),
@@ -172,6 +186,7 @@ class _JobControlState:
     last_obs_summary: str = ""
     consecutive_planner_failures: int = 0
     last_pointer_outcome: str = ""
+    consecutive_post_pointer_blocks: int = 0
     executor_outdated_notice: str = ""
     skill_decay_recorded: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -207,7 +222,7 @@ class UbuntuAutonomousAgent:
         skill_memory: Any = None,
         train_mode: bool = False,
         planner_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
-        ollama_host: str = "http://localhost:11434",
+        ollama_host: Optional[str] = None,
         planner_model: str = "qwen3:8b",
         use_llm_planner: bool = True,
         audit_log_path: Optional[str] = None,
@@ -223,7 +238,7 @@ class UbuntuAutonomousAgent:
         self.skill_memory = skill_memory
         self.train_mode = bool(train_mode)
         self.planner_fn = planner_fn
-        self.ollama_host = ollama_host.rstrip("/")
+        self.ollama_host = resolve_ollama_host(ollama_host)
         self.planner_model = planner_model
         self.use_llm_planner = use_llm_planner
 
@@ -419,6 +434,98 @@ class UbuntuAutonomousAgent:
     # Audit Log Helper
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _sanitize_audit_args(cls, action: str, args: Any) -> Dict[str, Any]:
+        """Deep-copies `args` and redacts sensitive text/credential fields for audit logs."""
+        if not isinstance(args, dict):
+            return {}
+        act = str(action or "").strip().lower()
+
+        def _redact_dict(d: Dict[str, Any]) -> Dict[str, Any]:
+            out: Dict[str, Any] = {}
+            for k, v in d.items():
+                k_low = str(k).strip().lower()
+                if isinstance(v, dict):
+                    out[k] = _redact_dict(v)
+                elif k_low in _SENSITIVE_AUDIT_KEYS or (
+                    act in _SENSITIVE_AUDIT_ACTIONS and k_low in ("content", "body")
+                ):
+                    if isinstance(v, str):
+                        out[k] = f"[REDACTED len={len(v)}]" if v else ""
+                    elif v is not None:
+                        s = str(v)
+                        out[k] = f"[REDACTED len={len(s)}]" if s else v
+                    else:
+                        out[k] = v
+                else:
+                    out[k] = copy.deepcopy(v)
+            return out
+
+        return _redact_dict(args)
+
+    @classmethod
+    def _build_step_audit_entry(
+        cls,
+        *,
+        job_id: str,
+        step: int,
+        action: str,
+        args: Dict[str, Any],
+        risk_tier: str,
+        status: str,
+        verification: str,
+        coord_source: str = "",
+        resolved_x: Optional[int] = None,
+        resolved_y: Optional[int] = None,
+        node_cursor: Optional[Dict[str, int]] = None,
+        pointer_mismatch: bool = False,
+        repair_attempted: bool = False,
+        timing: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {
+            "event": "step",
+            "job_id": job_id,
+            "step": step,
+            "action": action,
+            "args": cls._sanitize_audit_args(action, args),
+            "risk_tier": risk_tier,
+            "status": status,
+            "verification": verification,
+            "coord_source": coord_source,
+            "resolved_x": resolved_x,
+            "resolved_y": resolved_y,
+            "node_cursor": copy.deepcopy(node_cursor),
+            "pointer_mismatch": bool(pointer_mismatch),
+            "repair_attempted": repair_attempted,
+            "timing": copy.deepcopy(timing) if isinstance(timing, dict) else {},
+        }
+        if action == "drag" and isinstance(args, dict):
+            for k in ("x1", "y1", "x2", "y2"):
+                if args.get(k) is not None:
+                    entry[k] = args[k]
+        return entry
+
+    @staticmethod
+    def _is_post_pointer_guarded_action(action: str, args: Dict[str, Any]) -> bool:
+        act = str(action or "").strip().lower()
+        if act in ("type_text", "paste_text"):
+            return True
+        if not isinstance(args, dict):
+            return False
+        if act == "press_key":
+            key_norm = str(args.get("key") or "").strip().lower().replace(" ", "")
+            return key_norm in ("enter", "return", "ctrl+enter", "ctrl+return")
+        if act == "hotkey":
+            raw_keys = args.get("keys")
+            if isinstance(raw_keys, (list, tuple)):
+                norm_keys = [str(k).strip().lower() for k in raw_keys if str(k).strip()]
+            elif isinstance(raw_keys, str):
+                norm_keys = [k.strip().lower() for k in raw_keys.split("+") if k.strip()]
+            else:
+                norm_keys = []
+            return norm_keys in (["ctrl", "enter"], ["ctrl", "return"])
+        return False
+
     def _write_audit(self, entry: Dict[str, Any]) -> None:
         if not self.audit_log_path:
             return
@@ -508,6 +615,8 @@ class UbuntuAutonomousAgent:
             st.paused = False
             st.pause_after_step = False
             st.takeover_active = False
+            st.last_pointer_outcome = ""
+            st.consecutive_post_pointer_blocks = 0
             if st.status not in (JobStatus.COMPLETED.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value):
                 st.status = JobStatus.RUNNING.value
             last_step = copy.deepcopy(st.steps[-1]) if st.steps else None
@@ -579,6 +688,8 @@ class UbuntuAutonomousAgent:
                 before_sum = st.takeover_before_summary
                 st.takeover_active = False
                 st.paused = False
+                st.last_pointer_outcome = ""
+                st.consecutive_post_pointer_blocks = 0
                 if note_clean:
                     st.steering_queue.append(note_clean)
                 if st.status not in (JobStatus.COMPLETED.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value):
@@ -1350,7 +1461,7 @@ class UbuntuAutonomousAgent:
         marks = obs.get("marks") if isinstance(obs.get("marks"), dict) else {}
 
         def _with_plan_meta(repaired: Dict[str, Any]) -> Dict[str, Any]:
-            for meta_k in ("load_duration_ms", "total_duration_ms", "model_used"):
+            for meta_k in ("load_duration_ms", "total_duration_ms", "model_used", "plan_timing"):
                 if meta_k in plan:
                     repaired[meta_k] = plan[meta_k]
             return repaired
@@ -1500,21 +1611,6 @@ class UbuntuAutonomousAgent:
         st: Optional[_JobControlState] = None,
     ) -> Dict[str, Any]:
         """Selects next action via planner_fn, messaging fast-path, or ModelManager VLM+SoM planner."""
-        plan_ctx = {
-            "goal": goal,
-            "step": step_idx,
-            "history": copy.deepcopy(history),
-            "active_window": obs.get("active_window", ""),
-            "windows": obs.get("windows", []),
-            "ocr_text": obs.get("ocr_text", []),
-            "marks": obs.get("marks", {}),
-            "catalog_text": obs.get("catalog_text", ""),
-            "som_image_b64": obs.get("som_image_b64", ""),
-            "steering_instructions": list(steering),
-            "matched_skills": copy.deepcopy(matched_skills or []),
-            "failed_attempts": copy.deepcopy(failed_attempts or []),
-            "train_mode": bool(train_mode),
-        }
 
         def _reset_failures() -> None:
             if st is not None:
@@ -1530,6 +1626,21 @@ class UbuntuAutonomousAgent:
             return self._consecutive_planner_failures
 
         if self.planner_fn is not None:
+            plan_ctx = {
+                "goal": goal,
+                "step": step_idx,
+                "history": copy.deepcopy(history),
+                "active_window": obs.get("active_window", ""),
+                "windows": obs.get("windows", []),
+                "ocr_text": obs.get("ocr_text", []),
+                "marks": obs.get("marks", {}),
+                "catalog_text": obs.get("catalog_text", ""),
+                "som_image_b64": obs.get("som_image_b64", ""),
+                "steering_instructions": list(steering),
+                "matched_skills": copy.deepcopy(matched_skills or []),
+                "failed_attempts": copy.deepcopy(failed_attempts or []),
+                "train_mode": bool(train_mode),
+            }
             planned = _normalize_plan_output(self.planner_fn(plan_ctx))
             if isinstance(planned, dict) and planned.get("action"):
                 if str(planned.get("action") or "").strip().lower() not in POINTER_ACTIONS:
@@ -1618,6 +1729,18 @@ class UbuntuAutonomousAgent:
         if fval is None:
             return None
         return int(round(fval))
+
+    @staticmethod
+    def _parse_bool_flag(val: Any) -> bool:
+        if val is True:
+            return True
+        if val is False or val is None:
+            return False
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val == 1
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes")
+        return False
 
     @staticmethod
     def _parse_mark_id(val: Any) -> Optional[int]:
@@ -1819,7 +1942,7 @@ class UbuntuAutonomousAgent:
             }
 
         # Rule 0 — at_current=True
-        if bool(params.get("at_current")) is True:
+        if cls._parse_bool_flag(params.get("at_current")):
             if act in ("click", "double_click", "right_click", "hover", "move"):
                 return {
                     "resolved": True,
@@ -2380,7 +2503,20 @@ class UbuntuAutonomousAgent:
             st.status = JobStatus.WAITING_APPROVAL.value
             st.summary = f"Waiting for approval: {approval_req.get('preview', '')}"
         self._sync_task_client(st)
-        self._write_audit({"event": "approval_requested", "job_id": st.job_id, **approval_req})
+        audit_apr = copy.deepcopy(approval_req)
+        raw_apr_args = audit_apr.get("args")
+        if isinstance(raw_apr_args, dict):
+            if isinstance(audit_apr.get("preview"), str) and audit_apr["preview"]:
+                prev_str = audit_apr["preview"]
+                for k, v in raw_apr_args.items():
+                    if str(k).strip().lower() in _SENSITIVE_AUDIT_KEYS and isinstance(v, str) and v:
+                        prev_str = prev_str.replace(v, f"[REDACTED len={len(v)}]")
+                audit_apr["preview"] = prev_str
+            audit_apr["args"] = self._sanitize_audit_args(
+                str(audit_apr.get("action") or ""),
+                raw_apr_args,
+            )
+        self._write_audit({"event": "approval_requested", "job_id": st.job_id, **audit_apr})
 
         if on_approval_callback:
             try:
@@ -2405,6 +2541,8 @@ class UbuntuAutonomousAgent:
         timings: Dict[str, float],
         plan: Optional[Dict[str, Any]],
         step_t0: float,
+        *,
+        skill_lookup_extra_ms: float = 0.0,
     ) -> Dict[str, Any]:
         phases = ("capture", "ocr", "som", "plan", "execute", "settle", "verify")
         out: Dict[str, Any] = {
@@ -2412,6 +2550,17 @@ class UbuntuAutonomousAgent:
             for phase in phases
         }
         out["total_ms"] = round((time.perf_counter() - step_t0) * 1000.0, 2)
+        raw_pt = (
+            plan.get("plan_timing")
+            if isinstance(plan, dict) and isinstance(plan.get("plan_timing"), dict)
+            else {}
+        )
+        out["plan_breakdown"] = {
+            "prompt_build": round(float(raw_pt.get("prompt_build", 0.0)), 2),
+            "skill_lookup": round(float(raw_pt.get("skill_lookup", 0.0)) + float(skill_lookup_extra_ms or 0.0), 2),
+            "http_wait": round(float(raw_pt.get("http_wait", 0.0)), 2),
+            "parse": round(float(raw_pt.get("parse", 0.0)), 2),
+        }
         if isinstance(plan, dict):
             for ms_key, raw_key in (
                 ("load_duration_ms", "load_duration"),
@@ -2468,13 +2617,16 @@ class UbuntuAutonomousAgent:
         recalled_skills: List[Dict[str, Any]] = []
         if isinstance(matched_skill, dict) and matched_skill:
             recalled_skills.append(copy.deepcopy(matched_skill))
+        skill_retrieval_ms = 0.0
         if self.skill_memory and hasattr(self.skill_memory, "retrieve_matching_skills"):
+            t_sk0 = time.perf_counter()
             try:
                 for sk in self.skill_memory.retrieve_matching_skills(clean_goal, limit=3) or []:
                     if not any(existing.get("slug") == sk.get("slug") for existing in recalled_skills):
                         recalled_skills.append(sk)
             except Exception:
                 pass
+            skill_retrieval_ms = round((time.perf_counter() - t_sk0) * 1000.0, 2)
 
         st = _JobControlState(
             job_id=jid,
@@ -2616,9 +2768,16 @@ class UbuntuAutonomousAgent:
                 mark_id, target_label, target_key = self._resolve_target_label_and_key(act, args, obs)
                 element_type = self._resolve_element_type(mark_id, args, obs)
                 window_title = str(obs.get("active_window") or "").strip()
+                step_skill_extra_ms = skill_retrieval_ms if step_num == 1 else 0.0
+                coord_source = ""
+                resolved_x: Optional[int] = None
+                resolved_y: Optional[int] = None
+                node_cursor: Optional[Dict[str, int]] = None
+                pointer_mismatch = False
 
                 if act not in ALLOWED_AUTONOMOUS_ACTIONS:
-                    step_timing = self._build_step_timing(timings, plan, step_t0)
+                    st.consecutive_post_pointer_blocks = 0
+                    step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                     step_rec = {
                         "step": step_num,
                         "action": act,
@@ -2633,6 +2792,11 @@ class UbuntuAutonomousAgent:
                         "target_label": target_label,
                         "element_type": element_type,
                         "window_title": window_title,
+                        "coord_source": coord_source,
+                        "resolved_x": resolved_x,
+                        "resolved_y": resolved_y,
+                        "node_cursor": None,
+                        "pointer_mismatch": False,
                         "verification": "error",
                         "screen_changed": False,
                         "dhash_distance": 0,
@@ -2645,17 +2809,22 @@ class UbuntuAutonomousAgent:
                         "timestamp": _utc_now_iso(),
                     }
                     st.steps.append(step_rec)
-                    self._write_audit({
-                        "event": "step",
-                        "job_id": jid,
-                        "step": step_num,
-                        "action": act,
-                        "risk_tier": "green",
-                        "status": "error",
-                        "verification": "error",
-                        "repair_attempted": repair_attempted,
-                        "timing": copy.deepcopy(step_timing),
-                    })
+                    self._write_audit(self._build_step_audit_entry(
+                        job_id=jid,
+                        step=step_num,
+                        action=act,
+                        args=args,
+                        risk_tier="green",
+                        status="error",
+                        verification="error",
+                        coord_source=coord_source,
+                        resolved_x=resolved_x,
+                        resolved_y=resolved_y,
+                        node_cursor=None,
+                        pointer_mismatch=False,
+                        repair_attempted=repair_attempted,
+                        timing=step_timing,
+                    ))
                     consecutive_failures += 1
                     if on_step_callback:
                         try:
@@ -2677,8 +2846,9 @@ class UbuntuAutonomousAgent:
                     continue
 
                 if act == "needs_help":
+                    st.consecutive_post_pointer_blocks = 0
                     help_msg = str(plan.get("summary") or thought or f"Libra needs your help to continue: {clean_goal}").strip()
-                    step_timing = self._build_step_timing(timings, plan, step_t0)
+                    step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                     step_rec = {
                         "step": step_num,
                         "action": "needs_help",
@@ -2693,6 +2863,11 @@ class UbuntuAutonomousAgent:
                         "target_label": target_label,
                         "element_type": element_type,
                         "window_title": window_title,
+                        "coord_source": coord_source,
+                        "resolved_x": resolved_x,
+                        "resolved_y": resolved_y,
+                        "node_cursor": None,
+                        "pointer_mismatch": False,
                         "verification": "skipped",
                         "screen_changed": False,
                         "dhash_distance": 0,
@@ -2715,17 +2890,22 @@ class UbuntuAutonomousAgent:
                         except Exception:
                             pass
                     self._sync_task_client(st)
-                    self._write_audit({
-                        "event": "step",
-                        "job_id": jid,
-                        "step": step_num,
-                        "action": "needs_help",
-                        "risk_tier": "green",
-                        "status": "paused",
-                        "verification": "skipped",
-                        "repair_attempted": repair_attempted,
-                        "timing": copy.deepcopy(step_timing),
-                    })
+                    self._write_audit(self._build_step_audit_entry(
+                        job_id=jid,
+                        step=step_num,
+                        action="needs_help",
+                        args=args,
+                        risk_tier="green",
+                        status="paused",
+                        verification="skipped",
+                        coord_source=coord_source,
+                        resolved_x=resolved_x,
+                        resolved_y=resolved_y,
+                        node_cursor=None,
+                        pointer_mismatch=False,
+                        repair_attempted=repair_attempted,
+                        timing=step_timing,
+                    ))
                     self._write_audit({"event": "needs_help", "job_id": jid, "step": step_num, "summary": help_msg})
                     if on_step_callback:
                         try:
@@ -2738,6 +2918,7 @@ class UbuntuAutonomousAgent:
                     continue
 
                 if act == "done":
+                    st.consecutive_post_pointer_blocks = 0
                     final_summary = str(plan.get("summary") or thought or f"Completed: {clean_goal}").strip()
                     with _timed_phase(timings, "verify"):
                         status_tag, verify_reason = self._verify_done_post_condition(
@@ -2747,7 +2928,7 @@ class UbuntuAutonomousAgent:
                             plan,
                             post_condition=eff_post_condition,
                         )
-                    step_timing = self._build_step_timing(timings, plan, step_t0)
+                    step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                     if status_tag == "failed":
                         fail_summary = f"Post-condition verification failed: {verify_reason}"
                         step_rec = {
@@ -2765,6 +2946,11 @@ class UbuntuAutonomousAgent:
                             "target_label": target_label,
                             "element_type": element_type,
                             "window_title": window_title,
+                            "coord_source": coord_source,
+                            "resolved_x": resolved_x,
+                            "resolved_y": resolved_y,
+                            "node_cursor": None,
+                            "pointer_mismatch": False,
                             "verification": "error",
                             "screen_changed": False,
                             "dhash_distance": 0,
@@ -2783,17 +2969,22 @@ class UbuntuAutonomousAgent:
                             st.failure_lessons.append(verify_reason)
                         self._record_recalled_skill_failures(st)
                         self._sync_task_client(st, error=verify_reason)
-                        self._write_audit({
-                            "event": "step",
-                            "job_id": jid,
-                            "step": step_num,
-                            "action": "done",
-                            "risk_tier": "green",
-                            "status": "error",
-                            "verification": "error",
-                            "repair_attempted": repair_attempted,
-                            "timing": copy.deepcopy(step_timing),
-                        })
+                        self._write_audit(self._build_step_audit_entry(
+                            job_id=jid,
+                            step=step_num,
+                            action="done",
+                            args=args,
+                            risk_tier="green",
+                            status="error",
+                            verification="error",
+                            coord_source=coord_source,
+                            resolved_x=resolved_x,
+                            resolved_y=resolved_y,
+                            node_cursor=None,
+                            pointer_mismatch=False,
+                            repair_attempted=repair_attempted,
+                            timing=step_timing,
+                        ))
                         self._write_audit({
                             "event": "goal_failed",
                             "job_id": jid,
@@ -2844,6 +3035,11 @@ class UbuntuAutonomousAgent:
                         "target_label": target_label,
                         "element_type": element_type,
                         "window_title": window_title,
+                        "coord_source": coord_source,
+                        "resolved_x": resolved_x,
+                        "resolved_y": resolved_y,
+                        "node_cursor": None,
+                        "pointer_mismatch": False,
                         "verification": "verified" if is_verified else "unverified",
                         "screen_changed": False,
                         "dhash_distance": 0,
@@ -2883,17 +3079,22 @@ class UbuntuAutonomousAgent:
                                 saved_skill = None
 
                     self._sync_task_client(st)
-                    self._write_audit({
-                        "event": "step",
-                        "job_id": jid,
-                        "step": step_num,
-                        "action": "done",
-                        "risk_tier": "green",
-                        "status": "success",
-                        "verification": step_rec["verification"],
-                        "repair_attempted": repair_attempted,
-                        "timing": copy.deepcopy(step_timing),
-                    })
+                    self._write_audit(self._build_step_audit_entry(
+                        job_id=jid,
+                        step=step_num,
+                        action="done",
+                        args=args,
+                        risk_tier="green",
+                        status="success",
+                        verification=step_rec["verification"],
+                        coord_source=coord_source,
+                        resolved_x=resolved_x,
+                        resolved_y=resolved_y,
+                        node_cursor=None,
+                        pointer_mismatch=False,
+                        repair_attempted=repair_attempted,
+                        timing=step_timing,
+                    ))
                     self._write_audit({
                         "event": "goal_completed",
                         "job_id": jid,
@@ -2926,9 +3127,6 @@ class UbuntuAutonomousAgent:
 
                 # Phase: pointer target resolution (Milestone 7.2)
                 resolved_pointer: Optional[Dict[str, Any]] = None
-                coord_source = ""
-                resolved_x: Optional[int] = None
-                resolved_y: Optional[int] = None
                 if act in POINTER_ACTIONS:
                     gui_screen_sz = getattr(self.gui, "_last_screen_size", None) if self.gui is not None else None
                     resolved_pointer = self._resolve_pointer_target(
@@ -2938,6 +3136,7 @@ class UbuntuAutonomousAgent:
                         screen_size=gui_screen_sz,
                     )
                     if not resolved_pointer.get("resolved"):
+                        st.consecutive_post_pointer_blocks = 0
                         st.last_pointer_outcome = "unresolved"
                         st.consecutive_planner_failures = prev_planner_failures + 1
                         st.failed_attempts.append({
@@ -2951,7 +3150,7 @@ class UbuntuAutonomousAgent:
                         if unres_lesson not in st.failure_lessons:
                             st.failure_lessons.append(unres_lesson)
 
-                        step_timing = self._build_step_timing(timings, plan, step_t0)
+                        step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                         step_rec = {
                             "step": step_num,
                             "action": act,
@@ -2975,6 +3174,8 @@ class UbuntuAutonomousAgent:
                             "coord_source": "unresolved",
                             "resolved_x": None,
                             "resolved_y": None,
+                            "node_cursor": None,
+                            "pointer_mismatch": False,
                             "verification": "error",
                             "screen_changed": False,
                             "dhash_distance": 0,
@@ -2987,20 +3188,22 @@ class UbuntuAutonomousAgent:
                             "timestamp": _utc_now_iso(),
                         }
                         st.steps.append(step_rec)
-                        self._write_audit({
-                            "event": "step",
-                            "job_id": jid,
-                            "step": step_num,
-                            "action": act,
-                            "risk_tier": "green",
-                            "status": "error",
-                            "verification": "error",
-                            "coord_source": "unresolved",
-                            "resolved_x": None,
-                            "resolved_y": None,
-                            "repair_attempted": repair_attempted,
-                            "timing": copy.deepcopy(step_timing),
-                        })
+                        self._write_audit(self._build_step_audit_entry(
+                            job_id=jid,
+                            step=step_num,
+                            action=act,
+                            args=args,
+                            risk_tier="green",
+                            status="error",
+                            verification="error",
+                            coord_source="unresolved",
+                            resolved_x=None,
+                            resolved_y=None,
+                            node_cursor=None,
+                            pointer_mismatch=False,
+                            repair_attempted=repair_attempted,
+                            timing=step_timing,
+                        ))
 
                         if st.consecutive_planner_failures >= 2:
                             help_msg = "Planner returned pointer action without coordinates twice; needs help"
@@ -3048,11 +3251,15 @@ class UbuntuAutonomousAgent:
                     if resolved_pointer.get("at_current"):
                         args["at_current"] = True
                     elif act == "drag":
+                        if "at_current" in args:
+                            args["at_current"] = False
                         args["x1"] = resolved_pointer.get("x1")
                         args["y1"] = resolved_pointer.get("y1")
                         args["x2"] = resolved_pointer.get("x2")
                         args["y2"] = resolved_pointer.get("y2")
                     else:
+                        if "at_current" in args:
+                            args["at_current"] = False
                         if resolved_x is not None and resolved_y is not None:
                             args["x"] = resolved_x
                             args["y"] = resolved_y
@@ -3071,6 +3278,123 @@ class UbuntuAutonomousAgent:
                         elif resolved_x is not None and resolved_y is not None:
                             target_key = f"xy:{int(resolved_x) // 12},{int(resolved_y) // 12}"
                     element_type = self._resolve_element_type(mark_id, args, obs)
+
+                # Phase: post-pointer failure guard (Milestone 7.5)
+                if (
+                    st.last_pointer_outcome in ("no_change", "pointer_mismatch", "unresolved")
+                    and self._is_post_pointer_guarded_action(act, args)
+                ):
+                    block_reason = f"blocked {act} after pointer failure ({st.last_pointer_outcome})"
+                    block_lesson = (
+                        f"Cannot execute {act} after previous pointer action had {st.last_pointer_outcome}; "
+                        "re-ground and click the target element first."
+                    )
+                    st.failed_attempts.append({
+                        "screen_dhash": obs.get("screen_dhash", ""),
+                        "action": act,
+                        "target_key": target_key or f"blocked:{act}",
+                        "target_label": target_label,
+                        "reason": block_reason,
+                    })
+                    if block_lesson not in st.failure_lessons:
+                        st.failure_lessons.append(block_lesson)
+
+                    step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
+                    step_rec = {
+                        "step": step_num,
+                        "action": act,
+                        "tag": tag,
+                        "args": copy.deepcopy(args),
+                        "thought": thought,
+                        "tier": "green",
+                        "risk_tier": "green",
+                        "status": "error",
+                        "error": block_reason,
+                        "result": {
+                            "status": "error",
+                            "error": "post_pointer_guard_blocked",
+                            "message": block_reason,
+                        },
+                        "active_window": window_title,
+                        "mark_id": mark_id,
+                        "target_label": target_label,
+                        "element_type": element_type,
+                        "window_title": window_title,
+                        "coord_source": coord_source,
+                        "resolved_x": resolved_x,
+                        "resolved_y": resolved_y,
+                        "node_cursor": None,
+                        "pointer_mismatch": False,
+                        "verification": "blocked",
+                        "screen_changed": False,
+                        "dhash_distance": 0,
+                        "change_ratio": 0.0,
+                        "retry_reason": block_reason,
+                        "reflection": block_lesson,
+                        "repair_attempted": repair_attempted,
+                        "train_mode": eff_train_mode,
+                        "timing": copy.deepcopy(step_timing),
+                        "timestamp": _utc_now_iso(),
+                    }
+                    st.steps.append(step_rec)
+                    st.summary = thought or block_reason
+                    self._write_audit(self._build_step_audit_entry(
+                        job_id=jid,
+                        step=step_num,
+                        action=act,
+                        args=args,
+                        risk_tier="green",
+                        status="error",
+                        verification="blocked",
+                        coord_source=coord_source,
+                        resolved_x=resolved_x,
+                        resolved_y=resolved_y,
+                        node_cursor=None,
+                        pointer_mismatch=False,
+                        repair_attempted=repair_attempted,
+                        timing=step_timing,
+                    ))
+
+                    st.consecutive_post_pointer_blocks += 1
+                    if st.consecutive_post_pointer_blocks >= 2:
+                        help_msg = f"Blocked {act} twice after pointer failure ({st.last_pointer_outcome}); needs help"
+                        with st.cond:
+                            st.paused = True
+                            st.status = JobStatus.PAUSED.value
+                            st.summary = help_msg
+                        if self.gui and hasattr(self.gui, "release_all_inputs"):
+                            try:
+                                self.gui.release_all_inputs()
+                            except Exception:
+                                pass
+                        self._sync_task_client(st)
+                        self._write_audit({
+                            "event": "needs_help",
+                            "job_id": jid,
+                            "step": step_num,
+                            "summary": help_msg,
+                        })
+                        if on_step_callback:
+                            try:
+                                on_step_callback(jid, copy.deepcopy(step_rec))
+                            except Exception:
+                                pass
+                        if not self._wait_while_paused(st):
+                            break
+                        st.consecutive_post_pointer_blocks = 0
+                        current_obs = None
+                        continue
+
+                    self._sync_task_client(st)
+                    if on_step_callback:
+                        try:
+                            on_step_callback(jid, copy.deepcopy(step_rec))
+                        except Exception:
+                            pass
+                    current_obs = obs
+                    continue
+                else:
+                    st.consecutive_post_pointer_blocks = 0
 
                 # Phase: approval (Risk classification & Green/Amber/Red gating)
                 if self._is_cancelled(st):
@@ -3112,7 +3436,7 @@ class UbuntuAutonomousAgent:
                         if outcome == "cancelled" or self._is_cancelled(st):
                             break
                         if outcome == "rejected":
-                            step_timing = self._build_step_timing(timings, plan, step_t0)
+                            step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                             step_rec = {
                                 "step": step_num,
                                 "action": act,
@@ -3127,6 +3451,11 @@ class UbuntuAutonomousAgent:
                                 "target_label": target_label,
                                 "element_type": element_type,
                                 "window_title": window_title,
+                                "coord_source": coord_source,
+                                "resolved_x": resolved_x,
+                                "resolved_y": resolved_y,
+                                "node_cursor": None,
+                                "pointer_mismatch": False,
                                 "verification": "skipped",
                                 "screen_changed": False,
                                 "dhash_distance": 0,
@@ -3141,17 +3470,22 @@ class UbuntuAutonomousAgent:
                             st.steps.append(step_rec)
                             st.summary = "Action rejected by user — paused for new instructions."
                             self._sync_task_client(st)
-                            self._write_audit({
-                                "event": "step",
-                                "job_id": jid,
-                                "step": step_num,
-                                "action": act,
-                                "risk_tier": risk["tier"],
-                                "status": "rejected",
-                                "verification": "skipped",
-                                "repair_attempted": repair_attempted,
-                                "timing": copy.deepcopy(step_timing),
-                            })
+                            self._write_audit(self._build_step_audit_entry(
+                                job_id=jid,
+                                step=step_num,
+                                action=act,
+                                args=args,
+                                risk_tier=risk["tier"],
+                                status="rejected",
+                                verification="skipped",
+                                coord_source=coord_source,
+                                resolved_x=resolved_x,
+                                resolved_y=resolved_y,
+                                node_cursor=None,
+                                pointer_mismatch=False,
+                                repair_attempted=repair_attempted,
+                                timing=step_timing,
+                            ))
                             if on_step_callback:
                                 try:
                                     on_step_callback(jid, copy.deepcopy(step_rec))
@@ -3177,8 +3511,6 @@ class UbuntuAutonomousAgent:
                     break
                 ok = res.get("status") != "error"
 
-                node_cursor: Optional[Dict[str, int]] = None
-                pointer_mismatch = False
                 if isinstance(res, dict):
                     cx_raw = res.get("cursor_x")
                     cy_raw = res.get("cursor_y")
@@ -3367,7 +3699,14 @@ class UbuntuAutonomousAgent:
                         consecutive_failures = 0
                         consecutive_no_change = 0
 
-                step_timing = self._build_step_timing(timings, plan, step_t0)
+                if not ok:
+                    step_status = "error"
+                elif act in POINTER_ACTIONS and verification == "no_change":
+                    step_status = "no_change"
+                else:
+                    step_status = "success"
+
+                step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                 step_rec = {
                     "step": step_num,
                     "action": act,
@@ -3376,7 +3715,7 @@ class UbuntuAutonomousAgent:
                     "thought": thought,
                     "tier": risk["tier"],
                     "risk_tier": risk["tier"],
-                    "status": "success" if ok else "error",
+                    "status": step_status,
                     "result": copy.deepcopy(res),
                     "active_window": after_obs.get("active_window") or obs.get("active_window", ""),
                     "mark_id": mark_id,
@@ -3401,22 +3740,22 @@ class UbuntuAutonomousAgent:
                 }
                 st.steps.append(step_rec)
                 st.summary = thought or f"Step {step_num}: {act}"
-                self._write_audit({
-                    "event": "step",
-                    "job_id": jid,
-                    "step": step_num,
-                    "action": act,
-                    "risk_tier": risk["tier"],
-                    "status": step_rec["status"],
-                    "verification": verification,
-                    "coord_source": coord_source,
-                    "resolved_x": resolved_x,
-                    "resolved_y": resolved_y,
-                    "node_cursor": copy.deepcopy(node_cursor),
-                    "pointer_mismatch": bool(pointer_mismatch),
-                    "repair_attempted": repair_attempted,
-                    "timing": copy.deepcopy(step_timing),
-                })
+                self._write_audit(self._build_step_audit_entry(
+                    job_id=jid,
+                    step=step_num,
+                    action=act,
+                    args=args,
+                    risk_tier=risk["tier"],
+                    status=step_rec["status"],
+                    verification=verification,
+                    coord_source=coord_source,
+                    resolved_x=resolved_x,
+                    resolved_y=resolved_y,
+                    node_cursor=node_cursor,
+                    pointer_mismatch=bool(pointer_mismatch),
+                    repair_attempted=repair_attempted,
+                    timing=step_timing,
+                ))
 
                 if on_step_callback:
                     try:

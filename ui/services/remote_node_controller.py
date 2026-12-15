@@ -39,6 +39,67 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+_POINTER_FEED_ACTIONS = frozenset({
+    "click",
+    "double_click",
+    "right_click",
+    "hover",
+    "move",
+    "drag",
+    "click_mark",
+})
+
+
+def format_step_feed_detail(step_rec: Dict[str, Any]) -> str:
+    """Formats a step record for the Ubuntu Live activity feed with grounded pointer coordinates."""
+    if not isinstance(step_rec, dict):
+        return ""
+    act = str(step_rec.get("action") or "step").strip().lower()
+    if act not in _POINTER_FEED_ACTIONS:
+        return str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}")
+
+    args = step_rec.get("args") if isinstance(step_rec.get("args"), dict) else {}
+    coord_source = str(step_rec.get("coord_source") or "").strip()
+    rx = step_rec.get("resolved_x")
+    ry = step_rec.get("resolved_y")
+    if rx is None:
+        rx = args.get("x1") if act == "drag" else args.get("x")
+    if ry is None:
+        ry = args.get("y1") if act == "drag" else args.get("y")
+
+    lbl = str(step_rec.get("target_label") or args.get("target_label") or "").strip()
+    mark_id = step_rec.get("mark_id")
+    if mark_id is None:
+        mark_id = args.get("mark_id")
+
+    if coord_source == "unresolved":
+        base = f"{act} blocked: pointer action without coordinates"
+    elif coord_source == "at_current" or (bool(args.get("at_current")) and (rx is None or ry is None)):
+        base = f"{act} at current position (at_current=true)"
+    elif rx is not None and ry is not None:
+        if mark_id is not None:
+            base = (
+                f"{act} ({rx},{ry}) on '{lbl}' via mark {mark_id}"
+                if lbl
+                else f"{act} ({rx},{ry}) via mark {mark_id}"
+            )
+        else:
+            src = coord_source or "coords"
+            base = (
+                f"{act} ({rx},{ry}) on '{lbl}' via {src}"
+                if lbl
+                else f"{act} ({rx},{ry}) via {src}"
+            )
+    else:
+        base = str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}")
+
+    if step_rec.get("pointer_mismatch"):
+        base += " [pointer_mismatch]"
+    elif step_rec.get("verification") == "no_change":
+        base += " (no screen change)"
+    return base
+
+
 class RemoteNodeController(QObject):
     """Thread-safe PyQt6 controller bridging Ubuntu Live UI with RemoteTaskClient, RemoteGUIControlAgent & UbuntuAutonomousAgent."""
 
@@ -928,7 +989,7 @@ class RemoteNodeController(QObject):
                 self.record_action({
                     "timestamp": step_rec.get("timestamp") or _utc_now_iso(),
                     "action": str(step_rec.get("action") or "step"),
-                    "detail": str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}"),
+                    "detail": format_step_feed_detail(step_rec),
                     "ok": step_rec.get("status") != "error",
                 })
                 st_now = runner.get_job_state(jid) if hasattr(runner, "get_job_state") else None

@@ -21,7 +21,7 @@ from core.text_cleaner import normalize_for_tts
 from tools.places_engine import PlacesDiscoveryEngine
 from tools.system_monitor import SystemMonitor
 from tools.file_manager import FileManager
-from core.model_manager import ModelManager
+from core.model_manager import ModelManager, resolve_ollama_host
 from tools.clipboard_agent import ClipboardAgent
 from tools.document_rag import DocumentRAGEngine
 from tools.security_scanner import SecurityScanner
@@ -81,8 +81,8 @@ def extract_valid_json(text: str) -> dict:
 
 
 class LocalLLM:
-    def __init__(self, host="http://localhost:11434"):
-        self.host = host
+    def __init__(self, host: Optional[str] = None):
+        self.host = resolve_ollama_host(host)
         self.models = {
             "router": "qwen3:8b",
             "chat": "qwen3:8b",

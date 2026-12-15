@@ -10,6 +10,7 @@ window focus, and Chromium CDP actions to a dedicated Ubuntu execution node
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import time
@@ -887,11 +888,26 @@ class RemoteGUIControlAgent:
         return None, None
 
     @staticmethod
+    def _parse_bool_flag(val: Any) -> bool:
+        if val is True:
+            return True
+        if val is False or val is None:
+            return False
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val == 1
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "1", "yes")
+        return False
+
+    @staticmethod
     def _parse_int_coord(val: Any) -> Optional[int]:
         if val is None or isinstance(val, bool):
             return None
         try:
-            return int(round(float(val)))
+            fval = float(val)
+            if not math.isfinite(fval):
+                return None
+            return int(round(fval))
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -940,7 +956,11 @@ class RemoteGUIControlAgent:
         at_current: bool = False,
     ) -> Dict[str, Any]:
         dur = max(0.0, float(duration or 0.0))
-        if (x is None or y is None) and not at_current:
+        px = self._parse_int_coord(x)
+        py = self._parse_int_coord(y)
+        at_cur = self._parse_bool_flag(at_current)
+        invalid_coord = (x is not None and px is None) or (y is not None and py is None)
+        if invalid_coord or ((px is None or py is None) and not at_cur):
             self._emit_action("move", "Move blocked: pointer action without coordinates", False)
             return {
                 "status": "error",
@@ -953,19 +973,19 @@ class RemoteGUIControlAgent:
             return {
                 "status": "success",
                 "action": "move",
-                "x": x,
-                "y": y,
-                "at_current": bool(at_current),
+                "x": px,
+                "y": py,
+                "at_current": at_cur,
                 "duration": dur,
                 "dry_run": True,
                 "remote": True,
             }
         try:
             payload: Dict[str, Any] = {"duration": dur}
-            if x is not None and y is not None:
-                payload["x"] = int(x)
-                payload["y"] = int(y)
-            if at_current:
+            if px is not None and py is not None:
+                payload["x"] = px
+                payload["y"] = py
+            if at_cur:
                 payload["at_current"] = True
             res = self._request_json(
                 "POST",
@@ -974,14 +994,19 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, dur + 4.0),
             )
             res["remote"] = True
-            self._annotate_cursor_verification(res, x, y)
-            coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
-            self._emit_action("move", f"Moved cursor to {coords}", res.get("status", "success") != "error")
+            self._annotate_cursor_verification(res, px, py)
+            if px is not None and py is not None:
+                move_detail = f"Moved cursor to ({px}, {py})"
+            elif at_cur:
+                move_detail = "Moved cursor at current position (at_current)"
+            else:
+                move_detail = "Moved cursor"
+            self._emit_action("move", move_detail, res.get("status", "success") != "error")
             return res
         except Exception as e:
             msg = self._sanitize_error(e)
-            self._emit_action("move", f"Move to ({x}, {y}) failed: {msg}", False)
-            return self._error_response("move", e, x=x, y=y)
+            self._emit_action("move", f"Move to ({px}, {py}) failed: {msg}", False)
+            return self._error_response("move", e, x=px, y=py)
 
     def hover(
         self,
@@ -994,7 +1019,11 @@ class RemoteGUIControlAgent:
     ) -> Dict[str, Any]:
         dur = max(0.0, float(duration or 0.0))
         dwell = max(0.0, float(dwell_sec or 0.0))
-        if (x is None or y is None) and not at_current:
+        px = self._parse_int_coord(x)
+        py = self._parse_int_coord(y)
+        at_cur = self._parse_bool_flag(at_current)
+        invalid_coord = (x is not None and px is None) or (y is not None and py is None)
+        if invalid_coord or ((px is None or py is None) and not at_cur):
             self._emit_action("hover", "Hover blocked: pointer action without coordinates", False)
             return {
                 "status": "error",
@@ -1007,21 +1036,21 @@ class RemoteGUIControlAgent:
             return {
                 "status": "success",
                 "action": "hover",
-                "x": x,
-                "y": y,
-                "at_current": bool(at_current),
+                "x": px,
+                "y": py,
+                "at_current": at_cur,
                 "duration": dur,
                 "dwell_sec": dwell,
                 "dry_run": True,
                 "remote": True,
-                "voice_response": f"Prepared remote hover at ({x}, {y}).",
+                "voice_response": f"Prepared remote hover at ({px}, {py}).",
             }
         try:
             payload: Dict[str, Any] = {"duration": dur, "dwell_sec": dwell}
-            if x is not None and y is not None:
-                payload["x"] = int(x)
-                payload["y"] = int(y)
-            if at_current:
+            if px is not None and py is not None:
+                payload["x"] = px
+                payload["y"] = py
+            if at_cur:
                 payload["at_current"] = True
             res = self._request_json(
                 "POST",
@@ -1030,24 +1059,34 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, dur + dwell + 4.0),
             )
             res["remote"] = True
-            self._annotate_cursor_verification(res, x, y)
-            coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
-            self._emit_action("hover", f"Hovered cursor at {coords}", res.get("status", "success") != "error")
+            self._annotate_cursor_verification(res, px, py)
+            if px is not None and py is not None:
+                hover_detail = f"Hovered cursor at ({px}, {py})"
+            elif at_cur:
+                hover_detail = "Hovered cursor at current position (at_current)"
+            else:
+                hover_detail = "Hovered cursor"
+            self._emit_action("hover", hover_detail, res.get("status", "success") != "error")
             return res
         except Exception as e:
             if getattr(e, "status_code", None) in (404, 405, 501):
-                mv = self.move(x=x, y=y, duration=dur, dry_run=False, at_current=at_current)
+                mv = self.move(x=px, y=py, duration=dur, dry_run=False, at_current=at_cur)
                 if mv.get("status") == "error":
                     return mv
                 if dwell > 0:
                     time.sleep(min(dwell, 5.0))
-                coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
-                self._emit_action("hover", f"Hovered cursor at {coords} (fallback)", True)
+                if px is not None and py is not None:
+                    fb_detail = f"Hovered cursor at ({px}, {py}) (fallback)"
+                elif at_cur:
+                    fb_detail = "Hovered cursor at current position (at_current) (fallback)"
+                else:
+                    fb_detail = "Hovered cursor (fallback)"
+                self._emit_action("hover", fb_detail, True)
                 out: Dict[str, Any] = {
                     "status": "success",
                     "action": "hover",
-                    "x": int(x) if x is not None else mv.get("x"),
-                    "y": int(y) if y is not None else mv.get("y"),
+                    "x": px if px is not None else mv.get("x"),
+                    "y": py if py is not None else mv.get("y"),
                     "duration": dur,
                     "dwell_sec": dwell,
                     "remote": True,
@@ -1058,8 +1097,8 @@ class RemoteGUIControlAgent:
                         out[ck] = mv[ck]
                 return out
             msg = self._sanitize_error(e)
-            self._emit_action("hover", f"Hover at ({x}, {y}) failed: {msg}", False)
-            return self._error_response("hover", e, x=x, y=y)
+            self._emit_action("hover", f"Hover at ({px}, {py}) failed: {msg}", False)
+            return self._error_response("hover", e, x=px, y=py)
 
     def hover_mark(
         self,
@@ -1113,7 +1152,11 @@ class RemoteGUIControlAgent:
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         dur = max(0.0, float(duration or 0.0))
-        if None in (x1, y1, x2, y2):
+        px1 = self._parse_int_coord(x1)
+        py1 = self._parse_int_coord(y1)
+        px2 = self._parse_int_coord(x2)
+        py2 = self._parse_int_coord(y2)
+        if None in (px1, py1, px2, py2):
             self._emit_action("drag", "Drag blocked: pointer action without coordinates", False)
             return {
                 "status": "error",
@@ -1126,10 +1169,10 @@ class RemoteGUIControlAgent:
             return {
                 "status": "success",
                 "action": "drag",
-                "x1": x1,
-                "y1": y1,
-                "x2": x2,
-                "y2": y2,
+                "x1": px1,
+                "y1": py1,
+                "x2": px2,
+                "y2": py2,
                 "duration": dur,
                 "button": button,
                 "dry_run": True,
@@ -1140,27 +1183,27 @@ class RemoteGUIControlAgent:
                 "POST",
                 "/drag",
                 {
-                    "x1": int(x1),
-                    "y1": int(y1),
-                    "x2": int(x2),
-                    "y2": int(y2),
+                    "x1": px1,
+                    "y1": py1,
+                    "x2": px2,
+                    "y2": py2,
                     "duration": dur,
                     "button": button,
                 },
                 timeout=max(self.timeout_sec, dur + 4.0),
             )
             res["remote"] = True
-            self._annotate_cursor_verification(res, int(x2), int(y2), is_drag=True)
+            self._annotate_cursor_verification(res, px2, py2, is_drag=True)
             self._emit_action(
                 "drag",
-                f"Dragged {button} from ({int(x1)}, {int(y1)}) to ({int(x2)}, {int(y2)})",
+                f"Dragged {button} from ({px1}, {py1}) to ({px2}, {py2})",
                 res.get("status", "success") != "error",
             )
             return res
         except Exception as e:
             msg = self._sanitize_error(e)
             self._emit_action("drag", f"Drag failed: {msg}", False)
-            return self._error_response("drag", e, x1=x1, y1=y1, x2=x2, y2=y2)
+            return self._error_response("drag", e, x1=px1, y1=py1, x2=px2, y2=py2)
 
     def scroll(
         self,
@@ -1169,13 +1212,23 @@ class RemoteGUIControlAgent:
         y: Optional[int] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
+        px = self._parse_int_coord(x)
+        py = self._parse_int_coord(y)
+        if (x is not None and px is None) or (y is not None and py is None):
+            return {
+                "status": "error",
+                "action": "scroll",
+                "error": "missing_coordinates",
+                "remote": True,
+                "message": "pointer action without coordinates",
+            }
         if dry_run:
-            return {"status": "success", "action": "scroll", "clicks": clicks, "x": x, "y": y, "dry_run": True, "remote": True}
+            return {"status": "success", "action": "scroll", "clicks": clicks, "x": px, "y": py, "dry_run": True, "remote": True}
         try:
             payload: Dict[str, Any] = {"clicks": int(clicks)}
-            if x is not None and y is not None:
-                payload["x"] = int(x)
-                payload["y"] = int(y)
+            if px is not None and py is not None:
+                payload["x"] = px
+                payload["y"] = py
             res = self._request_json("POST", "/scroll", payload)
             res["remote"] = True
             self._emit_action("scroll", f"Scrolled {int(clicks)} steps", res.get("status", "success") != "error")
@@ -1183,7 +1236,7 @@ class RemoteGUIControlAgent:
         except Exception as e:
             msg = self._sanitize_error(e)
             self._emit_action("scroll", f"Scroll failed: {msg}", False)
-            return self._error_response("scroll", e, clicks=clicks, x=x, y=y)
+            return self._error_response("scroll", e, clicks=clicks, x=px, y=py)
 
     def click(
         self,
@@ -1198,7 +1251,11 @@ class RemoteGUIControlAgent:
     ) -> Dict[str, Any]:
         move_dur = max(0.0, float(move_duration or 0.0))
         hover_dly = max(0.0, float(hover_delay or 0.0))
-        if (x is None or y is None) and not at_current and not dry_run:
+        px = self._parse_int_coord(x)
+        py = self._parse_int_coord(y)
+        at_cur = self._parse_bool_flag(at_current)
+        invalid_coord = (x is not None and px is None) or (y is not None and py is None)
+        if invalid_coord or ((px is None or py is None) and not at_cur and not dry_run):
             self._emit_action("click", "Click blocked: pointer action without coordinates", False)
             return {
                 "status": "error",
@@ -1212,9 +1269,9 @@ class RemoteGUIControlAgent:
             return {
                 "status": "success",
                 "action": "click",
-                "x": x,
-                "y": y,
-                "at_current": bool(at_current),
+                "x": px,
+                "y": py,
+                "at_current": at_cur,
                 "button": button,
                 "clicks": int(clicks),
                 "move_duration": move_dur,
@@ -1222,7 +1279,7 @@ class RemoteGUIControlAgent:
                 "dry_run": True,
                 "remote": True,
                 "verified_change": True,
-                "voice_response": f"Prepared remote {button} click at {x or 'current'}, {y or 'current'}.",
+                "voice_response": f"Prepared remote {button} click at {px if px is not None else 'current'}, {py if py is not None else 'current'}.",
             }
         try:
             payload: Dict[str, Any] = {
@@ -1230,10 +1287,10 @@ class RemoteGUIControlAgent:
                 "clicks": int(clicks),
                 "verify_change": True,
             }
-            if x is not None and y is not None:
-                payload["x"] = int(x)
-                payload["y"] = int(y)
-            if at_current:
+            if px is not None and py is not None:
+                payload["x"] = px
+                payload["y"] = py
+            if at_cur:
                 payload["at_current"] = True
             if move_dur > 0:
                 payload["move_duration"] = move_dur
@@ -1246,11 +1303,16 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, move_dur + hover_dly + 4.0),
             )
             res["remote"] = True
-            self._annotate_cursor_verification(res, x, y)
-            coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
+            self._annotate_cursor_verification(res, px, py)
+            if px is not None and py is not None:
+                click_detail = f"{button} click x{int(clicks)} at ({px}, {py})"
+            elif at_cur:
+                click_detail = f"{button} click x{int(clicks)} at current position (at_current)"
+            else:
+                click_detail = f"{button} click x{int(clicks)}"
             self._emit_action(
                 "click",
-                f"{button} click x{int(clicks)} at {coords}",
+                click_detail,
                 res.get("status", "success") != "error",
             )
             return res
@@ -1260,8 +1322,8 @@ class RemoteGUIControlAgent:
             return self._error_response(
                 "click",
                 e,
-                x=x,
-                y=y,
+                x=px,
+                y=py,
                 verified_change=False,
                 voice_response=f"Remote click failed: {msg}",
             )
@@ -1279,7 +1341,11 @@ class RemoteGUIControlAgent:
     ) -> Dict[str, Any]:
         move_dur = max(0.0, float(move_duration or 0.0))
         hover_dly = max(0.0, float(hover_delay or 0.0))
-        if (x is None or y is None) and not at_current and not dry_run:
+        px = self._parse_int_coord(x)
+        py = self._parse_int_coord(y)
+        at_cur = self._parse_bool_flag(at_current)
+        invalid_coord = (x is not None and px is None) or (y is not None and py is None)
+        if invalid_coord or ((px is None or py is None) and not at_cur and not dry_run):
             self._emit_action("double_click", "Double click blocked: pointer action without coordinates", False)
             return {
                 "status": "error",
@@ -1293,9 +1359,9 @@ class RemoteGUIControlAgent:
             return {
                 "status": "success",
                 "action": "double_click",
-                "x": x,
-                "y": y,
-                "at_current": bool(at_current),
+                "x": px,
+                "y": py,
+                "at_current": at_cur,
                 "button": button,
                 "clicks": 2,
                 "move_duration": move_dur,
@@ -1303,17 +1369,17 @@ class RemoteGUIControlAgent:
                 "dry_run": True,
                 "remote": True,
                 "verified_change": True,
-                "voice_response": f"Prepared remote double click at {x or 'current'}, {y or 'current'}.",
+                "voice_response": f"Prepared remote double click at {px if px is not None else 'current'}, {py if py is not None else 'current'}.",
             }
         try:
             payload: Dict[str, Any] = {
                 "button": button,
                 "verify_change": True,
             }
-            if x is not None and y is not None:
-                payload["x"] = int(x)
-                payload["y"] = int(y)
-            if at_current:
+            if px is not None and py is not None:
+                payload["x"] = px
+                payload["y"] = py
+            if at_cur:
                 payload["at_current"] = True
             if move_dur > 0:
                 payload["move_duration"] = move_dur
@@ -1326,29 +1392,34 @@ class RemoteGUIControlAgent:
                 timeout=max(self.timeout_sec, move_dur + hover_dly + 4.0),
             )
             res["remote"] = True
-            self._annotate_cursor_verification(res, x, y)
-            coords = f"({int(x)}, {int(y)})" if (x is not None and y is not None) else "current position (at_current)"
-            self._emit_action("double_click", f"{button} double_click at {coords}", res.get("status", "success") != "error")
+            self._annotate_cursor_verification(res, px, py)
+            if px is not None and py is not None:
+                dc_detail = f"{button} double_click at ({px}, {py})"
+            elif at_cur:
+                dc_detail = f"{button} double_click at current position (at_current)"
+            else:
+                dc_detail = f"{button} double_click"
+            self._emit_action("double_click", dc_detail, res.get("status", "success") != "error")
             return res
         except Exception as e:
             if getattr(e, "status_code", None) in (404, 405, 501):
                 return self.click(
-                    x=x,
-                    y=y,
+                    x=px,
+                    y=py,
                     button=button,
                     clicks=2,
                     dry_run=False,
                     move_duration=move_dur,
                     hover_delay=hover_dly,
-                    at_current=at_current,
+                    at_current=at_cur,
                 )
             msg = self._sanitize_error(e)
             self._emit_action("double_click", f"Double click failed: {msg}", False)
             return self._error_response(
                 "double_click",
                 e,
-                x=x,
-                y=y,
+                x=px,
+                y=py,
                 verified_change=False,
                 voice_response=f"Remote double click failed: {msg}",
             )

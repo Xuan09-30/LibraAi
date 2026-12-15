@@ -13,6 +13,60 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_SESSION = requests.Session
+
+
+def _normalize_ollama_host(raw: Any) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if "://" not in val:
+        val = f"http://{val}"
+    return val.rstrip("/")
+
+
+def resolve_ollama_host(
+    ollama_host: Optional[str] = None,
+    project_root: Optional[str] = None,
+) -> str:
+    """
+    Resolves the Ollama base URL with precedence:
+      1. Explicit `ollama_host` argument (if non-empty)
+      2. `OLLAMA_HOST` environment variable
+      3. `config.json` / `config.local.json` (`ollama.host` or `ollama_host`)
+      4. `DEFAULT_OLLAMA_HOST` (`http://127.0.0.1:11434`, avoiding IPv6 `::1` localhost stall)
+    """
+    if ollama_host is not None:
+        explicit = _normalize_ollama_host(ollama_host)
+        if explicit:
+            return explicit
+
+    env_host = _normalize_ollama_host(os.environ.get("OLLAMA_HOST"))
+    if env_host:
+        return env_host
+
+    try:
+        from core.config_manager import load_merged_config
+
+        cfg = load_merged_config(project_root=project_root)
+        if isinstance(cfg, dict):
+            ollama_sec = cfg.get("ollama")
+            cfg_raw = None
+            if isinstance(ollama_sec, dict):
+                cfg_raw = ollama_sec.get("host")
+            if not cfg_raw:
+                cfg_raw = cfg.get("ollama_host")
+            cfg_host = _normalize_ollama_host(cfg_raw)
+            if cfg_host:
+                return cfg_host
+    except Exception:
+        pass
+
+    return DEFAULT_OLLAMA_HOST
+
 _HOISTED_PLAN_ARG_KEYS = (
     "x",
     "y",
@@ -120,8 +174,14 @@ class ModelManager:
     - OLLAMA_KV_CACHE_TYPE=q8_0
     """
 
-    def __init__(self, ollama_host: str = "http://localhost:11434"):
-        self.ollama_host = ollama_host.rstrip("/")
+    def __init__(
+        self,
+        ollama_host: Optional[str] = None,
+        session: Optional[requests.Session] = None,
+    ):
+        self.ollama_host = resolve_ollama_host(ollama_host)
+        self._session_injected = (session is not None) or (requests.Session is not _ORIG_REQUESTS_SESSION)
+        self._session = session if session is not None else requests.Session()
         self.current_loaded_model = "qwen3:8b"
         self.game_mode_active = False
         self.eviction_history: List[Dict[str, Any]] = []
@@ -137,6 +197,22 @@ class ModelManager:
             "See docs/OLLAMA_VRAM_TUNING.md."
         )
         logger.info(startup_note)
+
+    def _select_http_get(self):
+        if not getattr(self, "_session_injected", False) and requests.get is not _ORIG_REQUESTS_GET:
+            return requests.get
+        return self._session.get
+
+    def _select_http_post(self):
+        if not getattr(self, "_session_injected", False) and requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post
+        return self._session.post
+
+    def _http_get(self, url: str, **kwargs):
+        return self._select_http_get()(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs):
+        return self._select_http_post()(url, **kwargs)
 
     @staticmethod
     def get_model_num_ctx(model_name: str) -> int:
@@ -156,7 +232,7 @@ class ModelManager:
         """Queries local Ollama tags to check which models are pulled."""
         self._available_models_fetched_at = time.monotonic()
         try:
-            resp = requests.get(f"{self.ollama_host}/api/tags", timeout=2.5)
+            resp = self._http_get(f"{self.ollama_host}/api/tags", timeout=2.5)
             if resp.status_code == 200:
                 raw_models = resp.json().get("models", [])
                 names = []
@@ -207,7 +283,7 @@ class ModelManager:
 
         try:
             # POST /api/generate with keep_alive: 0 unloads model immediately
-            resp = requests.post(
+            resp = self._http_post(
                 f"{self.ollama_host}/api/generate",
                 json={"model": model_name, "keep_alive": 0},
                 timeout=4.0
@@ -237,7 +313,7 @@ class ModelManager:
 
         results: List[Dict[str, Any]] = []
         try:
-            resp = requests.get(f"{self.ollama_host}/api/ps", timeout=1.5)
+            resp = self._http_get(f"{self.ollama_host}/api/ps", timeout=1.5)
             if resp.status_code != 200:
                 return results
             models = resp.json().get("models", []) or []
@@ -545,7 +621,7 @@ class ModelManager:
         }
 
         try:
-            resp = requests.post(f"{self.ollama_host}/api/chat", json=payload, timeout=45)
+            resp = self._http_post(f"{self.ollama_host}/api/chat", json=payload, timeout=45)
             if resp.status_code == 200:
                 answer = resp.json().get("message", {}).get("content", "").strip()
                 # Clean any markdown or thought tokens if present
@@ -669,7 +745,7 @@ class ModelManager:
                     }
                 }
 
-                resp = requests.post(f"{self.ollama_host}/api/chat", json=payload, timeout=30)
+                resp = self._http_post(f"{self.ollama_host}/api/chat", json=payload, timeout=30)
                 if resp.status_code == 200:
                     raw_content = resp.json().get("message", {}).get("content", "").strip()
                     parsed = json.loads(raw_content)
@@ -827,6 +903,14 @@ class ModelManager:
         if cancel_event is not None and cancel_event.is_set():
             return None
 
+        plan_timing: Dict[str, float] = {
+            "prompt_build": 0.0,
+            "skill_lookup": 0.0,
+            "http_wait": 0.0,
+            "parse": 0.0,
+        }
+
+        t_skill0 = time.perf_counter()
         use_vision = bool(som_image_b64) and (
             self.is_model_available("qwen2.5vl:7b") or self.is_model_available("vision")
         )
@@ -872,7 +956,9 @@ class ModelManager:
                     "fallback_tips": (sk.get("fallback_tips") or [])[:6],
                 }
             )
+        plan_timing["skill_lookup"] = round((time.perf_counter() - t_skill0) * 1000.0, 2)
 
+        t_prompt0 = time.perf_counter()
         compact_history: List[Dict[str, Any]] = []
         for h in (history or [])[-6:]:
             if not isinstance(h, dict):
@@ -932,7 +1018,8 @@ class ModelManager:
             user_msg["images"] = [som_image_b64]
 
         is_qwen3_fallback = ("qwen3" in active_model.lower()) and ("vl" not in active_model.lower())
-        use_stream = self._supports_kwarg(requests.post, "stream")
+        post_fn = self._select_http_post()
+        use_stream = self._supports_kwarg(post_fn, "stream")
 
         payload: Dict[str, Any] = {
             "model": active_model,
@@ -948,12 +1035,14 @@ class ModelManager:
         }
         if is_qwen3_fallback:
             payload["think"] = False
+        plan_timing["prompt_build"] = round((time.perf_counter() - t_prompt0) * 1000.0, 2)
 
         if cancel_event is not None and cancel_event.is_set():
             return None
 
         resp = None
         try:
+            t_http0 = time.perf_counter()
             post_kwargs: Dict[str, Any] = {
                 "json": payload,
                 "timeout": (5.0, float(timeout)) if use_stream else float(timeout),
@@ -961,11 +1050,12 @@ class ModelManager:
             if use_stream:
                 post_kwargs["stream"] = True
 
-            resp = requests.post(
+            resp = post_fn(
                 f"{self.ollama_host}/api/chat",
                 **post_kwargs,
             )
             if getattr(resp, "status_code", None) != 200:
+                plan_timing["http_wait"] = round((time.perf_counter() - t_http0) * 1000.0, 2)
                 return None
 
             raw_parts: List[str] = []
@@ -1011,10 +1101,13 @@ class ModelManager:
             else:
                 data_obj = resp.json()
                 if not isinstance(data_obj, dict):
+                    plan_timing["http_wait"] = round((time.perf_counter() - t_http0) * 1000.0, 2)
                     return None
                 raw = str((data_obj.get("message") or {}).get("content") or "").strip()
                 meta_obj = data_obj
+            plan_timing["http_wait"] = round((time.perf_counter() - t_http0) * 1000.0, 2)
 
+            t_parse0 = time.perf_counter()
             raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
             fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL)
             if fence:
@@ -1034,7 +1127,11 @@ class ModelManager:
                         val = meta_obj.get(src_key)
                         if isinstance(val, (int, float)) and not isinstance(val, bool):
                             parsed[dst_key] = round(float(val) / 1_000_000.0, 2)
-                return normalize_plan_output(parsed)
+                norm = normalize_plan_output(parsed)
+                plan_timing["parse"] = round((time.perf_counter() - t_parse0) * 1000.0, 2)
+                if isinstance(norm, dict):
+                    norm["plan_timing"] = plan_timing
+                return norm
         except Exception as e:
             print(f"[ModelManager plan_ubuntu_vision_step Error]: {e}")
         finally:

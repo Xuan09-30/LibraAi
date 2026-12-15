@@ -137,11 +137,22 @@ def is_valid_server_token(token: Optional[str]) -> bool:
 # Pydantic Request Models
 # ---------------------------------------------------------------------------
 
+def _reject_bool_coord(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("Boolean is not a valid coordinate")
+    return v
+
+
 class MoveRequest(BaseModel):
     x: Optional[int] = Field(None, ge=0)
     y: Optional[int] = Field(None, ge=0)
     duration: float = Field(0.0, ge=0.0, le=3.0)
     at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
 
 class HoverRequest(BaseModel):
@@ -150,6 +161,11 @@ class HoverRequest(BaseModel):
     duration: float = Field(0.35, ge=0.0, le=3.0)
     dwell_sec: float = Field(0.25, ge=0.0, le=5.0)
     at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
 
 class ClickRequest(BaseModel):
@@ -161,6 +177,11 @@ class ClickRequest(BaseModel):
     move_duration: float = Field(0.0, ge=0.0, le=3.0)
     hover_delay: float = Field(0.0, ge=0.0, le=5.0)
     at_current: bool = Field(False)
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
     @field_validator("button")
     @classmethod
@@ -180,6 +201,11 @@ class DoubleClickRequest(BaseModel):
     hover_delay: float = Field(0.0, ge=0.0, le=5.0)
     at_current: bool = Field(False)
 
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
+
     @field_validator("button")
     @classmethod
     def validate_dc_button(cls, v: str) -> str:
@@ -197,6 +223,11 @@ class DragRequest(BaseModel):
     duration: float = Field(0.3, ge=0.0, le=5.0)
     button: str = Field("left")
     at_current: bool = Field(False)
+
+    @field_validator("x1", "y1", "x2", "y2", mode="before")
+    @classmethod
+    def reject_bool_coords(cls, v: Any) -> Any:
+        return _reject_bool_coord(v)
 
     @field_validator("button")
     @classmethod
