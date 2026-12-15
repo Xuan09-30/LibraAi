@@ -368,7 +368,7 @@ def build_novnc_url(cfg: Dict[str, Any], *, view_only: bool = False) -> str:
     if scheme not in ("http", "https"):
         scheme = "http"
     novnc_port = int(cfg.get("novnc_port", 6080))
-    params: Dict[str, str] = {"autoconnect": "true", "resize": "scale"}
+    params: Dict[str, str] = {"autoconnect": "true", "resize": "scale", "show_dot": "true"}
     if view_only:
         params["view_only"] = "true"
     query = urlencode(params)
@@ -781,6 +781,7 @@ class RemoteGUIControlAgent:
         quality: int = 80,
         max_width: int = 0,
         bbox: Optional[Tuple[int, int, int, int]] = None,
+        include_cursor: bool = False,
     ) -> Optional[Any]:
         """Fetches a live PIL RGB screenshot from the remote Ubuntu X11 display."""
         if not PIL_AVAILABLE or not self.base_url:
@@ -791,6 +792,8 @@ class RemoteGUIControlAgent:
                 params["max_width"] = max_width
             if bbox is not None and len(bbox) == 4:
                 params["x"], params["y"], params["w"], params["h"] = [int(v) for v in bbox]
+            if include_cursor:
+                params["cursor"] = "1"
             resp = self._session.request(
                 method="GET",
                 url=f"{self.base_url}/screenshot",

@@ -37,10 +37,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
     PIL_AVAILABLE = True
 except ImportError:
     Image = None
+    ImageDraw = None
     PIL_AVAILABLE = False
 
 try:
@@ -1645,6 +1646,8 @@ def create_app(
         y: Optional[int] = Query(None, ge=0),
         w: Optional[int] = Query(None, ge=1),
         h: Optional[int] = Query(None, ge=1),
+        cursor: bool = Query(False),
+        include_cursor: Optional[bool] = Query(None),
     ) -> Response:
         try:
             bbox = (x, y, w, h) if None not in (x, y, w, h) else None
@@ -1654,6 +1657,43 @@ def create_app(
                 screen_w, screen_h = exec_backend.get_screen_size()
             else:
                 screen_w, screen_h = orig_w, orig_h
+
+            draw_cursor = bool(cursor or include_cursor)
+            if draw_cursor and PIL_AVAILABLE and ImageDraw is not None:
+                try:
+                    px, py = exec_backend.get_mouse_position()
+                    cx = int(px) - int(bbox[0]) if bbox is not None else int(px)
+                    cy = int(py) - int(bbox[1]) if bbox is not None else int(py)
+                    if 0 <= cx < orig_w and 0 <= cy < orig_h:
+                        if getattr(img, "mode", "RGB") not in ("RGB", "RGBA"):
+                            img = img.convert("RGB")
+                        draw = ImageDraw.Draw(img)
+                        r_outer = 5
+                        r_inner = 4
+                        draw.line(
+                            [(max(0, cx - r_outer), cy), (min(orig_w - 1, cx + r_outer), cy)],
+                            fill=(16, 16, 16),
+                            width=1,
+                        )
+                        draw.line(
+                            [(cx, max(0, cy - r_outer)), (cx, min(orig_h - 1, cy + r_outer))],
+                            fill=(16, 16, 16),
+                            width=1,
+                        )
+                        draw.line(
+                            [(max(0, cx - r_inner), cy), (min(orig_w - 1, cx + r_inner), cy)],
+                            fill=(255, 200, 0),
+                            width=1,
+                        )
+                        draw.line(
+                            [(cx, max(0, cy - r_inner)), (cx, min(orig_h - 1, cy + r_inner))],
+                            fill=(255, 200, 0),
+                            width=1,
+                        )
+                        draw.point((cx, cy), fill=(255, 255, 255))
+                except Exception:
+                    pass
+
             if max_width > 0 and orig_w > max_width:
                 scale = max_width / float(orig_w)
                 new_h = max(1, int(orig_h * scale))

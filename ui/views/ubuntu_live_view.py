@@ -51,7 +51,8 @@ def build_novnc_view_only_js(view_only: bool) -> str:
     """
     Returns deterministic JavaScript that toggles noVNC View-Only live WITHOUT reloading
     vnc.html (so VNC password prompts never re-appear), backed by a DOM input shield that
-    always keeps #noVNC_credentials_dlg and #noVNC_control_bar_anchor interactive.
+    always keeps #noVNC_credentials_dlg and #noVNC_control_bar_anchor interactive and
+    mirrors the noVNC canvas cursor so remote/dot cursor feedback remains visible.
     """
     flag = "true" if view_only else "false"
     return f"""
@@ -60,6 +61,7 @@ def build_novnc_view_only_js(view_only: bool) -> str:
     var vo = {flag};
     if (window.UI && window.UI.rfb) {{
       window.UI.rfb.viewOnly = vo;
+      window.UI.rfb.showDotCursor = true;
     }}
     var cb = document.getElementById('noVNC_setting_view_only');
     if (cb && cb.checked !== vo) {{
@@ -67,17 +69,33 @@ def build_novnc_view_only_js(view_only: bool) -> str:
       cb.dispatchEvent(new Event('change', {{ bubbles: true }}));
     }}
     var shield = document.getElementById('libra-view-only-shield');
+    var syncCursor = function() {{
+      if (!shield) return;
+      var cvs = document.querySelector('#noVNC_screen canvas') || document.querySelector('canvas');
+      var cur = (cvs && cvs.style && cvs.style.cursor) ? cvs.style.cursor : 'auto';
+      shield.style.cursor = cur || 'auto';
+    }};
     if (vo) {{
       if (!shield) {{
         shield = document.createElement('div');
         shield.id = 'libra-view-only-shield';
-        shield.style.cssText = 'position:fixed;inset:0;z-index:50;background:transparent;cursor:default;pointer-events:auto;';
-        shield.addEventListener('mousedown', function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
-        shield.addEventListener('keydown', function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
+        shield.style.cssText = 'position:fixed;inset:0;z-index:50;background:transparent;cursor:auto;pointer-events:auto;';
+        ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'wheel', 'keydown'].forEach(function(evt) {{
+          shield.addEventListener(evt, function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
+        }});
         var host = document.getElementById('noVNC_screen') || document.body;
         if (host) host.appendChild(shield);
       }}
       shield.style.display = 'block';
+      syncCursor();
+      if (!shield._libraCursorObserver && typeof MutationObserver !== 'undefined') {{
+        var cvsTarget = document.querySelector('#noVNC_screen canvas') || document.querySelector('canvas');
+        if (cvsTarget) {{
+          var obs = new MutationObserver(function() {{ syncCursor(); }});
+          obs.observe(cvsTarget, {{ attributes: true, attributeFilter: ['style'] }});
+          shield._libraCursorObserver = obs;
+        }}
+      }}
       ['noVNC_credentials_dlg', 'noVNC_connect_dlg', 'noVNC_control_bar_anchor'].forEach(function(id) {{
         var el = document.getElementById(id);
         if (el) {{

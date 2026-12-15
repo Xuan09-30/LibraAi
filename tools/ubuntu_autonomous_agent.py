@@ -816,7 +816,11 @@ class UbuntuAutonomousAgent:
         if screenshot is None and not skip_capture and self.gui and hasattr(self.gui, "capture_screenshot"):
             with _timed_phase(obs_timings, "capture"):
                 try:
-                    screenshot = self.gui.capture_screenshot()
+                    cap_kw = _filter_kwargs_for_callable(
+                        self.gui.capture_screenshot,
+                        {"include_cursor": True},
+                    )
+                    screenshot = self.gui.capture_screenshot(**cap_kw)
                 except Exception:
                     screenshot = None
 
@@ -953,8 +957,12 @@ class UbuntuAutonomousAgent:
         """
         if not self.gui or not hasattr(self.gui, "capture_screenshot"):
             return None
+        cap_kw = _filter_kwargs_for_callable(
+            self.gui.capture_screenshot,
+            {"include_cursor": True},
+        )
         try:
-            prev = self.gui.capture_screenshot()
+            prev = self.gui.capture_screenshot(**cap_kw)
         except Exception:
             return None
         if prev is None:
@@ -975,7 +983,7 @@ class UbuntuAutonomousAgent:
             else:
                 time.sleep(wait_for)
             try:
-                curr = self.gui.capture_screenshot()
+                curr = self.gui.capture_screenshot(**cap_kw)
             except Exception:
                 return prev
             if curr is None:
@@ -3208,7 +3216,11 @@ class UbuntuAutonomousAgent:
                     if self.gui and hasattr(self.gui, "capture_screenshot"):
                         with _timed_phase(timings, "settle"):
                             try:
-                                after_img = self.gui.capture_screenshot()
+                                cap_kw = _filter_kwargs_for_callable(
+                                    self.gui.capture_screenshot,
+                                    {"include_cursor": True},
+                                )
+                                after_img = self.gui.capture_screenshot(**cap_kw)
                             except Exception:
                                 after_img = None
                     post_obs_timings: Dict[str, float] = {}

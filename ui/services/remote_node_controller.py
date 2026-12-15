@@ -386,7 +386,7 @@ class RemoteNodeController(QObject):
         try:
             resp = requests.get(
                 f"{base_url}/screenshot",
-                params={"fmt": "jpeg", "quality": quality, "max_width": max_width},
+                params={"fmt": "jpeg", "quality": quality, "max_width": max_width, "cursor": "1"},
                 headers=headers,
                 timeout=timeout,
             )

@@ -55,3 +55,29 @@ Expected output ends with:
 ```text
 ALL CHECKS PASSED: Ubuntu executor node is up to date and ready.
 ```
+
+## 4. Visible Remote Cursor in noVNC
+
+The `mss` screenshot capture path on X11 excludes the hardware/X11 mouse pointer, so LIBRA renders a compact crosshair overlay on `/screenshot?cursor=1` for VLM observations and Ubuntu Live snapshot mode.
+
+For live **noVNC** viewing (including View-Only mode where `show_dot=true` and `window.UI.rfb.showDotCursor = true` are enabled), the remote VNC server must also transmit X11 cursor shapes and pointer position updates:
+
+- **x11vnc**: start with cursor shape and pointer tracking enabled:
+  ```bash
+  x11vnc -display :1 -cursor most -forever -shared -rfbport 5900
+  ```
+- **TigerVNC**: ensure cursor pseudo-encodings (`Cursor` / `ExtendedDesktopSize`) are enabled in the VNC server/session (default in modern `Xtigervnc`; avoid `-CursorPos` / `-nocursor` flags that suppress cursor updates).
+
+### Checking & Testing Cursor Visibility on the Node
+
+Read-only pointer position check (safe to run at any time):
+
+```bash
+DISPLAY=:1 xdotool getmouselocation --shell
+```
+
+Manual pointer movement check (run interactively by the owner to confirm cursor movement in noVNC View-Only mode; **do not** run `xdotool` pointer moves during automated agent verification):
+
+```bash
+DISPLAY=:1 xdotool mousemove 500 300
+```
