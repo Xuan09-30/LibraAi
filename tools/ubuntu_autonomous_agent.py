@@ -188,6 +188,8 @@ class _JobControlState:
     steps: List[Dict[str, Any]] = field(default_factory=list)
     current_step: int = 0
     max_steps: int = 20
+    hard_max_steps: int = 40
+    budget_extensions: int = 0
     summary: str = ""
     matched_skills: List[Dict[str, Any]] = field(default_factory=list)
     failed_attempts: List[Dict[str, Any]] = field(default_factory=list)
@@ -202,6 +204,7 @@ class _JobControlState:
     recent_action_sigs: List[Tuple[str, str]] = field(default_factory=list)
     loop_replan_injected: bool = False
     loop_detected_count: int = 0
+    progress_history: List[Dict[str, Any]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
@@ -589,6 +592,8 @@ class UbuntuAutonomousAgent:
                 "train_mode": st.train_mode,
                 "current_step": st.current_step,
                 "max_steps": st.max_steps,
+                "hard_max_steps": st.hard_max_steps,
+                "budget_extensions": st.budget_extensions,
                 "pending_approval": copy.deepcopy(st.pending_approval),
                 "steps": copy.deepcopy(st.steps),
                 "failure_lessons": list(st.failure_lessons),
@@ -3141,18 +3146,66 @@ class UbuntuAutonomousAgent:
         if not self.task_client or not hasattr(self.task_client, "update_job"):
             return
         try:
-            self.task_client.update_job(
-                st.job_id,
-                status=st.status,
-                steps=copy.deepcopy(st.steps),
-                current_step=st.current_step,
-                pause_after_step=st.pause_after_step,
-                pending_approval=copy.deepcopy(st.pending_approval),
-                summary=st.summary,
-                **extra,
-            )
+            kw: Dict[str, Any] = {
+                "status": st.status,
+                "steps": copy.deepcopy(st.steps),
+                "current_step": st.current_step,
+                "pause_after_step": st.pause_after_step,
+                "pending_approval": copy.deepcopy(st.pending_approval),
+                "summary": st.summary,
+            }
+            if _filter_kwargs_for_callable(self.task_client.update_job, {"max_steps": st.max_steps}):
+                kw["max_steps"] = st.max_steps
+            kw.update(extra)
+            self.task_client.update_job(st.job_id, **kw)
         except Exception:
             pass
+
+    @staticmethod
+    def _recent_steps_made_progress(st: _JobControlState, window: int = 5) -> bool:
+        """
+        Returns True when the last `window` steps made measurable progress
+        (new active window title, new OCR text, or more sub-goals satisfied)
+        and no loop was detected during that window.
+        """
+        hist = list(st.progress_history or [])
+        if not hist:
+            return False
+        w = max(1, int(window))
+        recent = hist[-w:]
+        if any(bool(item.get("loop_detected")) for item in recent):
+            return False
+        baseline = hist[:-w]
+        if baseline:
+            base_wins = {str(e.get("active_window") or "").strip().lower() for e in baseline if str(e.get("active_window") or "").strip()}
+            base_ocr: set = set()
+            for e in baseline:
+                base_ocr.update(e.get("ocr_set") or ())
+            base_max_sg = max((int(e.get("satisfied_subgoals", 0) or 0) for e in baseline), default=0)
+            for e in recent:
+                aw = str(e.get("active_window") or "").strip().lower()
+                if aw and aw not in base_wins:
+                    return True
+                ocr_s = set(e.get("ocr_set") or ())
+                if ocr_s - base_ocr:
+                    return True
+                if int(e.get("satisfied_subgoals", 0) or 0) > base_max_sg:
+                    return True
+            return False
+        if len(recent) >= 2:
+            first_win = str(recent[0].get("active_window") or "").strip().lower()
+            first_ocr = set(recent[0].get("ocr_set") or ())
+            first_sg = int(recent[0].get("satisfied_subgoals", 0) or 0)
+            for e in recent[1:]:
+                aw = str(e.get("active_window") or "").strip().lower()
+                if aw and aw != first_win:
+                    return True
+                if set(e.get("ocr_set") or ()) - first_ocr:
+                    return True
+                if int(e.get("satisfied_subgoals", 0) or 0) > first_sg:
+                    return True
+            return False
+        return bool(recent[0].get("changed_flag"))
 
     @staticmethod
     def _is_cancelled(st: Optional[_JobControlState]) -> bool:
@@ -3264,6 +3317,7 @@ class UbuntuAutonomousAgent:
         goal: str,
         *,
         max_steps: int = 20,
+        hard_max_steps: Optional[int] = None,
         pause_after_step: bool = False,
         pre_approval_grant: Optional[Dict[str, Any]] = None,
         unattended: bool = False,
@@ -3281,6 +3335,14 @@ class UbuntuAutonomousAgent:
         jid = str(job_id or f"job_{uuid.uuid4().hex[:10]}")
         clean_goal = str(goal or "").strip()
         bounded_max = max(1, min(100, int(max_steps)))
+        if hard_max_steps is None:
+            try:
+                env_hard = int(os.environ.get("LIBRA_HARD_MAX_STEPS", "40"))
+            except (TypeError, ValueError):
+                env_hard = 40
+            hard_cap = max(bounded_max, min(100, env_hard))
+        else:
+            hard_cap = max(bounded_max, min(100, int(hard_max_steps)))
         eff_train_mode = self.train_mode if train_mode is None else bool(train_mode)
         eff_post_condition: Optional[Dict[str, Any]] = None
         if isinstance(post_condition, dict) and post_condition:
@@ -3315,6 +3377,7 @@ class UbuntuAutonomousAgent:
             unattended=bool(unattended),
             train_mode=eff_train_mode,
             max_steps=bounded_max,
+            hard_max_steps=hard_cap,
             matched_skills=recalled_skills,
             summary=f"Starting Ubuntu task: {clean_goal}",
         )
@@ -3329,6 +3392,7 @@ class UbuntuAutonomousAgent:
             "job_id": jid,
             "goal": clean_goal,
             "max_steps": bounded_max,
+            "hard_max_steps": hard_cap,
             "unattended": unattended,
             "train_mode": eff_train_mode,
         })
@@ -3360,9 +3424,12 @@ class UbuntuAutonomousAgent:
         consecutive_no_change = 0
         final_summary = ""
         current_obs: Optional[Dict[str, Any]] = None
+        current_budget = bounded_max
 
         try:
-            for step_num in range(1, bounded_max + 1):
+            step_num = 0
+            while step_num < current_budget:
+                step_num += 1
                 if self._is_cancelled(st):
                     break
                 if st.paused or st.takeover_active:
@@ -4461,6 +4528,7 @@ class UbuntuAutonomousAgent:
                     "reflection": reflection,
                     "repair_attempted": repair_attempted,
                     "train_mode": eff_train_mode,
+                    "max_steps": st.max_steps,
                     "timing": copy.deepcopy(step_timing),
                     "timestamp": _utc_now_iso(),
                 }
@@ -4579,6 +4647,7 @@ class UbuntuAutonomousAgent:
                             )
 
                 # Phase: rolling 6-action loop & stagnation detection (Part 9.2)
+                loop_kind_this_step: Optional[str] = None
                 if not self._is_cancelled(st) and not st.paused and act not in ("needs_help", "done"):
                     sig = self._build_action_sig(
                         act,
@@ -4590,6 +4659,7 @@ class UbuntuAutonomousAgent:
                     st.recent_action_sigs = (st.recent_action_sigs + [sig])[-6:]
                     loop_kind = self._detect_action_loop(st.recent_action_sigs)
                     if loop_kind:
+                        loop_kind_this_step = loop_kind
                         st.loop_detected_count += 1
                         if not st.loop_replan_injected:
                             st.loop_replan_injected = True
@@ -4644,6 +4714,27 @@ class UbuntuAutonomousAgent:
                             st.loop_replan_injected = False
                             current_obs = None
 
+                # Record per-step progress snapshot & evaluate dynamic soft/hard budget (Part 9.3)
+                snap_sat = 0
+                try:
+                    snap_sat = int(
+                        (self._goal_progress_check(clean_goal, after_obs, st.steps) or {}).get("satisfied_count", 0) or 0
+                    )
+                except Exception:
+                    snap_sat = 0
+                st.progress_history.append({
+                    "step": step_num,
+                    "active_window": str(after_obs.get("active_window") or window_title or "").strip().lower(),
+                    "ocr_set": frozenset(
+                        str(x).strip().lower()
+                        for x in (after_obs.get("ocr_text") or [])
+                        if str(x).strip()
+                    ),
+                    "satisfied_subgoals": snap_sat,
+                    "loop_detected": bool(loop_kind_this_step),
+                    "changed_flag": bool(win_changed or ocr_changed),
+                })
+
                 if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES and not self._is_cancelled(st):
                     with st.cond:
                         st.paused = True
@@ -4670,6 +4761,28 @@ class UbuntuAutonomousAgent:
                 elif not st.paused:
                     self._sync_task_client(st)
 
+                if (
+                    step_num >= current_budget
+                    and current_budget < hard_cap
+                    and not self._is_cancelled(st)
+                    and not st.paused
+                    and self._recent_steps_made_progress(st, window=5)
+                ):
+                    new_budget = min(hard_cap, current_budget + 10)
+                    if new_budget > current_budget:
+                        current_budget = new_budget
+                        st.max_steps = current_budget
+                        st.budget_extensions += 1
+                        self._sync_task_client(st)
+                        self._write_audit({
+                            "event": "budget_extended",
+                            "job_id": jid,
+                            "step": step_num,
+                            "new_max_steps": current_budget,
+                            "hard_max_steps": hard_cap,
+                            "budget_extensions": st.budget_extensions,
+                        })
+
                 if self.step_delay_sec > 0 and not self._is_cancelled(st):
                     if st.cancel_event.wait(timeout=self.step_delay_sec):
                         break
@@ -4694,7 +4807,7 @@ class UbuntuAutonomousAgent:
                 return out
 
             st.status = JobStatus.FAILED.value
-            st.summary = f"Timed out after reaching step limit ({bounded_max}) while working on: {clean_goal}"
+            st.summary = f"Timed out after reaching step limit ({current_budget}) while working on: {clean_goal}"
             self._record_recalled_skill_failures(st)
             self._sync_task_client(st, error="timed_out")
             self._write_audit({
@@ -4702,7 +4815,9 @@ class UbuntuAutonomousAgent:
                 "job_id": jid,
                 "reason": "timed_out",
                 "steps": len(st.steps),
-                "max_steps": bounded_max,
+                "max_steps": current_budget,
+                "hard_max_steps": hard_cap,
+                "budget_extensions": st.budget_extensions,
                 "summary": st.summary,
             })
             out = {
@@ -4712,6 +4827,9 @@ class UbuntuAutonomousAgent:
                 "error": "max_steps_exceeded",
                 "goal": clean_goal,
                 "train_mode": eff_train_mode,
+                "max_steps": current_budget,
+                "hard_max_steps": hard_cap,
+                "budget_extensions": st.budget_extensions,
                 "steps": copy.deepcopy(st.steps),
                 "failure_lessons": list(st.failure_lessons),
                 "summary": st.summary,

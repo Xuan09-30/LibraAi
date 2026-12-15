@@ -673,6 +673,7 @@ class RemoteTaskClient:
         steps: Optional[List[Dict[str, Any]]] = None,
         append_step: Optional[Dict[str, Any]] = None,
         current_step: Optional[int] = None,
+        max_steps: Optional[int] = None,
         pause_after_step: Optional[bool] = None,
         pending_approval: Any = ...,
     ) -> Optional[OffloadJobRecord]:
@@ -694,6 +695,8 @@ class RemoteTaskClient:
                 record.steps.append(copy.deepcopy(append_step))
             if current_step is not None:
                 record.current_step = int(current_step)
+            if max_steps is not None:
+                record.max_steps = max(1, int(max_steps))
             if pause_after_step is not None:
                 record.pause_after_step = bool(pause_after_step)
             if pending_approval is not ...:

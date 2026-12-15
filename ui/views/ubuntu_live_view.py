@@ -1295,7 +1295,10 @@ class UbuntuLiveView(QWidget):
     def _on_job_step_updated(self, _job_id: str, step_rec: Dict[str, Any]):
         thought = str(step_rec.get("thought") or step_rec.get("summary") or step_rec.get("action") or "")
         if thought:
-            self.snapshot_meta_label.setText(f"Step {step_rec.get('step', '?')}: {thought[:120]}")
+            step_num = step_rec.get("step", "?")
+            budget = step_rec.get("max_steps")
+            step_lbl = f"Step {step_num}/{budget}" if budget else f"Step {step_num}"
+            self.snapshot_meta_label.setText(f"{step_lbl}: {thought[:120]}")
 
         ver = str(step_rec.get("verification") or "").lower()
         status = str(step_rec.get("status") or "").lower()
