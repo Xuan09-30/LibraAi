@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import requests
 
+from core.version import get_client_build_header
 from tools.remote_gui_control import (
     DEFAULT_REMOTE_EXECUTOR_CONFIG,
     REQUIRED_EXECUTOR_ROUTES,
@@ -337,7 +338,10 @@ class RemoteTaskClient:
         return bool(self.enabled and self.base_url and is_remote_token_configured(self._token))
 
     def _headers(self) -> Dict[str, str]:
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "X-Libra-Client-Build": get_client_build_header(),
+        }
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
             headers["X-Executor-Token"] = self._token

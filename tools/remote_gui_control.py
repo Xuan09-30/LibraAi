@@ -34,6 +34,7 @@ from core.config_manager import (
     save_local_config_section,
     set_secret,
 )
+from core.version import get_client_build_header
 from tools.gui_control import GUIControlAgent
 
 
@@ -477,7 +478,10 @@ class RemoteGUIControlAgent:
         return out
 
     def _headers(self, job_id: Optional[str] = None) -> Dict[str, str]:
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "X-Libra-Client-Build": get_client_build_header(),
+        }
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
             headers["X-Executor-Token"] = self._token
@@ -549,6 +553,11 @@ class RemoteGUIControlAgent:
                         pass
             else:
                 msg = f"{method_upper} {clean_path} -> {resp.status_code}: {detail}"
+                if resp.status_code == 400 and (
+                    err_code == "missing_coordinates"
+                    or "x and y coordinates are required" in detail.lower()
+                ):
+                    msg += " (Libra Desktop may be running old code; check the branch and restart Libra Desktop.)"
 
             err = RuntimeError(self._sanitize_error(msg))
             setattr(err, "status_code", resp.status_code)

@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from core.model_manager import normalize_plan_output as _normalize_plan_output, resolve_ollama_host
 from core.remote_task_client import JobStatus
 from core.spatial import SpatialGroundingEngine, compute_screen_diff
+from core.version import get_client_build_string
 from tools.computer_use_agent import AutonomousComputerUseAgent
 
 
@@ -1894,8 +1895,8 @@ class UbuntuAutonomousAgent:
                     True,
                 )
 
-        # 3. For raw coordinate clicks when no SoM marks exist, try one slight coordinate offset
-        if not marks and mark_id is None and orig_x is not None and orig_y is not None:
+        # 3. For single-target/raw-coordinate failures with no alternate marks, try one slight coordinate offset
+        if len(marks) <= 1 and orig_x is not None and orig_y is not None:
             offset_key = f"xy:{(orig_x + 18) // 12},{(orig_y + 8) // 12}"
             if not any(fa.get("screen_dhash") == dhash and fa.get("target_key") == offset_key for fa in st.failed_attempts):
                 return (
@@ -3793,6 +3794,7 @@ class UbuntuAutonomousAgent:
             "event": "goal_started",
             "job_id": jid,
             "goal": clean_goal,
+            "client_build": get_client_build_string(),
             "max_steps": bounded_max,
             "hard_max_steps": hard_cap,
             "unattended": unattended,
