@@ -209,6 +209,8 @@ class _JobControlState:
     loop_replan_injected: bool = False
     loop_detected_count: int = 0
     progress_history: List[Dict[str, Any]] = field(default_factory=list)
+    last_verified_pointer: Optional[Dict[str, Any]] = None
+    repeat_after_success_replanned: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
@@ -2201,6 +2203,36 @@ class UbuntuAutonomousAgent:
                 if isinstance(sg, dict)
             ],
         }
+
+    @staticmethod
+    def _is_repeat_after_success(
+        act: str,
+        target_label: str,
+        resolved_x: Optional[int],
+        resolved_y: Optional[int],
+        current_sat_count: int,
+        st: _JobControlState,
+    ) -> bool:
+        """
+        Detects when the next pointer action targets the same label or lies within 12 px
+        of the previous verified pointer action while no new sub-goal became satisfied.
+        """
+        if act not in POINTER_ACTIONS:
+            return False
+        prev = st.last_verified_pointer
+        if not isinstance(prev, dict):
+            return False
+        prev_sat = int(prev.get("satisfied_count", 0) or 0)
+        if int(current_sat_count) > prev_sat:
+            return False
+        lbl_now = str(target_label or "").strip().lower()
+        lbl_prev = str(prev.get("target_label") or "").strip().lower()
+        if lbl_now and lbl_prev and lbl_now == lbl_prev:
+            return True
+        px, py = prev.get("x"), prev.get("y")
+        if resolved_x is not None and resolved_y is not None and px is not None and py is not None:
+            return abs(int(resolved_x) - int(px)) <= 12 and abs(int(resolved_y) - int(py)) <= 12
+        return False
 
     @staticmethod
     def _is_submit_action(
@@ -4354,6 +4386,70 @@ class UbuntuAutonomousAgent:
                             target_key = f"xy:{int(resolved_x) // 12},{int(resolved_y) // 12}"
                     element_type = self._resolve_element_type(mark_id, args, obs)
 
+                # Phase: repeat-after-success guard (Part 10.2)
+                if (
+                    act in POINTER_ACTIONS
+                    and resolved_pointer is not None
+                    and resolved_pointer.get("resolved")
+                    and not resolved_pointer.get("at_current")
+                    and not st.repeat_after_success_replanned
+                    and not self._detect_password_prompt(obs)
+                    and not self._is_cancelled(st)
+                ):
+                    pre_prog = self._goal_progress_check(clean_goal, obs, st.steps)
+                    pre_sat_count = int(pre_prog.get("satisfied_count", 0) or 0)
+                    if self._is_repeat_after_success(act, target_label, resolved_x, resolved_y, pre_sat_count, st):
+                        judge = self._judge_goal_completion(clean_goal, obs, st.steps, st)
+                        if isinstance(judge, dict) and judge.get("complete") is True:
+                            det_tag, det_reason = self._verify_done_post_condition(
+                                clean_goal,
+                                obs,
+                                st,
+                                {"action": "done", "summary": str(judge.get("reason") or clean_goal)},
+                                post_condition=eff_post_condition,
+                            )
+                            det_verified = bool(pre_prog.get("all_satisfied")) and (det_tag == "verified")
+                            j_reason = str(judge.get("reason") or det_reason or "Completion judge confirmed goal").strip()
+                            done_msg = (
+                                f"Goal reached at step {step_num}: {clean_goal}"
+                                if det_verified
+                                else f"Unverified completion: {j_reason}"
+                            )
+                            return self._finalize_completed_goal(
+                                jid=jid,
+                                clean_goal=clean_goal,
+                                step_num=step_num,
+                                st=st,
+                                done_summary=done_msg,
+                                is_verified=det_verified,
+                                verify_reason=j_reason,
+                                window_title=window_title,
+                                step_timing=self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms),
+                                eff_train_mode=eff_train_mode,
+                                eff_post_condition=eff_post_condition,
+                                save_skill_allowed=det_verified,
+                                goal_reached_auto=True,
+                                thought=f"Repeat-after-success judge at step {step_num}: {j_reason}",
+                                on_step_callback=on_step_callback,
+                            )
+                        st.repeat_after_success_replanned = True
+                        repeat_note = "this target was just clicked successfully; choose a different step"
+                        with st.cond:
+                            st.steering_queue.append(repeat_note)
+                        if repeat_note not in st.failure_lessons:
+                            st.failure_lessons.append(repeat_note)
+                        self._write_audit({
+                            "event": "repeat_after_success_blocked",
+                            "job_id": jid,
+                            "step": step_num,
+                            "action": act,
+                            "target_label": target_label,
+                            "resolved_x": resolved_x,
+                            "resolved_y": resolved_y,
+                        })
+                        current_obs = obs
+                        continue
+
                 # Phase: post-pointer failure guard (Milestone 7.5)
                 if (
                     st.last_pointer_outcome in ("no_change", "pointer_mismatch", "unresolved")
@@ -4836,6 +4932,17 @@ class UbuntuAutonomousAgent:
                     step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
 
                 goal_check_audit = self._format_goal_check_audit(post_progress)
+                if verification == "verified" and act in POINTER_ACTIONS and resolved_x is not None and resolved_y is not None:
+                    st.last_verified_pointer = {
+                        "x": int(resolved_x),
+                        "y": int(resolved_y),
+                        "target_label": str(target_label or "").strip().lower(),
+                        "satisfied_count": int(post_progress.get("satisfied_count", 0) or 0),
+                    }
+                    st.repeat_after_success_replanned = False
+                elif step_status == "success" and act not in POINTER_ACTIONS and act != "wait":
+                    st.last_verified_pointer = None
+                    st.repeat_after_success_replanned = False
                 combined_obs_err = step_observe_error or post_observe_err
                 safe_step_args = (
                     self._sanitize_audit_args(act, args)
