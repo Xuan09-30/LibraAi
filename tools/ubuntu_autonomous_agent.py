@@ -249,6 +249,8 @@ class UbuntuAutonomousAgent:
         wait_poll_sec: float = 0.05,
         step_delay_sec: float = 0.15,
         diff_change_threshold: Optional[float] = None,
+        submit_poll_timeout_sec: float = 2.0,
+        submit_poll_interval_sec: float = 0.5,
     ):
         self.gui = gui_control
         self.spatial = spatial
@@ -274,6 +276,8 @@ class UbuntuAutonomousAgent:
 
         self.wait_poll_sec = max(0.01, float(wait_poll_sec))
         self.step_delay_sec = max(0.0, float(step_delay_sec))
+        self.submit_poll_timeout_sec = max(0.0, float(submit_poll_timeout_sec))
+        self.submit_poll_interval_sec = max(0.05, float(submit_poll_interval_sec))
         if diff_change_threshold is not None:
             self.diff_change_threshold = max(0.0, float(diff_change_threshold))
         else:
@@ -512,6 +516,7 @@ class UbuntuAutonomousAgent:
         plan_failure_reason: str = "",
         plan_failure_detail: str = "",
         observe_error: str = "",
+        goal_check: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         entry: Dict[str, Any] = {
             "event": "step",
@@ -528,6 +533,17 @@ class UbuntuAutonomousAgent:
             "node_cursor": copy.deepcopy(node_cursor),
             "pointer_mismatch": bool(pointer_mismatch),
             "repair_attempted": repair_attempted,
+            "goal_check": (
+                copy.deepcopy(goal_check)
+                if isinstance(goal_check, dict)
+                else {
+                    "all_satisfied": False,
+                    "inconclusive": True,
+                    "satisfied_count": 0,
+                    "total": 0,
+                    "subgoals": [],
+                }
+            ),
             "timing": copy.deepcopy(timing) if isinstance(timing, dict) else {},
         }
         if plan_failure_reason:
@@ -1906,6 +1922,18 @@ class UbuntuAutonomousAgent:
             if not clause:
                 continue
 
+            # Ignore "go inside the [site] search box" focus steps (extract site if present)
+            m_box = re.match(
+                r"^(?:please\s+)?(?:go\s+inside|go\s+into|focus|select|click(?:\s+(?:inside|into|in|on))?)\s+(?:the\s+)?(?:([a-z0-9.-]+)\s+)?search\s*(?:box|bar|field|input)$",
+                clause,
+                re.IGNORECASE,
+            )
+            if m_box:
+                box_site = str(m_box.group(1) or "").strip().lower()
+                if box_site and (box_site in _KNOWNSITE_KEYWORDS or "." in box_site):
+                    _add_subgoal(f"nav:{box_site}", "navigate", box_site, f"Open/visit {box_site}")
+                continue
+
             m_open = re.match(
                 r"^(?:please\s+)?(?:open|launch|start)\s+(?:up\s+)?(?:the\s+)?(?:app\s+)?(.+)$",
                 clause,
@@ -1925,6 +1953,38 @@ class UbuntuAutonomousAgent:
                     aliases = list(_KNOWN_POST_CONDITION_APPS.get(low_tgt, (low_tgt,)))
                     tokens = [t for t in re.findall(r"[a-z0-9]{2,}", low_tgt) if t not in ("the", "app", "my")]
                     _add_subgoal(f"open:{low_tgt}", "open_app", low_tgt, f"Open {raw_tgt}", aliases=aliases, tokens=tokens)
+                continue
+
+            m_click = re.match(
+                r"^(?:please\s+)?click(?:\s+on)?\s+(?:the\s+)?['\"]?(.+?)['\"]?$",
+                clause,
+                re.IGNORECASE,
+            )
+            if m_click:
+                raw_tgt = m_click.group(1).strip().strip("'\"")
+                low_tgt = raw_tgt.lower()
+                if re.search(r"\b(?:web\s+browser|internet\s+browser|browser)\b", low_tgt):
+                    _add_subgoal("open:browser", "open_app", "browser", f"Open browser ({raw_tgt})", aliases=list(_BROWSER_WINDOW_ALIASES))
+                elif re.match(r"^(?:https?://)?(?:www\.)?[a-z0-9-]+\.[a-z]{2,}", low_tgt):
+                    dom = re.sub(r"^https?://(?:www\.)?", "", low_tgt).split("/")[0]
+                    _add_subgoal(f"nav:{dom}", "navigate", dom, f"Navigate to {dom}")
+                elif low_tgt in _KNOWNSITE_KEYWORDS:
+                    _add_subgoal(f"nav:{low_tgt}", "navigate", low_tgt, f"Click/open {raw_tgt}")
+                else:
+                    tokens = [t for t in re.findall(r"[a-z0-9]{2,}", low_tgt) if t not in ("the", "this", "that", "button", "link", "icon", "tab")]
+                    _add_subgoal(f"click:{low_tgt}", "click_target", low_tgt, f"Click {raw_tgt}", tokens=tokens)
+                continue
+
+            m_play = re.match(
+                r"^(?:please\s+)?play\s+(?:the\s+)?['\"]?(.+?)['\"]?$",
+                clause,
+                re.IGNORECASE,
+            )
+            if m_play:
+                raw_tgt = m_play.group(1).strip().strip("'\"")
+                low_tgt = raw_tgt.lower()
+                tokens = [t for t in re.findall(r"[a-z0-9]{2,}", low_tgt) if t not in ("the", "this", "video", "song", "track", "music")]
+                _add_subgoal(f"play:{low_tgt}", "play", low_tgt, f"Play {raw_tgt}", tokens=tokens)
                 continue
 
             m_nav = re.match(
@@ -2010,6 +2070,37 @@ class UbuntuAutonomousAgent:
         ocr_list = [str(x).strip() for x in (obs.get("ocr_text") or []) if str(x).strip()]
         ocr_blob = " ".join(ocr_list).lower()
 
+        hist_list = [h for h in (history or []) if isinstance(h, dict)]
+        has_any_action = any(
+            h.get("action") not in ("wait", "needs_help", "done", "observe", "replan")
+            and h.get("status") in ("success", None)
+            for h in hist_list
+        )
+        # Check whether typed text was actually submitted (Enter / Search click / navigate after typing)
+        last_type_idx = -1
+        last_submit_idx = -1
+        for idx_h, h in enumerate(hist_list):
+            h_act = str(h.get("action") or "").lower()
+            h_args = h.get("args") if isinstance(h.get("args"), dict) else {}
+            h_lbl = str(h.get("target_label") or h_args.get("target_label") or "").lower()
+            if h.get("status") == "error":
+                continue
+            if h_act in ("type_text", "paste_text"):
+                last_type_idx = idx_h
+            elif (
+                (h_act == "press_key" and str(h_args.get("key") or "").lower() in ("enter", "return", "kp_enter"))
+                or h_act == "open_url"
+                or (
+                    h_act in ("click", "click_mark", "double_click")
+                    and (
+                        last_type_idx >= 0
+                        or any(k in h_lbl for k in ("search", "go", "submit", "α"))
+                    )
+                )
+            ):
+                last_submit_idx = idx_h
+        unsubmitted_typing = last_type_idx >= 0 and last_submit_idx < last_type_idx
+
         satisfied_count = 0
         for sg in subgoals:
             kind = sg["kind"]
@@ -2041,12 +2132,22 @@ class UbuntuAutonomousAgent:
                     if tok not in ("for", "the", "and", "on", "in", "to", "a", "an")
                 ]
                 if q_tokens:
-                    sat = all(
-                        tok in url_blob or tok in win_blob or (non_desktop_win and tok in ocr_blob)
-                        for tok in q_tokens
+                    in_win_or_url = all(tok in url_blob or tok in win_blob for tok in q_tokens)
+                    url_results_hint = any(k in url_blob for k in ("search_query=", "q=", "/search", "/results"))
+                    in_ocr_submitted = non_desktop_win and (not unsubmitted_typing) and (
+                        all(tok in ocr_blob for tok in q_tokens) and (last_submit_idx >= 0 or url_results_hint)
                     )
+                    sat = in_win_or_url or in_ocr_submitted
                 else:
-                    sat = bool(target) and (target in url_blob or target in win_blob or (non_desktop_win and target in ocr_blob))
+                    sat = bool(target) and (target in url_blob or target in win_blob or (non_desktop_win and not unsubmitted_typing and last_submit_idx >= 0 and target in ocr_blob))
+            elif kind in ("click_target", "play"):
+                tokens = [str(t).lower() for t in (sg.get("tokens") or []) if str(t).strip()]
+                if tokens:
+                    in_win_or_url = all(tok in win_blob or tok in url_blob for tok in tokens)
+                    in_ocr_after_act = non_desktop_win and has_any_action and all(tok in ocr_blob for tok in tokens)
+                    sat = in_win_or_url or in_ocr_after_act
+                else:
+                    sat = bool(target) and (target in win_blob or target in url_blob or (non_desktop_win and has_any_action and target in ocr_blob))
             elif kind == "action_clause":
                 sat = False
 
@@ -2054,7 +2155,9 @@ class UbuntuAutonomousAgent:
             if sat:
                 satisfied_count += 1
 
-        verifiable_count = sum(1 for sg in subgoals if sg.get("kind") in ("open_app", "navigate", "search"))
+        verifiable_count = sum(
+            1 for sg in subgoals if sg.get("kind") in ("open_app", "navigate", "search", "click_target", "play")
+        )
         if verifiable_count == 0:
             return {
                 "subgoals": subgoals,
@@ -2076,6 +2179,117 @@ class UbuntuAutonomousAgent:
             "inconclusive": False,
             "summary": "; ".join(done_labels),
         }
+
+    @staticmethod
+    def _format_goal_check_audit(progress: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Serializes `_goal_progress_check` output cleanly for audit step records."""
+        if not isinstance(progress, dict):
+            return {"all_satisfied": False, "inconclusive": True, "satisfied_count": 0, "total": 0, "subgoals": []}
+        return {
+            "all_satisfied": bool(progress.get("all_satisfied", False)),
+            "inconclusive": bool(progress.get("inconclusive", True)),
+            "satisfied_count": int(progress.get("satisfied_count", 0) or 0),
+            "total": int(progress.get("total", 0) or 0),
+            "subgoals": [
+                {
+                    "id": sg.get("id", ""),
+                    "kind": sg.get("kind", ""),
+                    "label": sg.get("label", ""),
+                    "satisfied": bool(sg.get("satisfied", False)),
+                }
+                for sg in (progress.get("subgoals") or [])
+                if isinstance(sg, dict)
+            ],
+        }
+
+    @staticmethod
+    def _is_submit_action(
+        act: str,
+        args: Dict[str, Any],
+        target_label: str,
+        element_type: str,
+        history: List[Dict[str, Any]],
+    ) -> bool:
+        """Returns True for submit/navigation actions that may trigger async page load (click search/go, Enter, open_url, link/tab)."""
+        a = str(act or "").strip().lower()
+        if a == "open_url":
+            return True
+        if a == "press_key":
+            return str((args or {}).get("key") or "").strip().lower() in ("enter", "return", "kp_enter")
+        if a in ("click", "click_mark", "double_click"):
+            lbl = str(target_label or (args.get("target_label") if isinstance(args, dict) else "") or "").lower()
+            et = str(element_type or "").lower()
+            if et in ("link", "tab") or any(k in lbl for k in ("search", "go", "submit", "link", "tab", "watch", "play")):
+                return True
+            if history and str(history[-1].get("action") or "").lower() in ("type_text", "paste_text"):
+                return True
+        return False
+
+    def _poll_after_submit(
+        self,
+        *,
+        clean_goal: str,
+        st: _JobControlState,
+        after_obs: Dict[str, Any],
+        node_cursor: Optional[Dict[str, int]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], bool]:
+        """
+        Polls up to `submit_poll_timeout_sec` (default 2s, every 0.5s) after a submit-type action
+        until screen/window changes and re-evaluates `_goal_progress_check`.
+        """
+        progress = self._goal_progress_check(clean_goal, after_obs, st.steps)
+        if self.submit_poll_timeout_sec <= 0 or not self.gui or not hasattr(self.gui, "capture_screenshot"):
+            return after_obs, progress, False
+
+        deadline = time.monotonic() + self.submit_poll_timeout_sec
+        poll_interval = max(0.02, self.submit_poll_interval_sec)
+        cap_kw = _filter_kwargs_for_callable(self.gui.capture_screenshot, {"include_cursor": True})
+        cur_obs = after_obs
+        updated = False
+
+        while time.monotonic() < deadline and not self._is_cancelled(st):
+            wait_for = min(poll_interval, max(0.005, deadline - time.monotonic()))
+            if st.cancel_event.wait(timeout=wait_for):
+                break
+            try:
+                polled_img = self.gui.capture_screenshot(**cap_kw)
+            except Exception:
+                break
+            if polled_img is None:
+                continue
+            polled_win = ""
+            if hasattr(self.gui, "get_active_window_title"):
+                try:
+                    polled_win = self.sanitize_screen_text(self.gui.get_active_window_title() or "")
+                except Exception:
+                    polled_win = ""
+            win_changed = bool(polled_win and polled_win != cur_obs.get("active_window"))
+            img_changed = False
+            if cur_obs.get("screenshot") is not None:
+                try:
+                    mask_boxes = self._build_cursor_mask_boxes(cur_obs, cur_obs, node_cursor)
+                    diff_kw: Dict[str, Any] = {"change_ratio_threshold": self.diff_change_threshold}
+                    if mask_boxes:
+                        diff_kw["mask_boxes"] = mask_boxes
+                    diff = compute_screen_diff(
+                        cur_obs.get("screenshot"),
+                        polled_img,
+                        **_filter_kwargs_for_callable(compute_screen_diff, diff_kw),
+                    )
+                    img_changed = bool(diff.get("changed"))
+                except Exception:
+                    img_changed = False
+            else:
+                img_changed = True
+
+            if win_changed or img_changed:
+                cur_obs = self._observe(screenshot=polled_img, skip_capture=True)
+                updated = True
+                progress = self._goal_progress_check(clean_goal, cur_obs, st.steps)
+                if progress.get("all_satisfied") or self._detect_password_prompt(cur_obs):
+                    break
+
+        return cur_obs, progress, updated
 
     def _judge_goal_completion(
         self,
@@ -4580,6 +4794,48 @@ class UbuntuAutonomousAgent:
 
                 step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                 post_observe_err = str(after_obs.get("observe_error") or "").strip() if isinstance(after_obs, dict) else ""
+
+                # Pre-compute post_progress + wait up to submit_poll_timeout_sec if submit-type action needs load time (Part 10.1)
+                post_progress = self._goal_progress_check(clean_goal, after_obs, st.steps)
+                if (
+                    ok
+                    and not post_observe_err
+                    and not self._is_cancelled(st)
+                    and not post_progress.get("all_satisfied")
+                    and not post_progress.get("inconclusive")
+                    and not self._detect_password_prompt(after_obs)
+                    and self._is_submit_action(act, args, target_label, element_type, st.steps)
+                ):
+                    with _timed_phase(timings, "settle"):
+                        after_obs, post_progress, poll_changed = self._poll_after_submit(
+                            clean_goal=clean_goal,
+                            st=st,
+                            after_obs=after_obs,
+                            node_cursor=node_cursor,
+                        )
+                    if poll_changed:
+                        post_observe_err = str(after_obs.get("observe_error") or "").strip() if isinstance(after_obs, dict) else ""
+                        win_changed = bool(
+                            after_obs.get("active_window")
+                            and after_obs.get("active_window") != obs.get("active_window")
+                        )
+                        ocr_changed = bool(
+                            after_obs.get("ocr_text")
+                            and after_obs.get("ocr_text") != obs.get("ocr_text")
+                        )
+                        if win_changed or ocr_changed or post_progress.get("all_satisfied"):
+                            screen_changed = True
+                            if verification == "no_change":
+                                verification = "verified"
+                                step_status = "success"
+                                retry_reason = ""
+                                reflection = ""
+                                if act in POINTER_ACTIONS:
+                                    st.last_pointer_outcome = ""
+                                consecutive_no_change = 0
+                    step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
+
+                goal_check_audit = self._format_goal_check_audit(post_progress)
                 combined_obs_err = step_observe_error or post_observe_err
                 safe_step_args = (
                     self._sanitize_audit_args(act, args)
@@ -4623,6 +4879,7 @@ class UbuntuAutonomousAgent:
                     "retry_reason": retry_reason,
                     "reflection": reflection,
                     "repair_attempted": repair_attempted,
+                    "goal_check": copy.deepcopy(goal_check_audit),
                     "train_mode": eff_train_mode,
                     "max_steps": st.max_steps,
                     "timing": copy.deepcopy(step_timing),
@@ -4648,6 +4905,7 @@ class UbuntuAutonomousAgent:
                     plan_failure_reason=plan_failure_reason,
                     plan_failure_detail=plan_failure_detail,
                     observe_error=combined_obs_err,
+                    goal_check=goal_check_audit,
                 ))
 
                 if on_step_callback:
@@ -4681,7 +4939,7 @@ class UbuntuAutonomousAgent:
                         break
                     current_obs = None
 
-                # Phase: post-step goal completion check (Part 9.1)
+                # Phase: post-step goal completion check (Part 9.1 + 10.1)
                 if (
                     ok
                     and not post_observe_err
