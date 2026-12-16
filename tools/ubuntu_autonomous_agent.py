@@ -171,6 +171,11 @@ _KNOWNSITE_KEYWORDS = frozenset({
     "reddit", "wikipedia", "amazon", "twitter", "x.com", "netflix",
 })
 _BROWSER_WINDOW_ALIASES = ("chrome", "chromium", "google-chrome", "firefox")
+_CHROME_PANEL_LABELS = frozenset({
+    "applications", "places", "desktop", "trash", "file system", "home",
+    "minimize", "maximize", "close", "window menu", "workspace", "clock",
+    "panel", "show applications", "activities", "desktop menu",
+})
 
 
 @dataclass
@@ -514,6 +519,8 @@ class UbuntuAutonomousAgent:
         node_cursor: Optional[Dict[str, int]] = None,
         pointer_mismatch: bool = False,
         repair_attempted: bool = False,
+        repair_target: Optional[Any] = None,
+        repair_reason: str = "",
         timing: Optional[Dict[str, Any]] = None,
         plan_failure_reason: str = "",
         plan_failure_detail: str = "",
@@ -548,6 +555,10 @@ class UbuntuAutonomousAgent:
             ),
             "timing": copy.deepcopy(timing) if isinstance(timing, dict) else {},
         }
+        if repair_attempted or repair_reason or repair_target is not None:
+            entry["repair_target"] = copy.deepcopy(repair_target)
+            if repair_reason:
+                entry["repair_reason"] = str(repair_reason)
         if plan_failure_reason:
             entry["plan_failure_reason"] = str(plan_failure_reason)
         if plan_failure_detail:
@@ -1726,6 +1737,43 @@ class UbuntuAutonomousAgent:
 
         return "unverified", "Insufficient screen or window evidence to verify completion"
 
+    @classmethod
+    def _is_panel_or_chrome_mark(
+        cls,
+        cand: Dict[str, Any],
+        goal: str,
+        *,
+        screen_h: int = 720,
+    ) -> bool:
+        """
+        Returns True if `cand` belongs to desktop/panel/taskbar/window chrome
+        (e.g., top panel y < 40, dock, Applications menu, Close/Minimize)
+        unless the goal explicitly mentions that label.
+        """
+        if not isinstance(cand, dict):
+            return False
+        name = str(cand.get("name") or "").strip().lower()
+        mtype = str(cand.get("type") or "").strip().lower()
+        goal_low = str(goal or "").strip().lower()
+
+        if name and len(name) >= 3 and re.search(rf"\b{re.escape(name)}\b", goal_low):
+            return False
+        if mtype in ("dock", "panel", "titlebar", "desktop_icon"):
+            return True
+        if name in _CHROME_PANEL_LABELS or any(
+            name == lbl or name.startswith(f"{lbl} ") or name.endswith(f" {lbl}")
+            for lbl in _CHROME_PANEL_LABELS
+        ):
+            return True
+
+        _cx, cy = cls._extract_entry_center(cand)
+        if cy is not None:
+            if cy < 40:
+                return True
+            if screen_h and screen_h >= 200 and cy > (screen_h - 44):
+                return True
+        return False
+
     def _maybe_repair_repeated_failure(
         self,
         plan: Dict[str, Any],
@@ -1734,7 +1782,9 @@ class UbuntuAutonomousAgent:
     ) -> Tuple[Dict[str, Any], bool]:
         """
         Detects when the planner repeats an identical action+target on an unchanged
-        screen that already produced `no_change` or `error`, and substitutes a safe repair step.
+        screen that already produced `no_change` or `error`, excludes top-panel/chrome/menu
+        decoys, picks the nearest similar alternative mark if available, or blacklists the
+        target and returns a `"replan"` step.
         """
         act = str(plan.get("action") or "").strip().lower()
         args = dict(plan.get("args") or {}) if isinstance(plan.get("args"), dict) else {}
@@ -1764,7 +1814,7 @@ class UbuntuAutonomousAgent:
                     repaired[meta_k] = plan[meta_k]
             return repaired
 
-        # 1. If a foreign modal/popup took window focus vs previous verified step, try dismissing with Ctrl+W/Esc
+        # 1. If a foreign modal/popup took window focus vs previous verified step, try dismissing with Ctrl+W
         prev_wins = [h.get("active_window") for h in st.steps if h.get("status") == "success" and h.get("active_window")]
         cur_win = str(obs.get("active_window") or "").strip()
         if prev_wins and cur_win and cur_win != prev_wins[-1] and any(k in cur_win.lower() for k in ("popup", "untitled", "ad", "sign in", "consent")):
@@ -1773,74 +1823,123 @@ class UbuntuAutonomousAgent:
                     "thought": f"Closing unexpected popup window '{cur_win}' after repeated failure.",
                     "action": "hotkey",
                     "args": {"keys": ["ctrl", "w"]},
+                    "repair_target": {"window": cur_win},
+                    "repair_reason": "dismiss_foreign_popup",
                 }),
                 True,
             )
 
-        # 2. Try an alternate unused SoM mark with similar semantic label or role
+        # Original coordinates (used for proximity ranking)
+        orig_x: Optional[int] = None
+        orig_y: Optional[int] = None
+        if mark_id is not None and mark_id in marks and isinstance(marks[mark_id], dict):
+            orig_x, orig_y = self._extract_entry_center(marks[mark_id])
+        elif args.get("x") is not None and args.get("y") is not None:
+            orig_x = self._parse_coord(args.get("x"))
+            orig_y = self._parse_coord(args.get("y"))
+
+        native_sz = obs.get("native_size") if isinstance(obs.get("native_size"), (list, tuple)) and len(obs.get("native_size")) == 2 else (1280, 720)
+        screen_h = int(native_sz[1] or 720) if isinstance(native_sz[1], (int, float)) else 720
+
+        # 2. Choose nearest non-panel/non-chrome alternative mark by distance + label similarity
         if marks:
             tried_marks = {
                 fa.get("target_key")
                 for fa in st.failed_attempts
                 if fa.get("screen_dhash") == dhash
             }
-            orig_type = str(marks.get(mark_id, {}).get("type") or "") if mark_id is not None else ""
+            orig_type = str(marks.get(mark_id, {}).get("type") or "") if (mark_id is not None and mark_id in marks) else ""
             orig_tokens = {w for w in re.findall(r"[a-z0-9]{2,}", target_label.lower())}
-            best_alt: Optional[Tuple[int, int, Dict[str, Any]]] = None
+            best_alt: Optional[Tuple[float, int, Dict[str, Any], int, float]] = None
             for cand_id, cand in marks.items():
+                if not isinstance(cand, dict):
+                    continue
+                if mark_id is not None and int(cand_id) == int(mark_id):
+                    continue
                 if f"mark:{cand_id}" in tried_marks:
+                    continue
+                if self._is_panel_or_chrome_mark(cand, st.goal, screen_h=screen_h):
                     continue
                 c_name = str(cand.get("name") or "").lower()
                 c_tokens = {w for w in re.findall(r"[a-z0-9]{2,}", c_name)}
-                score = len(orig_tokens & c_tokens) * 3
+                shared = len(orig_tokens & c_tokens)
+                cx_c, cy_c = self._extract_entry_center(cand)
+                if orig_x is not None and orig_y is not None and cx_c is not None and cy_c is not None:
+                    dist = math.hypot(float(cx_c - orig_x), float(cy_c - orig_y))
+                else:
+                    dist = 9999.0
+                if shared == 0 and dist > 220.0:
+                    continue
+                score = (shared * 100.0) - (dist * 0.25)
                 if orig_type and cand.get("type") == orig_type:
-                    score += 1
-                if score > 0 and (best_alt is None or score > best_alt[0]):
-                    best_alt = (score, int(cand_id), cand)
+                    score += 20.0
+                if best_alt is None or score > best_alt[0]:
+                    best_alt = (score, int(cand_id), cand, shared, dist)
             if best_alt is not None:
-                _, alt_id, alt_data = best_alt
+                _, alt_id, alt_data, alt_shared, alt_dist = best_alt
+                ax, ay = self._extract_entry_center(alt_data)
                 return (
                     _with_plan_meta({
-                        "thought": f"Retrying alternate SoM element [{alt_id}] '{alt_data.get('name', '')}' after '{target_label}' had no screen change.",
+                        "thought": f"Retrying nearby/similar SoM element [{alt_id}] '{alt_data.get('name', '')}' after '{target_label}' had no change.",
                         "action": "click_mark",
                         "args": {"mark_id": alt_id},
+                        "repair_target": {
+                            "mark_id": alt_id,
+                            "label": str(alt_data.get("name") or ""),
+                            "x": ax,
+                            "y": ay,
+                        },
+                        "repair_reason": f"nearest_similar_mark(shared={alt_shared}, dist={alt_dist:.0f}px)",
                     }),
                     True,
                 )
 
-        # 3. Slight coordinate offset retry if we know coordinates
-        cx: Optional[int] = None
-        cy: Optional[int] = None
-        if mark_id is not None and mark_id in marks and isinstance(marks[mark_id], dict):
-            cx, cy = self._extract_entry_center(marks[mark_id])
-        elif args.get("x") is not None and args.get("y") is not None:
-            cx = self._parse_coord(args.get("x"))
-            cy = self._parse_coord(args.get("y"))
-
-        if cx is not None and cy is not None:
-            offset_key = f"xy:{(cx + 18) // 12},{(cy + 8) // 12}"
+        # 3. For raw coordinate clicks when no SoM marks exist, try one slight coordinate offset
+        if not marks and mark_id is None and orig_x is not None and orig_y is not None:
+            offset_key = f"xy:{(orig_x + 18) // 12},{(orig_y + 8) // 12}"
             if not any(fa.get("screen_dhash") == dhash and fa.get("target_key") == offset_key for fa in st.failed_attempts):
                 return (
                     _with_plan_meta({
-                        "thought": f"Trying slight cursor offset ({cx + 18}, {cy + 8}) after no change at ({cx}, {cy}).",
+                        "thought": f"Trying slight cursor offset ({orig_x + 18}, {orig_y + 8}) after no change at ({orig_x}, {orig_y}).",
                         "action": "click",
                         "args": {
-                            "x": cx + 18,
-                            "y": cy + 8,
+                            "x": orig_x + 18,
+                            "y": orig_y + 8,
                             "coord_space": "native",
                             "move_duration": 0.25,
                             "hover_delay": 0.1,
                         },
+                        "repair_target": {"x": orig_x + 18, "y": orig_y + 8},
+                        "repair_reason": "slight_coordinate_offset",
                     }),
                     True,
                 )
 
-        # 4. Last automatic repair: scroll to reveal elements cleanly
+        # 4. No safe alternative mark: blacklist this target on this screen state and re-plan cleanly
+        blacklist_entry = {
+            "screen_dhash": dhash,
+            "action": act,
+            "target_key": target_key,
+            "target_label": target_label,
+            "reason": "repair_blacklisted",
+        }
+        if not any(
+            fa.get("screen_dhash") == dhash and fa.get("target_key") == target_key and fa.get("reason") == "repair_blacklisted"
+            for fa in st.failed_attempts
+        ):
+            st.failed_attempts.append(blacklist_entry)
+        bl_note = f"failed target '{target_label or target_key}' blacklisted on this screen; choose a different element or strategy"
+        with st.cond:
+            st.steering_queue.append(bl_note)
+        if bl_note not in st.failure_lessons:
+            st.failure_lessons.append(bl_note)
         return (
             _with_plan_meta({
-                "thought": "Scrolling slightly to bring interactive UI targets into view after repeated misses.",
-                "action": "scroll",
-                "args": {"clicks": -3},
+                "thought": f"Blacklisting repeated failing target '{target_label or target_key}' and re-planning.",
+                "action": "replan",
+                "args": {},
+                "repair_target": None,
+                "repair_reason": "blacklisted_no_safe_alternative",
             }),
             True,
         )
@@ -3939,6 +4038,8 @@ class UbuntuAutonomousAgent:
                 args = dict(raw_args)
                 thought = str(plan.get("thought") or "").strip()
                 tag = plan.get("tag")
+                repair_target = plan.get("repair_target")
+                repair_reason = str(plan.get("repair_reason") or "").strip()
                 plan_failure_reason = str(plan.get("plan_failure_reason") or "").strip()
                 plan_failure_detail = str(plan.get("plan_failure_detail") or "").strip()
                 step_observe_error = str(obs.get("observe_error") or "").strip() if isinstance(obs, dict) else ""
@@ -3951,6 +4052,66 @@ class UbuntuAutonomousAgent:
                 resolved_y: Optional[int] = None
                 node_cursor: Optional[Dict[str, int]] = None
                 pointer_mismatch = False
+
+                if act == "replan":
+                    step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
+                    replan_gc = self._format_goal_check_audit(self._goal_progress_check(clean_goal, obs, st.steps))
+                    step_rec = {
+                        "step": step_num,
+                        "action": "replan",
+                        "args": {},
+                        "thought": thought,
+                        "tier": "green",
+                        "risk_tier": "green",
+                        "status": "replanned",
+                        "result": {"status": "replanned", "reason": repair_reason or "blacklisted_no_safe_alternative"},
+                        "mark_id": None,
+                        "target_label": target_label,
+                        "element_type": element_type,
+                        "window_title": window_title,
+                        "coord_source": "",
+                        "resolved_x": None,
+                        "resolved_y": None,
+                        "node_cursor": None,
+                        "pointer_mismatch": False,
+                        "verification": "skipped",
+                        "screen_changed": False,
+                        "dhash_distance": 0,
+                        "change_ratio": 0.0,
+                        "retry_reason": repair_reason or "blacklisted_no_safe_alternative",
+                        "reflection": thought,
+                        "repair_attempted": True,
+                        "repair_target": None,
+                        "repair_reason": repair_reason or "blacklisted_no_safe_alternative",
+                        "goal_check": copy.deepcopy(replan_gc),
+                        "train_mode": eff_train_mode,
+                        "max_steps": st.max_steps,
+                        "timing": copy.deepcopy(step_timing),
+                        "timestamp": _utc_now_iso(),
+                    }
+                    st.steps.append(step_rec)
+                    self._write_audit(self._build_step_audit_entry(
+                        job_id=jid,
+                        step=step_num,
+                        action="replan",
+                        args={},
+                        risk_tier="green",
+                        status="replanned",
+                        verification="skipped",
+                        repair_attempted=True,
+                        repair_target=None,
+                        repair_reason=repair_reason or "blacklisted_no_safe_alternative",
+                        timing=step_timing,
+                        goal_check=replan_gc,
+                    ))
+                    self._sync_task_client(st)
+                    if on_step_callback:
+                        try:
+                            on_step_callback(jid, copy.deepcopy(step_rec))
+                        except Exception:
+                            pass
+                    current_obs = obs
+                    continue
 
                 if act not in ALLOWED_AUTONOMOUS_ACTIONS:
                     st.consecutive_post_pointer_blocks = 0
@@ -4986,6 +5147,8 @@ class UbuntuAutonomousAgent:
                     "retry_reason": retry_reason,
                     "reflection": reflection,
                     "repair_attempted": repair_attempted,
+                    "repair_target": copy.deepcopy(repair_target),
+                    "repair_reason": repair_reason,
                     "goal_check": copy.deepcopy(goal_check_audit),
                     "train_mode": eff_train_mode,
                     "max_steps": st.max_steps,
@@ -5008,6 +5171,8 @@ class UbuntuAutonomousAgent:
                     node_cursor=node_cursor,
                     pointer_mismatch=bool(pointer_mismatch),
                     repair_attempted=repair_attempted,
+                    repair_target=repair_target,
+                    repair_reason=repair_reason,
                     timing=step_timing,
                     plan_failure_reason=plan_failure_reason,
                     plan_failure_detail=plan_failure_detail,
