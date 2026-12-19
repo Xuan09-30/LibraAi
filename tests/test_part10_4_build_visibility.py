@@ -22,10 +22,16 @@ from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
 
 
 def test_version_helpers_include_branch_and_commit():
+    import subprocess
     tag = get_git_build_tag()
     assert "@" in tag
     branch, sha = tag.rsplit("@", 1)
-    assert "fix/ubuntu-executor-vlm-pipeline" in branch
+    expected_branch = subprocess.check_output(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        text=True,
+    ).strip()
+    assert branch == expected_branch
     assert len(sha) >= 7
 
     build_str = get_client_build_string()
