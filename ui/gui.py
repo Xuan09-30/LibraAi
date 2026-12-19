@@ -173,7 +173,7 @@ try:
 except ImportError:
     QWebEngineView = QWidget
 
-from core.audio_capture import AudioDucker, get_dynamic_chime_pcm
+from core.audio_capture import AudioDucker, WASAPIAudioCapture, get_dynamic_chime_pcm
 from core.code_reloader import CodeReloader
 from core.dictation import get_dictation_controller
 from core.memory import SemanticMemory
@@ -554,12 +554,17 @@ class VoiceAssistantWorker(QThread):
         except Exception as web_err:
             print(f"[Web Agent Startup Warning]: {web_err}")
 
-        # Optional Voice Subsystem #4: Silero VAD
+        # Optional Voice Subsystem #4: Silero VAD + Phase 2 Speech Barge-In
         vad_detector = None
+        barge_in_ctrl = None
+        self._pending_barge_in_audio = None
+        self._awaiting_barge_in_outcome = False
         try:
-            from core.vad import SileroVADDetector
-            vad_detector = SileroVADDetector(sample_rate=16000, silence_cutoff_sec=0.8)
-            self.telemetry_update.emit("VAD_DETECTOR", "SILERO ONNX [0.8s]")
+            from core.vad import BargeInController, SileroVADDetector
+            vad_detector = SileroVADDetector(sample_rate=16000)
+            aec_filter = WASAPIAudioCapture(sample_rate=16000, chunk_size=512, dry_run=True)
+            barge_in_ctrl = BargeInController(vad_model=vad_detector.model, aec=aec_filter)
+            self.telemetry_update.emit("VAD_DETECTOR", f"SILERO CPU [{vad_detector.silence_cutoff_sec:.1f}s CUTOFF]")
         except Exception as vad_err:
             print(f"[Worker Init Warning] VAD offline (Text Mode): {vad_err}")
             self.telemetry_update.emit("VAD_DETECTOR", "OFFLINE [TEXT MODE]")
@@ -708,10 +713,14 @@ class VoiceAssistantWorker(QThread):
                             break
 
                         chunk_size = 1200 * 2
+                        tts_sr = getattr(tts, "sample_rate", 24000)
                         for i in range(0, len(chunk), chunk_size):
                             if self.interrupted.is_set():
                                 break
-                            out_stream.write(chunk[i : i + chunk_size])
+                            sub_chunk = chunk[i : i + chunk_size]
+                            if not _in_gaming_now and barge_in_ctrl is not None:
+                                barge_in_ctrl.feed_tts_reference(sub_chunk, source_rate=tts_sr, in_game=False)
+                            out_stream.write(sub_chunk)
 
                     out_stream.stop_stream()
                     out_stream.close()
@@ -754,14 +763,19 @@ class VoiceAssistantWorker(QThread):
                 except Exception:
                     pass
             ww_booster.reset()
+            if barge_in_ctrl is not None:
+                barge_in_ctrl.reset_utterance()
 
             playback_start_time = time.time()
+            triggered_by_free_speech = False
             while not playback_finished.is_set() and not self.interrupted.is_set():
                 if not self.text_input_queue.empty():
                     trigger_barge_in()
                     break
 
-                if time.time() - playback_start_time < 0.6:
+                elapsed_pb = time.time() - playback_start_time
+                grace_sec = barge_in_ctrl.grace_sec if barge_in_ctrl is not None else 0.6
+                if elapsed_pb < grace_sec:
                     try:
                         if self.input_stream and self.input_stream.get_read_available() >= 512:
                             self.input_stream.read(self.input_stream.get_read_available(), exception_on_overflow=False)
@@ -773,6 +787,28 @@ class VoiceAssistantWorker(QThread):
                 try:
                     if self.input_stream and oww_model is not None and np is not None and self.input_stream.get_read_available() >= 512:
                         chunk_barge = self.input_stream.read(512, exception_on_overflow=False)
+                        _in_game_barge = bool(
+                            getattr(self, "is_game_active", False)
+                            or (
+                                hasattr(llm, "vram_governor")
+                                and llm.vram_governor
+                                and llm.vram_governor.is_gaming_lite_mode()
+                            )
+                        )
+                        if not _in_game_barge and barge_in_ctrl is not None and barge_in_ctrl.is_active(in_game=False):
+                            speech_barge, captured_audio = barge_in_ctrl.process_chunk(
+                                chunk_barge,
+                                elapsed_playback_sec=elapsed_pb,
+                                in_game=False,
+                            )
+                            if speech_barge:
+                                print("\n[Speech Barge-In]: Sustained user speech detected during TTS! Cutting speech and listening.")
+                                self._pending_barge_in_audio = captured_audio
+                                self._awaiting_barge_in_outcome = True
+                                triggered_by_free_speech = True
+                                trigger_barge_in()
+                                break
+
                         audio_np = np.frombuffer(chunk_barge, dtype=np.int16).astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(audio_np ** 2)))
                         if rms < 0.025:
@@ -800,12 +836,13 @@ class VoiceAssistantWorker(QThread):
             consumer_thread.join(timeout=0.5)
             self.visualizer_state.emit(False)
 
-            try:
-                if self.input_stream:
-                    while self.input_stream.get_read_available() > 0:
-                        self.input_stream.read(self.input_stream.get_read_available(), exception_on_overflow=False)
-            except Exception:
-                pass
+            if not triggered_by_free_speech:
+                try:
+                    if self.input_stream:
+                        while self.input_stream.get_read_available() > 0:
+                            self.input_stream.read(self.input_stream.get_read_available(), exception_on_overflow=False)
+                except Exception:
+                    pass
             try:
                 if hasattr(self, "audio_ducker"):
                     self.audio_ducker.restore_background_audio()
@@ -1077,15 +1114,20 @@ class VoiceAssistantWorker(QThread):
                             continue
                         self.status_changed.emit("Listening...")
                         vad_detector.reset()
-                        preroll_audio = ww_booster.get_preroll_audio()
-                        if len(preroll_audio) > 0:
-                            vad_detector.audio_buffer.append(preroll_audio)
+                        if self._pending_barge_in_audio is not None:
+                            vad_detector.seed_audio(self._pending_barge_in_audio, mark_spoken=True)
+                            self._pending_barge_in_audio = None
                             ww_booster.clear_preroll()
+                        else:
+                            preroll_audio = ww_booster.get_preroll_audio()
+                            if len(preroll_audio) > 0:
+                                vad_detector.seed_audio(preroll_audio, mark_spoken=False)
+                                ww_booster.clear_preroll()
 
                         followup_wait_timeout = 10.0 if in_followup_mode else 15.0
                         max_recording_time = 25.0
                         listen_start_time = time.time()
-                        speech_start_time = None
+                        speech_start_time = listen_start_time if vad_detector.has_spoken else None
                         full_audio = None
 
                         while self.running:
@@ -1156,6 +1198,15 @@ class VoiceAssistantWorker(QThread):
 
                         if user_text is None:
                             if full_audio is None or len(full_audio) < 16000 * 0.3:
+                                if self._awaiting_barge_in_outcome and barge_in_ctrl is not None:
+                                    self._awaiting_barge_in_outcome = False
+                                    notice = barge_in_ctrl.record_barge_in_outcome("")
+                                    if notice:
+                                        print(f"[Barge-In Safeguard]: {notice}")
+                                        self.telemetry_update.emit("VAD_DETECTOR", f"SILERO CPU [{vad_detector.silence_cutoff_sec:.1f}s | BARGE-IN OFF]")
+                                        self.log_received.emit("SYSTEM", notice)
+                                        self.log_received.emit("LIBRA", notice)
+                                        speak_interruptible(notice)
                                 in_followup_mode = False
                                 self.status_changed.emit("Ready")
                                 continue
@@ -1172,6 +1223,17 @@ class VoiceAssistantWorker(QThread):
                                 self.log_received.emit("ERROR", f"Speech-to-Text Transcription Error: {stt_err}")
                                 user_text = None
                                 stt_meta = None
+
+                if self._awaiting_barge_in_outcome and barge_in_ctrl is not None:
+                    self._awaiting_barge_in_outcome = False
+                    outcome_text = "" if (isinstance(stt_meta, dict) and stt_meta.get("rejected")) else (user_text or "")
+                    notice = barge_in_ctrl.record_barge_in_outcome(outcome_text)
+                    if notice:
+                        print(f"[Barge-In Safeguard]: {notice}")
+                        self.telemetry_update.emit("VAD_DETECTOR", f"SILERO CPU [{vad_detector.silence_cutoff_sec:.1f}s | BARGE-IN OFF]")
+                        self.log_received.emit("SYSTEM", notice)
+                        self.log_received.emit("LIBRA", notice)
+                        speak_interruptible(notice)
 
                 if not user_text or not user_text.strip() or (input_source == "voice" and isinstance(stt_meta, dict) and stt_meta.get("rejected")):
                     ww_booster.clear_followup_window()
@@ -1345,9 +1407,14 @@ class VoiceAssistantWorker(QThread):
                 ww_booster.set_game_mode(is_game_active)
 
                 if is_game_active or input_source == "text":
+                    if is_game_active:
+                        self._pending_barge_in_audio = None
+                        self._awaiting_barge_in_outcome = False
                     in_followup_mode = False
                     ww_booster.reset()
                     followup_turn_count = 0
+                elif self._pending_barge_in_audio is not None:
+                    in_followup_mode = True
                 else:
                     u_text_low = (user_text or "").lower().strip()
                     v_msg_low = (voice_msg or "").lower().strip()
