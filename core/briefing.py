@@ -1162,6 +1162,7 @@ class BriefingAndWorkspaces:
             )
             user_msg = f"Telemetry Data:\n{json.dumps(telemetry, indent=2)}"
 
+            from core.model_manager import get_model_num_ctx
             resp = requests.post(
                 f"{ollama_host}/api/chat",
                 json={
@@ -1173,7 +1174,11 @@ class BriefingAndWorkspaces:
                     "stream": False,
                     "think": False,
                     "keep_alive": keep_alive,
-                    "options": {"temperature": 0.3, "num_predict": 220},
+                    "options": {
+                        "temperature": 0.3,
+                        "num_predict": 220,
+                        "num_ctx": get_model_num_ctx(model_name),
+                    },
                 },
                 timeout=8.0,
             )

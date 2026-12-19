@@ -203,16 +203,24 @@ def test_f20_single_use_pre_approval_grant_and_red_never_preapproved(tmp_path):
 
     # Red-tier shell_exec MUST ALWAYS trigger approval even if pre_approval_grant is provided!
     red_approvals: List[Dict[str, Any]] = []
+    agent_red = UbuntuAutonomousAgent(
+        gui_control=gui,
+        planner_fn=lambda ctx: {"action": "shell_exec", "args": {"command": "ls -la"}},
+        use_llm_planner=False,
+        audit_log_path=str(tmp_path / "audit2.jsonl"),
+        step_delay_sec=0.0,
+        wait_poll_sec=0.01,
+    )
 
     def _reject_and_cancel(req):
         red_approvals.append(req)
         def _act():
-            agent.approve(req["job_id"], req["approval_id"], False)
+            agent_red.approve(req["job_id"], req["approval_id"], False)
             time.sleep(0.03)
-            agent.cancel(req["job_id"])
+            agent_red.cancel(req["job_id"])
         threading.Thread(target=_act, daemon=True).start()
 
-    res_red = agent.run_goal(
+    res_red = agent_red.run_goal(
         "job_red_1",
         "run shell command ls -la",
         pre_approval_grant={"app": "shell", "text": "ls -la"},

@@ -39,7 +39,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from core.config_manager import load_section, save_local_config_section
-from core.version import LIBRA_VERSION, get_full_version_string
+from core.version import LIBRA_VERSION, get_client_build_string, get_full_version_string
 from ui.tokens import FONT_DISPLAY, STATUS_THEMES, get_palette, get_shared_qss
 
 log_dir = os.path.join(PROJECT_ROOT, "logs")
@@ -1684,7 +1684,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         brand_text.setSpacing(0)
         wordmark = QLabel("Libra")
         wordmark.setStyleSheet(f"font-family: {FONT_DISPLAY}; font-size: 19px; font-weight: 600;")
-        sub_mark = QLabel(f"Workstation · v{LIBRA_VERSION}")
+        sub_mark = QLabel(f"Workstation · {get_client_build_string()}")
         sub_mark.setProperty("role", "muted")
         brand_text.addWidget(wordmark)
         brand_text.addWidget(sub_mark)
@@ -2280,6 +2280,11 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                     self.remote_controller.task_client,
                     runner=self.remote_controller.get_autonomous_runner(),
                     submit_callback=self.remote_controller.submit_autonomous_task,
+                )
+            except ImportError as exc:
+                print(
+                    f"[Desktop Ubuntu Glue Warning] Half-loaded module during hot-reload ({exc}); "
+                    "restart Libra Desktop after branch changes."
                 )
             except Exception as exc:
                 print(f"[Desktop Ubuntu Glue Warning]: {exc}")

@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import inspect
+import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
@@ -25,6 +26,8 @@ from core.remote_task_client import ExecutionTarget, JobStatus, OffloadJobRecord
 from tools.remote_gui_control import (
     RemoteGUIControlAgent,
     build_novnc_url,
+    check_node_routes,
+    format_outdated_executor_message,
     get_remote_executor_status_copy,
     is_remote_token_configured,
     load_remote_executor_config,
@@ -33,8 +36,90 @@ from tools.remote_gui_control import (
 from tools.ubuntu_skill_memory import UbuntuSkillMemory
 
 
+logger = logging.getLogger(__name__)
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+_POINTER_FEED_ACTIONS = frozenset({
+    "click",
+    "double_click",
+    "right_click",
+    "hover",
+    "move",
+    "drag",
+    "click_mark",
+})
+
+
+def format_step_feed_detail(step_rec: Dict[str, Any]) -> str:
+    """Formats a step record for the Ubuntu Live activity feed with grounded pointer coordinates."""
+    if not isinstance(step_rec, dict):
+        return ""
+    act = str(step_rec.get("action") or "step").strip().lower()
+    if act not in _POINTER_FEED_ACTIONS:
+        obs_err = str(step_rec.get("observe_error") or "").strip()
+        if obs_err and act == "observe":
+            return f"observe failed: {obs_err}"
+        reason = str(step_rec.get("plan_failure_reason") or "").strip()
+        if reason == "password_prompt_detected":
+            return "Password prompt detected. Use Take Over to enter it yourself."
+        text = str(step_rec.get("summary") or step_rec.get("thought") or "").strip()
+        if act in ("type_text", "paste_text"):
+            err_code = str(((step_rec.get("result") or {}) if isinstance(step_rec.get("result"), dict) else {}).get("error") or "")
+            if err_code == "password_prompt_blocked":
+                return "Password prompt detected. Use Take Over to enter it yourself."
+            return f"{act} (content redacted)"
+        if reason:
+            if reason in text:
+                return text
+            return f"{act}: {reason}" + (f" ({text})" if text else "")
+        if obs_err:
+            return (f"{text} [observe_error: {obs_err}]" if text else f"observe_error: {obs_err}")
+        return text or f"Step {step_rec.get('step')}"
+
+    args = step_rec.get("args") if isinstance(step_rec.get("args"), dict) else {}
+    coord_source = str(step_rec.get("coord_source") or "").strip()
+    rx = step_rec.get("resolved_x")
+    ry = step_rec.get("resolved_y")
+    if rx is None:
+        rx = args.get("x1") if act == "drag" else args.get("x")
+    if ry is None:
+        ry = args.get("y1") if act == "drag" else args.get("y")
+
+    lbl = str(step_rec.get("target_label") or args.get("target_label") or "").strip()
+    mark_id = step_rec.get("mark_id")
+    if mark_id is None:
+        mark_id = args.get("mark_id")
+
+    if coord_source == "unresolved":
+        base = f"{act} blocked: pointer action without coordinates"
+    elif coord_source == "at_current" or (bool(args.get("at_current")) and (rx is None or ry is None)):
+        base = f"{act} at current position (at_current=true)"
+    elif rx is not None and ry is not None:
+        if mark_id is not None:
+            base = (
+                f"{act} ({rx},{ry}) on '{lbl}' via mark {mark_id}"
+                if lbl
+                else f"{act} ({rx},{ry}) via mark {mark_id}"
+            )
+        else:
+            src = coord_source or "coords"
+            base = (
+                f"{act} ({rx},{ry}) on '{lbl}' via {src}"
+                if lbl
+                else f"{act} ({rx},{ry}) via {src}"
+            )
+    else:
+        base = str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}")
+
+    if step_rec.get("pointer_mismatch"):
+        base += " [pointer_mismatch]"
+    elif step_rec.get("verification") == "no_change":
+        base += " (no screen change)"
+    return base
 
 
 class RemoteNodeController(QObject):
@@ -87,6 +172,7 @@ class RemoteNodeController(QObject):
         self._skill_memory = skill_memory
         self._skill_memory_injected = skill_memory is not None
         self._last_completed_outcome: Optional[Dict[str, Any]] = None
+        self._outdated_warning_emitted: bool = False
 
         self.task_client = task_client or RemoteTaskClient(
             project_root=project_root,
@@ -97,6 +183,7 @@ class RemoteNodeController(QObject):
 
         self._agent: Optional[RemoteGUIControlAgent] = None
         self._runner: Optional[Any] = autonomous_runner
+        self._runner_explicitly_set: bool = autonomous_runner is not None
         self._rebuild_agent_from_config()
 
         self.snapshot_timer = QTimer(self)
@@ -278,6 +365,10 @@ class RemoteNodeController(QObject):
             "health": {},
             "capabilities": {},
             "system": {},
+            "version": {},
+            "outdated": False,
+            "missing_routes": [],
+            "version_warning": "",
             "error": "",
             "checked_at": _utc_now_iso(),
         }
@@ -298,6 +389,43 @@ class RemoteNodeController(QObject):
                 summary["capabilities"] = caps
             if sys_info.get("ok"):
                 summary["system"] = sys_info
+
+            ver: Dict[str, Any] = {}
+            if hasattr(self.task_client, "fetch_version"):
+                ver = self.task_client.fetch_version(timeout=timeout)
+            if (not ver or (not ver.get("outdated") and not ver.get("routes"))) and isinstance(health.get("routes"), list):
+                missing_from_health = check_node_routes(health.get("routes"))
+                if missing_from_health:
+                    ver = {
+                        "ok": False,
+                        "outdated": True,
+                        "missing_routes": missing_from_health,
+                        "routes": list(health.get("routes") or []),
+                        "message": format_outdated_executor_message(missing_from_health),
+                    }
+            summary["version"] = ver
+            if ver.get("outdated"):
+                warn_msg = str(
+                    ver.get("message")
+                    or format_outdated_executor_message(ver.get("missing_routes"))
+                )
+                summary["outdated"] = True
+                summary["missing_routes"] = list(ver.get("missing_routes") or [])
+                summary["version_warning"] = warn_msg
+                summary["status_copy"] = warn_msg
+                if not self._outdated_warning_emitted:
+                    self._outdated_warning_emitted = True
+                    self.record_action({
+                        "timestamp": _utc_now_iso(),
+                        "action": "executor_version",
+                        "detail": warn_msg,
+                        "ok": False,
+                        "outdated": True,
+                        "missing_routes": list(summary["missing_routes"]),
+                        "version_warning": warn_msg,
+                    })
+            else:
+                self._outdated_warning_emitted = False
         else:
             summary["online"] = False
             err = str(health.get("error") or "Could not reach Ubuntu node.")
@@ -342,7 +470,7 @@ class RemoteNodeController(QObject):
         try:
             resp = requests.get(
                 f"{base_url}/screenshot",
-                params={"fmt": "jpeg", "quality": quality, "max_width": max_width},
+                params={"fmt": "jpeg", "quality": quality, "max_width": max_width, "cursor": "1"},
                 headers=headers,
                 timeout=timeout,
             )
@@ -399,13 +527,23 @@ class RemoteNodeController(QObject):
             }
         caps = probe_client.fetch_capabilities(timeout=timeout)
         sys_info = probe_client.fetch_system_info(timeout=timeout)
+        ver = probe_client.fetch_version(timeout=timeout)
+        outdated = bool(ver.get("outdated"))
+        version_warning = str(ver.get("message") or "") if outdated else ""
+        msg = f"Connected to {merged.get('label') or 'Ubuntu Executor'} at {host}:{merged.get('port', 8790)}."
+        if outdated and version_warning:
+            msg = f"{msg} Warning: {version_warning}"
         return {
             "ok": True,
             "healthy": True,
-            "message": f"Connected to {merged.get('label') or 'Ubuntu Executor'} at {host}:{merged.get('port', 8790)}.",
+            "message": msg,
             "health": health,
             "capabilities": caps if caps.get("ok") else {},
             "system": sys_info if sys_info.get("ok") else {},
+            "version": ver,
+            "outdated": outdated,
+            "missing_routes": list(ver.get("missing_routes") or []),
+            "version_warning": version_warning,
         }
 
     def test_connection_async(self, candidate_cfg: Dict[str, Any]) -> None:
@@ -455,6 +593,7 @@ class RemoteNodeController(QObject):
             project_root=self.project_root,
         )
         self.task_client.refresh_config(config=saved, project_root=self.project_root)
+        self._outdated_warning_emitted = False
         self._rebuild_agent_from_config()
 
         reload_info: Dict[str, Any] = {}
@@ -503,6 +642,39 @@ class RemoteNodeController(QObject):
     # Remote Actions & Offload Job Queue
     # ------------------------------------------------------------------
 
+    def _mark_outdated_from_runtime(
+        self,
+        warning: str,
+        missing_routes: Optional[List[str]] = None,
+    ) -> None:
+        cfg = self.get_config()
+        with self._lock:
+            status = copy.deepcopy(self._last_status) if self._last_status else {
+                "enabled": bool(cfg.get("enabled")),
+                "configured": self.is_configured(),
+                "label": cfg.get("label") or "Ubuntu Executor",
+                "host": cfg.get("host") or "",
+                "port": int(cfg.get("port", 8790)),
+                "novnc_port": int(cfg.get("novnc_port", 6080)),
+                "cdp_port": int(cfg.get("cdp_port", 9222)),
+                "scheme": cfg.get("scheme") or "http",
+                "token_configured": is_remote_token_configured(cfg.get("token")),
+                "health": {},
+                "capabilities": {},
+                "system": {},
+                "error": "",
+            }
+            status["online"] = True
+            status["configured"] = True
+            status["outdated"] = True
+            if missing_routes is not None:
+                status["missing_routes"] = list(missing_routes)
+            status["version_warning"] = str(warning)
+            status["status_copy"] = str(warning)
+            self._last_status = copy.deepcopy(status)
+        if not self._stopped:
+            self.status_updated.emit(status)
+
     def launch_chrome(self, url: Optional[str] = None, *, async_call: bool = False) -> Optional[Dict[str, Any]]:
         def _exec() -> Dict[str, Any]:
             agent = self._get_agent()
@@ -511,12 +683,19 @@ class RemoteNodeController(QObject):
             except Exception as exc:
                 res = {"status": "error", "error": str(exc)}
             ok = str(res.get("status", "")).lower() in ("success", "ok", "started", "already_running") or bool(res.get("ok"))
+            detail = res.get("message") or res.get("error") or f"Requested Chrome launch ({url or 'default page'})."
+            is_outdated = bool(res.get("outdated")) or ("Ubuntu executor is outdated" in str(detail))
             self.record_action({
                 "timestamp": _utc_now_iso(),
                 "action": "launch_browser",
-                "detail": res.get("message") or res.get("error") or f"Requested Chrome launch ({url or 'default page'}).",
+                "detail": detail,
                 "ok": ok,
+                "outdated": is_outdated,
+                "missing_routes": res.get("missing_routes"),
+                "version_warning": detail if is_outdated else None,
             })
+            if is_outdated:
+                self._mark_outdated_from_runtime(str(detail), res.get("missing_routes"))
             if not self._stopped:
                 self.browser_launched.emit(res)
             return res
@@ -533,6 +712,10 @@ class RemoteNodeController(QObject):
             "detail": str(event.get("detail") or ""),
             "ok": bool(event.get("ok", True)),
         }
+        is_outdated = bool(event.get("outdated")) or ("Ubuntu executor is outdated" in item["detail"])
+        if is_outdated and event.get("action") != "executor_version":
+            warn_msg = str(event.get("version_warning") or item["detail"])
+            self._mark_outdated_from_runtime(warn_msg, event.get("missing_routes"))
         with self._lock:
             self._actions.insert(0, item)
             if len(self._actions) > self._max_actions:
@@ -589,11 +772,9 @@ class RemoteNodeController(QObject):
     def set_autonomous_runner(self, runner: Any) -> None:
         with self._lock:
             self._runner = runner
+            self._runner_explicitly_set = runner is not None
 
     def get_autonomous_runner(self) -> Any:
-        with self._lock:
-            if self._runner is not None:
-                return self._runner
         from tools.ubuntu_autonomous_agent import UbuntuAutonomousAgent
 
         llm = self._llm_provider() if callable(self._llm_provider) else None
@@ -602,24 +783,87 @@ class RemoteNodeController(QObject):
         model_mgr = (getattr(llm, "model_mgr", None) or getattr(llm, "model_manager", None)) if llm is not None else None
         mem = getattr(llm, "memory", None) if llm is not None else None
         sk_mem = self.get_skill_memory()
-        if spatial is not None and gui is not None and getattr(gui, "is_remote", False):
-            if hasattr(spatial, "set_remote_frame_provider") and hasattr(gui, "capture_screenshot"):
+        conn_reg = getattr(llm, "connector_registry", None) if llm is not None else None
+
+        with self._lock:
+            existing_runner = self._runner
+            explicit_runner = bool(getattr(self, "_runner_explicitly_set", False))
+
+        if existing_runner is not None and explicit_runner:
+            if getattr(existing_runner, "gui", None) is None and gui is not None:
+                existing_runner.gui = gui
+            if getattr(existing_runner, "spatial", None) is None and spatial is not None:
+                existing_runner.spatial = spatial
+            if getattr(existing_runner, "model_mgr", None) is None and model_mgr is not None:
+                existing_runner.model_mgr = model_mgr
+            if getattr(existing_runner, "memory", None) is None and mem is not None:
+                existing_runner.memory = mem
+            if getattr(existing_runner, "skill_memory", None) is None and sk_mem is not None:
+                existing_runner.skill_memory = sk_mem
+            if getattr(existing_runner, "connector_registry", None) is None and conn_reg is not None:
+                existing_runner.connector_registry = conn_reg
+            return existing_runner
+
+        eff_spatial = spatial or (getattr(existing_runner, "spatial", None) if existing_runner is not None else None)
+        if eff_spatial is None:
+            try:
+                from core.spatial import SpatialGroundingEngine
+                eff_spatial = SpatialGroundingEngine()
+            except Exception as exc:
+                logger.warning(f"[RemoteNodeController] Lazy SpatialGroundingEngine init failed: {exc}")
+                eff_spatial = None
+
+        eff_model_mgr = model_mgr or (getattr(existing_runner, "model_mgr", None) if existing_runner is not None else None)
+        if eff_model_mgr is None:
+            try:
+                from core.model_manager import ModelManager
+                eff_model_mgr = ModelManager()
+            except Exception as exc:
+                logger.warning(f"[RemoteNodeController] Lazy ModelManager init failed: {exc}")
+                eff_model_mgr = None
+
+        if eff_spatial is not None and gui is not None and getattr(gui, "is_remote", False):
+            if hasattr(eff_spatial, "set_remote_frame_provider") and hasattr(gui, "capture_screenshot"):
                 try:
-                    spatial.set_remote_frame_provider(gui.capture_screenshot)
+                    eff_spatial.set_remote_frame_provider(gui.capture_screenshot)
                 except Exception:
                     pass
-        runner = UbuntuAutonomousAgent(
-            gui_control=gui,
-            spatial=spatial,
-            model_mgr=model_mgr,
-            memory=mem,
-            skill_memory=sk_mem,
-            train_mode=self._train_mode,
-            task_client=self.task_client,
-            connector_registry=getattr(llm, "connector_registry", None) if llm is not None else None,
+
+        if existing_runner is not None:
+            if getattr(existing_runner, "gui", None) is None and gui is not None:
+                existing_runner.gui = gui
+            if eff_spatial is not None:
+                existing_runner.spatial = eff_spatial
+            if eff_model_mgr is not None:
+                existing_runner.model_mgr = eff_model_mgr
+            if getattr(existing_runner, "memory", None) is None and mem is not None:
+                existing_runner.memory = mem
+            if getattr(existing_runner, "skill_memory", None) is None and sk_mem is not None:
+                existing_runner.skill_memory = sk_mem
+            if getattr(existing_runner, "connector_registry", None) is None and conn_reg is not None:
+                existing_runner.connector_registry = conn_reg
+            runner = existing_runner
+        else:
+            runner = UbuntuAutonomousAgent(
+                gui_control=gui,
+                spatial=eff_spatial,
+                model_mgr=eff_model_mgr,
+                memory=mem,
+                skill_memory=sk_mem,
+                train_mode=self._train_mode,
+                task_client=self.task_client,
+                connector_registry=conn_reg,
+            )
+
+        is_complete = (
+            getattr(runner, "spatial", None) is not None
+            and (
+                getattr(runner, "model_mgr", None) is not None
+                or getattr(runner, "planner_fn", None) is not None
+            )
         )
         with self._lock:
-            self._runner = runner
+            self._runner = runner if is_complete else None
         return runner
 
     # ------------------------------------------------------------------
@@ -742,12 +986,19 @@ class RemoteNodeController(QObject):
             except Exception as exc:
                 res = {"status": "error", "error": str(exc)}
             ok = str(res.get("status", "")).lower() in ("success", "ok", "started", "already_running")
+            detail = res.get("message") or res.get("error") or f"Opened {app} on Ubuntu."
+            is_outdated = bool(res.get("outdated")) or ("Ubuntu executor is outdated" in str(detail))
             self.record_action({
                 "timestamp": _utc_now_iso(),
                 "action": "launch_app",
-                "detail": res.get("message") or res.get("error") or f"Opened {app} on Ubuntu.",
+                "detail": detail,
                 "ok": ok,
+                "outdated": is_outdated,
+                "missing_routes": res.get("missing_routes"),
+                "version_warning": detail if is_outdated else None,
             })
+            if is_outdated:
+                self._mark_outdated_from_runtime(str(detail), res.get("missing_routes"))
             return res
 
         if async_call:
@@ -774,6 +1025,45 @@ class RemoteNodeController(QObject):
         if not clean_goal:
             return {"status": "error", "error": "Goal cannot be empty."}
         eff_train = self._train_mode if train_mode is None else bool(train_mode)
+
+        runner = self.get_autonomous_runner()
+        # Keep runner's gui_control synced to latest remote agent
+        if hasattr(runner, "gui") and runner.gui is None:
+            runner.gui = self._get_agent()
+
+        has_spatial = getattr(runner, "spatial", None) is not None
+        has_model_planner = (
+            getattr(runner, "model_mgr", None) is not None
+            and hasattr(runner.model_mgr, "plan_ubuntu_vision_step")
+        )
+        has_custom_planner = getattr(runner, "planner_fn", None) is not None
+        use_llm = bool(getattr(runner, "use_llm_planner", True))
+        messaging_fastpath = (
+            (not use_llm)
+            and bool(getattr(self, "_runner_explicitly_set", False))
+            and hasattr(runner, "parse_messaging_goal")
+            and runner.parse_messaging_goal(clean_goal) is not None
+        )
+        planner_ok = has_custom_planner or has_model_planner or messaging_fastpath
+        spatial_ok = has_spatial or messaging_fastpath
+
+        if not planner_ok or not spatial_ok:
+            missing: List[str] = []
+            if not planner_ok:
+                missing.append("no_planner_configured")
+            if not spatial_ok:
+                missing.append("no_spatial_engine")
+            primary_reason = missing[0]
+            msg = f"Libra is still loading, try again in a few seconds ({', '.join(missing)})."
+            logger.warning(f"[RemoteNodeController] Refusing Ubuntu task '{clean_goal}': {msg}")
+            self.record_action({
+                "timestamp": _utc_now_iso(),
+                "action": "autonomous_task",
+                "detail": msg,
+                "ok": False,
+                "reason": primary_reason,
+            })
+            return {"status": "error", "reason": primary_reason, "missing": missing, "error": msg}
 
         rec = self.task_client.create_job(
             title=clean_goal[:90],
@@ -804,11 +1094,6 @@ class RemoteNodeController(QObject):
             except Exception:
                 pass
 
-        runner = self.get_autonomous_runner()
-        # Keep runner's gui_control synced to latest remote agent
-        if hasattr(runner, "gui") and runner.gui is None:
-            runner.gui = self._get_agent()
-
         self.record_action({
             "timestamp": _utc_now_iso(),
             "action": "autonomous_task",
@@ -822,7 +1107,7 @@ class RemoteNodeController(QObject):
                 self.record_action({
                     "timestamp": step_rec.get("timestamp") or _utc_now_iso(),
                     "action": str(step_rec.get("action") or "step"),
-                    "detail": str(step_rec.get("thought") or step_rec.get("summary") or f"Step {step_rec.get('step')}"),
+                    "detail": format_step_feed_detail(step_rec),
                     "ok": step_rec.get("status") != "error",
                 })
                 st_now = runner.get_job_state(jid) if hasattr(runner, "get_job_state") else None
