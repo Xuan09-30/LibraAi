@@ -81,5 +81,17 @@
         "token": "",
         "timeout_sec": 10.0,
         "bypass_local_anticheat_guard": true
+    },
+    "vad": {
+        "silence_cutoff_sec": 1.0,
+        "speech_threshold": 0.50,
+        "min_speech_frames": 3,
+        "barge_in_enabled": true,
+        "barge_in_speech_threshold": 0.65,
+        "barge_in_consecutive_frames": 5,
+        "barge_in_min_rms": 0.03,
+        "barge_in_grace_sec": 0.45,
+        "barge_in_false_trigger_limit": 3,
+        "barge_in_false_trigger_window_sec": 30.0
     }
 }
