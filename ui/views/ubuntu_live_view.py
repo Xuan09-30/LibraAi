@@ -51,7 +51,8 @@ def build_novnc_view_only_js(view_only: bool) -> str:
     """
     Returns deterministic JavaScript that toggles noVNC View-Only live WITHOUT reloading
     vnc.html (so VNC password prompts never re-appear), backed by a DOM input shield that
-    always keeps #noVNC_credentials_dlg and #noVNC_control_bar_anchor interactive.
+    always keeps #noVNC_credentials_dlg and #noVNC_control_bar_anchor interactive and
+    mirrors the noVNC canvas cursor so remote/dot cursor feedback remains visible.
     """
     flag = "true" if view_only else "false"
     return f"""
@@ -60,6 +61,7 @@ def build_novnc_view_only_js(view_only: bool) -> str:
     var vo = {flag};
     if (window.UI && window.UI.rfb) {{
       window.UI.rfb.viewOnly = vo;
+      window.UI.rfb.showDotCursor = true;
     }}
     var cb = document.getElementById('noVNC_setting_view_only');
     if (cb && cb.checked !== vo) {{
@@ -67,17 +69,33 @@ def build_novnc_view_only_js(view_only: bool) -> str:
       cb.dispatchEvent(new Event('change', {{ bubbles: true }}));
     }}
     var shield = document.getElementById('libra-view-only-shield');
+    var syncCursor = function() {{
+      if (!shield) return;
+      var cvs = document.querySelector('#noVNC_screen canvas') || document.querySelector('canvas');
+      var cur = (cvs && cvs.style && cvs.style.cursor) ? cvs.style.cursor : 'auto';
+      shield.style.cursor = cur || 'auto';
+    }};
     if (vo) {{
       if (!shield) {{
         shield = document.createElement('div');
         shield.id = 'libra-view-only-shield';
-        shield.style.cssText = 'position:fixed;inset:0;z-index:50;background:transparent;cursor:default;pointer-events:auto;';
-        shield.addEventListener('mousedown', function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
-        shield.addEventListener('keydown', function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
+        shield.style.cssText = 'position:fixed;inset:0;z-index:50;background:transparent;cursor:auto;pointer-events:auto;';
+        ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'wheel', 'keydown'].forEach(function(evt) {{
+          shield.addEventListener(evt, function(e) {{ e.stopPropagation(); e.preventDefault(); }}, true);
+        }});
         var host = document.getElementById('noVNC_screen') || document.body;
         if (host) host.appendChild(shield);
       }}
       shield.style.display = 'block';
+      syncCursor();
+      if (!shield._libraCursorObserver && typeof MutationObserver !== 'undefined') {{
+        var cvsTarget = document.querySelector('#noVNC_screen canvas') || document.querySelector('canvas');
+        if (cvsTarget) {{
+          var obs = new MutationObserver(function() {{ syncCursor(); }});
+          obs.observe(cvsTarget, {{ attributes: true, attributeFilter: ['style'] }});
+          shield._libraCursorObserver = obs;
+        }}
+      }}
       ['noVNC_credentials_dlg', 'noVNC_connect_dlg', 'noVNC_control_bar_anchor'].forEach(function(id) {{
         var el = document.getElementById(id);
         if (el) {{
@@ -912,7 +930,10 @@ class UbuntuLiveView(QWidget):
 
     def _style_status_badge(self, status: Dict[str, Any]):
         p = get_palette(self.theme)
-        if status.get("online"):
+        if status.get("online") and status.get("outdated"):
+            fg, bg = p["warn"], p["warn_soft"]
+            text = "● Outdated · Update Node"
+        elif status.get("online"):
             fg, bg = p["ok"], p["ok_soft"]
             text = f"● Online · {status.get('label') or 'Ubuntu'}"
         elif status.get("configured"):
@@ -1000,7 +1021,10 @@ class UbuntuLiveView(QWidget):
     def _on_test_connection_result(self, res: Dict[str, Any]):
         self.test_conn_btn.setEnabled(True)
         self.test_conn_btn.setText("Test Connection")
-        if res.get("ok"):
+        if res.get("ok") and res.get("outdated"):
+            warn = str(res.get("version_warning") or res.get("message") or "Ubuntu executor is outdated.")
+            self._show_setup_feedback(warn, False)
+        elif res.get("ok"):
             caps = res.get("capabilities") or {}
             cap_hint = " · Offload ready" if caps.get("task_offload_ready") else ""
             self._show_setup_feedback(f"{res.get('message', 'Connection verified.')}{cap_hint}", True)
@@ -1070,6 +1094,18 @@ class UbuntuLiveView(QWidget):
             self._offline_strikes = 0
             was_live = self.stage_stack.currentIndex() == self.PAGE_LIVE
             self.stage_stack.setCurrentIndex(self.PAGE_LIVE)
+            if status.get("outdated"):
+                warn_msg = str(
+                    status.get("version_warning")
+                    or status.get("status_copy")
+                    or "Ubuntu executor is outdated. Copy remote_node/executor_server.py to the node and restart it."
+                )
+                self.status_badge.setToolTip(warn_msg)
+                self.sys_info_label.setToolTip(warn_msg)
+                self.snapshot_meta_label.setText(warn_msg)
+            else:
+                self.status_badge.setToolTip("")
+                self.sys_info_label.setToolTip("")
             if not was_live:
                 self._load_novnc_if_needed(force=False)
                 if self._display_mode == "snapshot":
@@ -1259,7 +1295,10 @@ class UbuntuLiveView(QWidget):
     def _on_job_step_updated(self, _job_id: str, step_rec: Dict[str, Any]):
         thought = str(step_rec.get("thought") or step_rec.get("summary") or step_rec.get("action") or "")
         if thought:
-            self.snapshot_meta_label.setText(f"Step {step_rec.get('step', '?')}: {thought[:120]}")
+            step_num = step_rec.get("step", "?")
+            budget = step_rec.get("max_steps")
+            step_lbl = f"Step {step_num}/{budget}" if budget else f"Step {step_num}"
+            self.snapshot_meta_label.setText(f"{step_lbl}: {thought[:120]}")
 
         ver = str(step_rec.get("verification") or "").lower()
         status = str(step_rec.get("status") or "").lower()

@@ -4,8 +4,9 @@ import json
 import math
 import os
 import re
+import time
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageGrab
@@ -129,6 +130,7 @@ class SpatialGroundingEngine:
             except Exception:
                 self.rapid_ocr = None
         self._last_dhash = ""
+        self._last_som_image: Optional[Any] = None
 
     def set_remote_frame_provider(self, provider: Optional[Callable[[], Any]]) -> None:
         """Attaches or clears an external screenshot provider (e.g., RemoteGUIControlAgent.capture_screenshot)."""
@@ -247,6 +249,67 @@ class SpatialGroundingEngine:
         if denom <= 0:
             return 0.0
         return interArea / denom
+
+    @staticmethod
+    def _downscale_for_vision(
+        img: Any,
+        max_size: Tuple[int, int] = (1280, 720),
+    ) -> Tuple[Any, float, int, int]:
+        """Downscales `img` to fit within `max_size` and returns `(proc_img, scale, native_w, native_h)`."""
+        if img is None:
+            return None, 1.0, 0, 0
+        try:
+            native_w, native_h = img.size
+        except Exception:
+            return img, 1.0, 0, 0
+        if native_w <= 0 or native_h <= 0:
+            return img, 1.0, int(native_w), int(native_h)
+        max_w = max(1, int(max_size[0]))
+        max_h = max(1, int(max_size[1]))
+        scale = min(max_w / float(native_w), max_h / float(native_h), 1.0)
+        if scale >= 1.0 or not PIL_AVAILABLE:
+            return img, 1.0, int(native_w), int(native_h)
+        target_w = max(1, int(round(native_w * scale)))
+        target_h = max(1, int(round(native_h * scale)))
+        resample_filter = getattr(Image, "Resampling", None)
+        resample_arg = resample_filter.LANCZOS if resample_filter else Image.LANCZOS
+        proc_img = img.convert("RGB").resize((target_w, target_h), resample_arg)
+        return proc_img, float(scale), int(native_w), int(native_h)
+
+    @staticmethod
+    def _scale_ocr_items_to_native(
+        ocr_items: List[Dict[str, Any]],
+        scale: float,
+        native_w: int,
+        native_h: int,
+    ) -> List[Dict[str, Any]]:
+        """Scales OCR bounding boxes and centers from downscaled vision pixels back to native screen pixels."""
+        if not ocr_items or scale >= 1.0 or scale <= 0.0 or native_w <= 0 or native_h <= 0:
+            return list(ocr_items or [])
+        inv = 1.0 / float(scale)
+        scaled: List[Dict[str, Any]] = []
+        for item in ocr_items:
+            if not isinstance(item, dict):
+                continue
+            out = dict(item)
+            bbox = item.get("bbox")
+            if bbox and len(bbox) == 4:
+                bx, by, bw, bh = bbox
+                nx = max(0, min(native_w, int(round(float(bx) * inv))))
+                ny = max(0, min(native_h, int(round(float(by) * inv))))
+                nw = max(0, min(native_w - nx, int(round(float(bw) * inv))))
+                nh = max(0, min(native_h - ny, int(round(float(bh) * inv))))
+                out["bbox"] = (nx, ny, nw, nh)
+                if "center_x" not in out:
+                    out["center_x"] = max(0, min(native_w, nx + nw // 2))
+                if "center_y" not in out:
+                    out["center_y"] = max(0, min(native_h, ny + nh // 2))
+            if "center_x" in item and item.get("center_x") is not None:
+                out["center_x"] = max(0, min(native_w, int(round(float(item["center_x"]) * inv))))
+            if "center_y" in item and item.get("center_y") is not None:
+                out["center_y"] = max(0, min(native_h, int(round(float(item["center_y"]) * inv))))
+            scaled.append(out)
+        return scaled
 
     @staticmethod
     def _compute_dhash_str(img: Any) -> str:
@@ -393,6 +456,8 @@ class SpatialGroundingEngine:
         max_elements: int = 35,
         is_remote: Optional[bool] = None,
         include_ocr: bool = True,
+        ocr_items: Optional[List[Dict[str, Any]]] = None,
+        max_size: Tuple[int, int] = (1280, 720),
     ) -> List[Dict[str, Any]]:
         """
         Pass 1: Fast interactable UI element detector & OCR+Contour SoM Fusion.
@@ -461,20 +526,23 @@ class SpatialGroundingEngine:
             img_to_process = self.grab_fast_frame()
 
         contour_boxes: List[Dict[str, Any]] = []
-        ocr_items: List[Dict[str, Any]] = []
+        resolved_ocr_items: List[Dict[str, Any]] = []
 
         if img_to_process is not None:
-            w_orig, h_orig = img_to_process.size
+            proc_img, scale, w_orig, h_orig = self._downscale_for_vision(img_to_process, max_size=max_size)
             contour_boxes = self._detect_visual_contours(img_to_process, w_orig, h_orig)
-            if include_ocr:
-                ocr_items = self.extract_screen_text_ocr(screenshot_img=img_to_process) or []
+            if ocr_items is not None:
+                resolved_ocr_items = list(ocr_items)
+            elif include_ocr:
+                raw_ocr = self.extract_screen_text_ocr(screenshot_img=proc_img) or []
+                resolved_ocr_items = self._scale_ocr_items_to_native(raw_ocr, scale, w_orig, h_orig)
 
         # Fuse OCR labels into matching visual contours, keeping unmatched OCR targets directly selectable
         used_ocr = set()
         for cont in contour_boxes:
             cx, cy, cw, ch = cont["bbox"]
             matched_texts: List[str] = []
-            for o_idx, o_item in enumerate(ocr_items):
+            for o_idx, o_item in enumerate(resolved_ocr_items):
                 ox_c = int(o_item.get("center_x", -1))
                 oy_c = int(o_item.get("center_y", -1))
                 o_bbox = o_item.get("bbox") or (ox_c, oy_c, 1, 1)
@@ -491,7 +559,7 @@ class SpatialGroundingEngine:
             cont["type"] = self._classify_ui_element_type(cont["name"], cont["bbox"], cont.get("type", ""), cont.get("source", "contour"))
             candidates.append(cont)
 
-        for o_idx, o_item in enumerate(ocr_items):
+        for o_idx, o_item in enumerate(resolved_ocr_items):
             if o_idx in used_ocr:
                 continue
             txt = sanitize_ui_text(o_item.get("text") or "", max_len=100)
@@ -563,32 +631,33 @@ class SpatialGroundingEngine:
         screenshot_img: Optional[Any] = None,
         is_remote: Optional[bool] = None,
         save_path: Optional[str] = None,
-    ) -> Tuple[Optional[str], Dict[int, Dict[str, Any]]]:
+        ocr_items: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[Optional[Any], Dict[int, Dict[str, Any]]]:
         """
         Pass 2: Set-of-Mark (SoM) Grounding and Native High-Res Crop.
-        - mode="som": Detects UI elements, draws clamped numbered badges, and saves to assets/screen_som.png
-                      (or `save_path`). Returns (path, mark_dict) with native screen coordinates.
-        - mode="crop": Crops specific region at native 1:1 resolution to assets/screen_crop.png.
-                       Returns (path, {}).
+        - mode="som": Detects UI elements, draws clamped numbered badges, and keeps the annotated
+                      PIL Image in memory (returning `(annotated_pil_img, mark_dict)` when `save_path`
+                      is None, or writing PNG to `save_path` and returning `(save_path, mark_dict)`
+                      when `save_path` is explicitly provided).
+        - mode="crop": Crops specific region at native 1:1 resolution to `save_path` or
+                       `assets/screen_crop.png`. Returns `(path, {})`.
         """
-        assets_dir = os.environ.get("LIBRA_ASSETS_DIR") or os.path.join(PROJECT_ROOT, "assets")
-        os.makedirs(assets_dir, exist_ok=True)
-
         img = screenshot_img
         if img is None:
             img = self.grab_fast_frame()
 
-        if img is None:
-            if PIL_AVAILABLE:
-                img = Image.new("RGB", (1280, 720), color=(30, 30, 30))
-            else:
-                return None, {}
+        if img is None or not PIL_AVAILABLE:
+            return None, {}
 
         native_w, native_h = img.size
 
         # CROP MODE (Native 1:1 resolution for fine OCR / in-game inspect)
         if mode == "crop":
+            assets_dir = os.environ.get("LIBRA_ASSETS_DIR") or os.path.join(PROJECT_ROOT, "assets")
             crop_path = save_path or os.path.join(assets_dir, "screen_crop.png")
+            crop_parent = os.path.dirname(os.path.abspath(crop_path))
+            if crop_parent:
+                os.makedirs(crop_parent, exist_ok=True)
             if region:
                 rx, ry, rw, rh = region
                 x1 = max(0, min(rx, native_w - 1))
@@ -605,7 +674,12 @@ class SpatialGroundingEngine:
             return crop_path, {}
 
         # SET-OF-MARK (SoM) MODE
-        elements = self.detect_ui_elements(screenshot_img=img, is_remote=is_remote)
+        elements = self.detect_ui_elements(
+            screenshot_img=img,
+            is_remote=is_remote,
+            ocr_items=ocr_items,
+            max_size=max_size,
+        )
 
         scale = min(max_size[0] / float(native_w), max_size[1] / float(native_h), 1.0)
         target_w = max(1, int(native_w * scale))
@@ -656,9 +730,15 @@ class SpatialGroundingEngine:
                 "source": elem.get("source", "contour"),
             }
 
-        som_path = save_path or os.path.join(assets_dir, "screen_som.png")
-        annotated.save(som_path, format="PNG")
-        return som_path, mark_dict
+        self._last_som_image = annotated
+        if save_path is not None:
+            som_parent = os.path.dirname(os.path.abspath(save_path))
+            if som_parent:
+                os.makedirs(som_parent, exist_ok=True)
+            annotated.save(save_path, format="PNG")
+            return save_path, mark_dict
+
+        return annotated, mark_dict
 
     def annotate_remote_screen(
         self,
@@ -670,8 +750,9 @@ class SpatialGroundingEngine:
     ) -> Dict[str, Any]:
         """
         Full visual perception pass for a remote Ubuntu screenshot:
-        returns the SoM-annotated PIL image, base64 JPEG/PNG payload, native-coordinate
-        `mark_dict`, sanitized `ocr_items`, optional `som_path`, and text `catalog_text`.
+        downscales to <= max_size for single-pass OCR, scales OCR coordinates back to native
+        screen pixels, renders SoM badges in memory without disk I/O (unless `save_path` is set),
+        encodes JPEG from memory, and returns separate `ocr_ms` and `som_ms` timings.
         """
         if screenshot_img is None:
             return {
@@ -681,42 +762,55 @@ class SpatialGroundingEngine:
                 "ocr_items": [],
                 "som_path": None,
                 "catalog_text": "(no screenshot available)",
+                "ocr_ms": 0.0,
+                "som_ms": 0.0,
+                "vision_scale": 1.0,
+                "native_size": (0, 0),
+                "vision_size": (0, 0),
             }
 
-        ocr_raw = self.extract_screen_text_ocr(screenshot_img=screenshot_img) or []
+        t_ocr0 = time.perf_counter()
+        proc_img, scale, native_w, native_h = self._downscale_for_vision(screenshot_img, max_size=max_size)
+        ocr_raw = self.extract_screen_text_ocr(screenshot_img=proc_img) or []
+        ocr_scaled = self._scale_ocr_items_to_native(ocr_raw, scale, native_w, native_h)
         ocr_items: List[Dict[str, Any]] = []
-        for item in ocr_raw[:50]:
+        for item in ocr_scaled[:50]:
             cleaned_txt = sanitize_ui_text(item.get("text") or "", max_len=100)
             if cleaned_txt:
                 ocr_items.append({**item, "text": cleaned_txt})
+        ocr_ms = round((time.perf_counter() - t_ocr0) * 1000.0, 2)
 
-        som_path, mark_dict = self.capture_and_annotate(
+        t_som0 = time.perf_counter()
+        som_result, mark_dict = self.capture_and_annotate(
             mode="som",
             max_size=max_size,
             screenshot_img=screenshot_img,
             is_remote=True,
             save_path=save_path,
+            ocr_items=ocr_items,
         )
         if max_elements and len(mark_dict) > max_elements:
             mark_dict = {k: mark_dict[k] for k in sorted(mark_dict.keys())[:max_elements]}
 
-        som_img = None
+        som_path = save_path if save_path is not None else None
+        som_img = som_result if save_path is None else self._last_som_image
         img_b64 = ""
-        if PIL_AVAILABLE and som_path and os.path.exists(som_path):
+        target_for_b64 = som_img if som_img is not None else screenshot_img
+        if PIL_AVAILABLE and target_for_b64 is not None:
             try:
-                som_img = Image.open(som_path).convert("RGB")
+                rgb_som = target_for_b64.convert("RGB")
                 buf = io.BytesIO()
-                som_img.save(buf, format="JPEG", quality=82)
+                rgb_som.save(buf, format="JPEG", quality=82)
                 img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
             except Exception:
                 pass
-        elif PIL_AVAILABLE:
-            try:
-                buf = io.BytesIO()
-                screenshot_img.convert("RGB").save(buf, format="JPEG", quality=82)
-                img_b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-            except Exception:
-                pass
+        som_ms = round((time.perf_counter() - t_som0) * 1000.0, 2)
+        if som_img is not None and hasattr(som_img, "size"):
+            vision_size = tuple(int(v) for v in som_img.size)
+        elif proc_img is not None and hasattr(proc_img, "size"):
+            vision_size = tuple(int(v) for v in proc_img.size)
+        else:
+            vision_size = (int(native_w), int(native_h))
 
         return {
             "image": som_img or screenshot_img,
@@ -725,27 +819,12 @@ class SpatialGroundingEngine:
             "ocr_items": ocr_items,
             "som_path": som_path,
             "catalog_text": self.format_marks_catalog(mark_dict),
+            "ocr_ms": ocr_ms,
+            "som_ms": som_ms,
+            "vision_scale": float(scale),
+            "native_size": (int(native_w), int(native_h)),
+            "vision_size": vision_size,
         }
-
-    def _create_mock_desktop_frame(self) -> Any:
-        if not PIL_AVAILABLE:
-            return None
-        img = Image.new("RGB", (1920, 1080), color=(15, 23, 42))
-        try:
-            draw = ImageDraw.Draw(img)
-            # Window 1: Game / League of Legends
-            draw.rectangle([60, 60, 800, 500], fill=(24, 32, 54), outline=(56, 189, 248), width=3)
-            draw.text((80, 80), "League of Legends - Client", fill=(255, 255, 255))
-            draw.rectangle([100, 150, 300, 220], fill=(30, 41, 59), outline=(0, 255, 204), width=2)
-            draw.text((120, 175), "PLAY NOW", fill=(0, 255, 204))
-            # Window 2: Discord
-            draw.rectangle([850, 60, 1400, 500], fill=(30, 35, 45), outline=(129, 140, 248), width=3)
-            draw.text((870, 80), "Discord - Voice Channel", fill=(255, 255, 255))
-            draw.rectangle([880, 150, 1050, 210], fill=(45, 55, 72), outline=(167, 139, 250), width=2)
-            draw.text((900, 175), "Mute Mic", fill=(255, 255, 255))
-        except Exception:
-            pass
-        return img
 
     def grab_fast_frame(self) -> Optional[Any]:
         """Ultra-fast (<3ms) screen grab using mss (or remote Ubuntu executor when attached). Local capture disabled in Gaming Mode."""
@@ -776,8 +855,7 @@ class SpatialGroundingEngine:
             except Exception:
                 pass
 
-        # Headless/background fallback for tests & locked screen sessions
-        return self._create_mock_desktop_frame()
+        return None
 
     def extract_screen_text_ocr(self, screenshot_img: Optional[Any] = None) -> List[Dict[str, Any]]:
         """
@@ -820,11 +898,47 @@ class SpatialGroundingEngine:
         """Computes a fast 8x8 difference hash (dHash) to detect screen state shifts."""
         return self._compute_dhash_str(img)
 
+    @staticmethod
+    def _apply_diff_masks(img: Any, mask_boxes: Sequence[Tuple[int, int, int, int]]) -> Any:
+        """Returns a copy of `img` with each `(x, y, w, h)` mask box filled uniformly so cursors are ignored."""
+        if not mask_boxes or not PIL_AVAILABLE:
+            return img
+        masked = img.convert("RGB").copy()
+        w, h = masked.size
+        if w <= 0 or h <= 0:
+            return masked
+        draw = ImageDraw.Draw(masked)
+        for box in mask_boxes:
+            if not (isinstance(box, (list, tuple)) and len(box) == 4):
+                continue
+            try:
+                bx, by, bw, bh = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+            except (TypeError, ValueError):
+                continue
+            if bw <= 0 or bh <= 0:
+                continue
+            x0 = max(0, min(w - 1, bx))
+            y0 = max(0, min(h - 1, by))
+            x1 = max(0, min(w - 1, bx + bw - 1))
+            y1 = max(0, min(h - 1, by + bh - 1))
+            if x1 >= x0 and y1 >= y0:
+                draw.rectangle([(x0, y0), (x1, y1)], fill=(128, 128, 128))
+        return masked
+
     @classmethod
-    def compute_screen_diff(cls, before_img: Any, after_img: Any) -> Dict[str, Any]:
+    def compute_screen_diff(
+        cls,
+        before_img: Any,
+        after_img: Any,
+        *,
+        mask_boxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+        change_ratio_threshold: float = 0.006,
+        max_tile_diff_threshold: float = 0.025,
+    ) -> Dict[str, Any]:
         """
         Multi-cue perceptual screen diff (dHash + pixel change ratio + 16x9 tile-max diff)
-        so localized UI feedback (focus ring, typed text, hover highlight) is reliably detected.
+        so localized UI feedback (focus ring, typed text, hover highlight) is reliably detected,
+        while optionally masking cursor regions (`mask_boxes`) so pointer movement alone is `no_change`.
         """
         empty = {
             "changed": False,
@@ -841,15 +955,21 @@ class SpatialGroundingEngine:
             return empty
 
         try:
-            dh_before = cls._compute_dhash_str(before_img)
-            dh_after = cls._compute_dhash_str(after_img)
+            proc_before = before_img
+            proc_after = after_img
+            if mask_boxes:
+                proc_before = cls._apply_diff_masks(before_img, mask_boxes)
+                proc_after = cls._apply_diff_masks(after_img, mask_boxes)
+
+            dh_before = cls._compute_dhash_str(proc_before)
+            dh_after = cls._compute_dhash_str(proc_after)
             h_dist = 0
             if dh_before and dh_after:
                 h_dist = bin(int(dh_before, 16) ^ int(dh_after, 16)).count("1")
 
             resample = Image.Resampling.BILINEAR if hasattr(Image, "Resampling") else Image.BILINEAR
-            g_b = before_img.convert("L").resize((320, 180), resample)
-            g_a = after_img.convert("L").resize((320, 180), resample)
+            g_b = proc_before.convert("L").resize((320, 180), resample)
+            g_a = proc_after.convert("L").resize((320, 180), resample)
 
             if NUMPY_AVAILABLE and np is not None:
                 arr_b = np.asarray(g_b, dtype=np.int16)
@@ -872,7 +992,11 @@ class SpatialGroundingEngine:
 
             score = round(min(1.0, max(change_ratio, max_tile_diff * 0.85, (h_dist / 64.0))), 4)
             identical = (h_dist == 0 and mean_abs < 0.0005 and max_tile_diff == 0.0)
-            changed = (h_dist >= 2) or (change_ratio >= 0.006) or (max_tile_diff >= 0.025)
+            changed = (
+                (h_dist >= 2)
+                or (change_ratio >= float(change_ratio_threshold))
+                or (max_tile_diff >= float(max_tile_diff_threshold))
+            )
 
             return {
                 "changed": bool(changed and not identical),
@@ -935,9 +1059,22 @@ class SpatialGroundingEngine:
         return None
 
 
-def compute_screen_diff(before_img: Any, after_img: Any) -> Dict[str, Any]:
+def compute_screen_diff(
+    before_img: Any,
+    after_img: Any,
+    *,
+    mask_boxes: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    change_ratio_threshold: float = 0.006,
+    max_tile_diff_threshold: float = 0.025,
+) -> Dict[str, Any]:
     """Module-level alias delegating to `SpatialGroundingEngine.compute_screen_diff`."""
-    return SpatialGroundingEngine.compute_screen_diff(before_img, after_img)
+    return SpatialGroundingEngine.compute_screen_diff(
+        before_img,
+        after_img,
+        mask_boxes=mask_boxes,
+        change_ratio_threshold=change_ratio_threshold,
+        max_tile_diff_threshold=max_tile_diff_threshold,
+    )
 
 
 
