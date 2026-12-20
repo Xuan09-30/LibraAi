@@ -93,5 +93,17 @@
         "barge_in_grace_sec": 0.45,
         "barge_in_false_trigger_limit": 3,
         "barge_in_false_trigger_window_sec": 30.0
+    },
+    "cloud_coach": {
+        "enabled": false,
+        "backend": "vertexai",
+        "model": "gemini-3.8-flash",
+        "project": "",
+        "location": "global",
+        "credentials_path": "",
+        "max_calls_per_job": 2,
+        "timeout_sec": 25.0,
+        "keyring_service": "ProjectLibra",
+        "keyring_key": "gemini_api_key"
     }
 }

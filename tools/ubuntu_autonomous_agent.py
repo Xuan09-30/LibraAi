@@ -218,6 +218,8 @@ class _JobControlState:
     progress_history: List[Dict[str, Any]] = field(default_factory=list)
     last_verified_pointer: Optional[Dict[str, Any]] = None
     repeat_after_success_replanned: bool = False
+    cloud_coach_calls: int = 0
+    cloud_coach_notes: List[Dict[str, Any]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
@@ -249,6 +251,7 @@ class UbuntuAutonomousAgent:
         *,
         memory: Any = None,
         skill_memory: Any = None,
+        cloud_coach: Any = None,
         train_mode: bool = False,
         planner_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         ollama_host: Optional[str] = None,
@@ -268,6 +271,15 @@ class UbuntuAutonomousAgent:
         self.connector_registry = connector_registry
         self.memory = memory
         self.skill_memory = skill_memory
+        if cloud_coach is not None:
+            self.cloud_coach = cloud_coach
+        else:
+            try:
+                from core.cloud_coach import CloudCoach
+
+                self.cloud_coach = CloudCoach()
+            except Exception:
+                self.cloud_coach = None
         self.train_mode = bool(train_mode)
         self.planner_fn = planner_fn
         self.ollama_host = resolve_ollama_host(ollama_host)
@@ -2596,6 +2608,29 @@ class UbuntuAutonomousAgent:
             "goal_reached_auto": bool(goal_reached_auto),
             "summary": done_summary,
         })
+
+        distilled_info: Optional[Dict[str, Any]] = None
+        if st.cloud_coach_notes and self.cloud_coach is not None and hasattr(self.cloud_coach, "distill_success"):
+            try:
+                dist_res = self.cloud_coach.distill_success(
+                    goal=clean_goal,
+                    steps=st.steps,
+                    coach_notes=st.cloud_coach_notes,
+                )
+                distilled_info = {
+                    "written": bool(getattr(dist_res, "written", False)),
+                    "playbook_path": str(getattr(dist_res, "playbook_path", "") or ""),
+                    "lessons_path": str(getattr(dist_res, "lessons_path", "") or ""),
+                    "blocked_reason": str(getattr(dist_res, "blocked_reason", "") or ""),
+                }
+                self._write_audit({
+                    "event": "cloud_coach_distilled",
+                    "job_id": jid,
+                    **distilled_info,
+                })
+            except Exception as exc:
+                logger.debug(f"[UbuntuAgent] CloudCoach distillation skipped: {exc}")
+
         if on_step_callback:
             try:
                 on_step_callback(jid, copy.deepcopy(step_rec))
@@ -2615,9 +2650,96 @@ class UbuntuAutonomousAgent:
             "summary": done_summary,
             "result_artifacts": [{"type": "step_trace", "count": len(st.steps)}],
         }
+        if distilled_info is not None:
+            out["cloud_coach_distilled"] = distilled_info
         with self._lock:
             self._last_run_result = copy.deepcopy(out)
         return out
+
+    def _consult_cloud_coach(
+        self,
+        st: _JobControlState,
+        *,
+        trigger: str,
+        obs: Optional[Dict[str, Any]],
+        step_num: int,
+        detail: str = "",
+    ) -> Optional[str]:
+        """
+        Opt-in Gemini Observer/Rescue Coach hook invoked STRICTLY on failure
+        (`needs_help`, `loop_warning`, or 2nd planner timeout).
+        Always degrades cleanly to None when disabled, unconfigured, or errored.
+        """
+        coach = getattr(self, "cloud_coach", None)
+        if coach is None or not hasattr(coach, "is_enabled") or not coach.is_enabled():
+            return None
+        max_calls = int(getattr(coach, "max_calls_per_job", 2) or 0)
+        if max_calls <= 0 or st.cloud_coach_calls >= max_calls:
+            return None
+        if isinstance(obs, dict) and self._detect_password_prompt(obs):
+            return None
+
+        obs_dict = obs if isinstance(obs, dict) else {}
+        try:
+            res = coach.observe_and_coach(
+                goal=st.goal,
+                trigger=trigger,
+                screenshot_b64=str(obs_dict.get("som_image_b64") or ""),
+                screenshot_img=obs_dict.get("screenshot"),
+                active_window=str(obs_dict.get("active_window") or ""),
+                recent_steps=st.steps[-6:],
+                failure_detail=detail,
+            )
+        except Exception as exc:
+            logger.warning(f"[UbuntuAgent] CloudCoach error ({type(exc).__name__}); continuing locally.")
+            self._write_audit({
+                "event": "cloud_coach_fallback",
+                "job_id": st.job_id,
+                "step": step_num,
+                "trigger": trigger,
+                "reason": f"exception:{type(exc).__name__}",
+            })
+            return None
+
+        if res is not None and getattr(res, "ok", False) and str(getattr(res, "hint", "") or "").strip():
+            hint_txt = str(res.hint).strip()
+            st.cloud_coach_calls += 1
+            note = {
+                "trigger": trigger,
+                "step": step_num,
+                "model": str(getattr(res, "model", "") or ""),
+                "diagnosis": str(getattr(res, "diagnosis", "") or ""),
+                "hint": hint_txt,
+                "lesson_rule": str(getattr(res, "lesson_rule", "") or ""),
+                "playbook_steps": list(getattr(res, "playbook_steps", []) or []),
+            }
+            st.cloud_coach_notes.append(note)
+            steer_msg = f"[Cloud Coach Hint]: {hint_txt}"
+            with st.cond:
+                st.steering_queue.append(steer_msg)
+            if steer_msg not in st.failure_lessons:
+                st.failure_lessons.append(steer_msg)
+            self._write_audit({
+                "event": "cloud_coach_hint",
+                "job_id": st.job_id,
+                "step": step_num,
+                "trigger": trigger,
+                "model": note["model"],
+                "diagnosis": note["diagnosis"],
+                "hint": hint_txt,
+            })
+            return hint_txt
+
+        reason = str(getattr(res, "reason", "") or "no_hint") if res is not None else "no_response"
+        if reason != "disabled":
+            self._write_audit({
+                "event": "cloud_coach_fallback",
+                "job_id": st.job_id,
+                "step": step_num,
+                "trigger": trigger,
+                "reason": reason,
+            })
+        return None
 
     def _plan_next_step(
         self,
@@ -4227,6 +4349,24 @@ class UbuntuAutonomousAgent:
                 if act == "needs_help":
                     st.consecutive_post_pointer_blocks = 0
                     help_msg = str(plan.get("summary") or thought or f"Libra needs your help to continue: {clean_goal}").strip()
+                    if plan_failure_reason not in (
+                        "blocked_by_gaming",
+                        "no_planner_configured",
+                        "password_prompt_detected",
+                        "cancelled",
+                    ):
+                        coach_trigger = "timeout_2nd" if plan_failure_reason == "timeout" else "needs_help"
+                        coach_hint = self._consult_cloud_coach(
+                            st,
+                            trigger=coach_trigger,
+                            obs=obs,
+                            step_num=step_num,
+                            detail=plan_failure_detail or help_msg,
+                        )
+                        if coach_hint:
+                            st.consecutive_planner_failures = 0
+                            current_obs = obs
+                            continue
                     step_timing = self._build_step_timing(timings, plan, step_t0, skill_lookup_extra_ms=step_skill_extra_ms)
                     step_rec = {
                         "step": step_num,
@@ -5343,6 +5483,13 @@ class UbuntuAutonomousAgent:
                                 "loop_kind": loop_kind,
                                 "recent_actions": [list(x) for x in st.recent_action_sigs],
                             })
+                            self._consult_cloud_coach(
+                                st,
+                                trigger="loop_warning",
+                                obs=after_obs,
+                                step_num=step_num,
+                                detail=loop_kind,
+                            )
                         else:
                             judge = (
                                 None

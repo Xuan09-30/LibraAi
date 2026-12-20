@@ -40,3 +40,4 @@ assets/*client_secret*.json
 assets/*_token*.json
 client_secret*.json
 token.json
+assets/vertex_sa.json
