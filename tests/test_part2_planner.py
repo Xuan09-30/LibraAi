@@ -3,7 +3,7 @@ Part 2 Acceptance & Regression Tests for `tools/ubuntu_autonomous_agent.py`.
 
 Covers:
   1. Removal of `_query_ollama_planner` fallback from `UbuntuAutonomousAgent`.
-  2. Cold-load (60.0s) vs warm (20.0s) planner timeouts via `_planner_warm`.
+  2. Cold-load (60.0s) vs warm (40.0s) planner timeouts via `_planner_warm`.
   3. Honest failure escalation: 1st invalid/failed plan -> `"wait"`, 2nd consecutive -> `"needs_help"`,
      and failure-counter reset after a valid plan.
   4. `_build_heuristic_plan` restricted strictly to `parse_messaging_goal` (never fabricating `"done"`).
@@ -136,10 +136,10 @@ def test_cold_and_warm_planner_timeouts(tmp_path):
     assert mm.calls[1]["timeout"] == 60.0
     assert agent._planner_warm is True
 
-    # Subsequent call uses warm timeout (20.0)
+    # Subsequent call uses warm timeout (40.0)
     res3 = agent._plan_next_step("open settings", 3, [], _base_obs(), [])
     assert res3["action"] == "click"
-    assert mm.calls[2]["timeout"] == 20.0
+    assert mm.calls[2]["timeout"] == 40.0
 
 
 @pytest.mark.parametrize(

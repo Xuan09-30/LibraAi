@@ -1,0 +1,141 @@
+# Project Libra — Continuous Master Roadmap
+
+> **Last Updated:** 2026-12-21 **Target Pace:** \~2 hours / day (flexible—finish early and roll straight into the next day/milestone) **Hardware:** Windows 11 Pro (RTX 5060 Ti 16GB VRAM, 31.8GB RAM) · Ubuntu Server (`chenserver`, Tailscale `100.87.162.69`) · Raspberry Pi 4 (Mic + Speaker) · Main PC Webcam **Cloud Budget:** \$80 USD Google Cloud / Gemini credits (claimed in rolling \$10 / RM120 cycles) **Coding Harness:** Antigravity (`AGENTS.md` with curated `pstack` workflow rules)
+
+---
+
+## 1. Core Philosophy: Local-First Execution, Cloud-as-Observer/Coach
+
+**Non-Negotiable Rule:** Local Ollama models remain Libra's **primary executor**. Libra must **never** become dependent on cloud APIs to function, because the \$80 USD credit is finite.
+
+Instead, Gemini is wired strictly as an **Observer, Rescue Coach, and Trainer**:
+
+1. **Local AI Always Goes First:** `qwen3:8b`, `qwen3:14b`, and `qwen2.5vl:7b` handle all everyday chat, routing, and Ubuntu Live steps.
+2. **Gemini Observer (Triggered Only on Failure):** Gemini is called *only* when the local AI hits a `loop_warning`, `needs_help`, repeated timeout, or failed verification. Gemini inspects the screenshot + step trace, diagnoses *why* the local model got stuck, and injects a corrective hint so the local AI can finish the job.
+3. **Permanent Knowledge Distillation (The "Training" Loop):** Whenever Gemini rescues a failed task—or during a weekly review of `logs/ubuntu_agent_audit.jsonl`—it distills the fix into:
+   * A clean, semantic playbook in `assets/vault/ubuntu_skills/` (no raw `x,y` coords, no CAPTCHA skills)
+   * A concise rule in `assets/LESSONS.md`
+   * *Result:* Next time the same task runs, the local AI solves it **100% offline** using the learned skill/lesson. Even after the \$80 credit runs out, Libra keeps everything it learned.
+
+---
+
+## 2. Local Ollama Model Cleanup (16GB RTX 5060 Ti)
+
+Keep only the models that have a distinct role in Libra's VRAM budget, and delete redundant/oversized ones to save disk space and prevent accidental VRAM thrashing:
+
+| Model | Action | Role in Libra |
+| :--- | :--- | :--- |
+| `qwen3:8b` | **KEEP** | Primary daily driver (`fast_chat` + `heavy_research` thinking-mode fallback, \~6.4 GB VRAM @ 8192 ctx, 100% GPU co-resides with vision) |
+| `qwen3:14b` | **DELETED** | Removed 2026-12-21 (`ollama rm qwen3:14b`); `heavy_research` updated to use `qwen3:8b` (`think=True`) |
+| `qwen2.5vl:7b` | **KEEP** | Primary Ubuntu Live vision planner (`vision`, \~5.7 GB VRAM @ 8192 ctx, 100% GPU co-resides with `qwen3:8b`) |
+| `qwen3:1.7b` | **KEEP** | CPU-only Gaming Mode fallback (`game_mode`, 0 GB VRAM) |
+| `nomic-embed-text` | **KEEP** | Vector embeddings for `libra_memory.db` & `libra_rag.db` (\~320 MB VRAM) |
+| `qwen2.5:1.5b` | **DELETED** | Removed 2026-12-21 (`ollama rm qwen2.5:1.5b`, redundant with `qwen3:1.7b`) |
+| `gpt-oss:20b` | **DELETED** | Removed 2026-12-21 (`ollama rm gpt-oss:20b`, too large to co-reside on 16GB VRAM) |
+
+*Ensure Windows user env vars are set for co-residency:* `OLLAMA_MAX_LOADED_MODELS=3`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`.
+
+---
+
+## 3. Scope Decisions (Prioritize vs. Freeze vs. Skip)
+
+* **Prioritize:** Local-first Ubuntu stability, Gemini Observer/Coach loop, Multi-user Web + Tailscale Tier 0 security, `Alt+Space` Spotlight fix, Pi 4 Voice/WoL node, Main PC Camera tool, `chenserver` Cockpit + Nginx Proxy Manager, Netflix-style ML Jellyfin automation.
+* **Freeze (Do NOT touch or build on unless unblocked):** `core/mcp_client.py`, `core/idle_daemon.py`, `core/workspaces.py`, `tools/computer_use_agent.py`, `ui/floating_widget.py`, and `SkillForge` raw `exec()` (disabled until Phase 4 Docker sandboxing).
+* **Skipped / Dropped:** Proxmox, AWS Amplify, `gemma4:26b-a4b`, `Magnitude`, `Strata`, `omp` (Oh My Pi — Antigravity is already the harness), `karpathy/nanochat`.
+
+---
+
+## 4. Execution Phases (Continuous — Roll Forward Anytime)
+
+### Phase 1 (Week 1): Stabilize Local AI, Wire Gemini Observer/Coach & Lock Down Security
+
+*Goal: Fix the Ubuntu Live local timeout/early-exit bugs, wire Gemini as Observer/Coach, port `pstack` into Antigravity, and secure Multi-User Web + Tailscale.*
+
+* \[x\] **Day 1 (Done):** Redeployed `executor_server.py` (`v2.3`) to `chenserver`, cleaned `dir.txt` & `click_im_not_a_robot.md`, merged branch.
+* \[x\] **Day 2 (Done) — Fix Local Ubuntu Loop + Cleanup Ollama Models**
+  1. \[x\] Fixed Ollama `settings.models` back to `C:\Users\chenx\.ollama\models`, deleted stray empty `C:\Users\chenx\blobs` & `C:\Users\chenx\manifests`, deleted `qwen2.5:1.5b`, `gpt-oss:20b`, and `qwen3:14b`, updated `heavy_research` in `core/model_manager.py` to `qwen3:8b` (`think=True`), and verified `ollama ps` shows 100% GPU co-residency (`qwen3:8b` 6.4 GB + `qwen2.5vl:7b` 5.7 GB @ `ctx=8192`).
+  2. \[x\] Fix the **early-exit bug** in `tools/ubuntu_autonomous_agent.py` so the loop terminates immediately when `goal_check.all_satisfied == True` (fixed post-step exclusion of `wait` from completion check, added pre-plan check for `step_num > 1` when no user steering overrides it, added `"browser"` to `_KNOWN_POST_CONDITION_APPS`; 82/82 pytest passed).
+  3. \[x\] Tune the warm Ollama planner timeout (`tools/ubuntu_autonomous_agent.py` `20.0s -> 40.0s` and `core/model_manager.py` default `18.0s -> 40.0s` with existing streaming `cancel_event` cancellation) so local `qwen2.5vl:7b` stops false-timing out.
+* \[ \] **Day 3 — Build the "Gemini Observer & Coach" Module**
+  1. Add a lightweight `core/cloud_coach.py` using your first \$10 Gemini credit (strictly opt-in / graceful fallback if credits = \$0).
+  2. Wire it into `tools/ubuntu_autonomous_agent.py` **only on failure** (`needs_help`, `loop_warning`, or 2nd timeout): Gemini inspects the screenshot + recent steps, returns a corrective hint for the local model, and writes a reusable lesson/skill to `assets/LESSONS.md` or `assets/vault/ubuntu_skills/` once the task succeeds.
+* \[ \] **Day 4 — Port `pstack` into Antigravity + Fix `Alt+Space`**
+  1. \[x\] Port core `pstack` planning, TDD, and review rules into `AGENTS.md` (consolidated from redundant `.antigravity/rules.md`).
+  2. \[ \] Fix `ui/spotlight_bar.py`: reliable `Alt+Space` global hotkey, remove UI-thread sleep, fix `HDESK` handle leak, strip raw `<think>` tags.
+* \[ \] **Day 5 — Fix the 7 Desktop↔Web Breaks**
+  1. Unify Google OAuth config keys (`google_oauth.*`).
+  2. Fix Gaming Shield `set_manual_override` in `ui/gui.py` and Web modal keys in `web/static/app.js`.
+  3. Fix guest invite URL hash (`list_guest_tokens()`), Bug Tracker schema mismatch, `guest_trial_toggled` signal, and Ubuntu Live danger button styling.
+* \[ \] **Day 6 — Tier 0 Security Part 1 (Ubuntu + Multi-Tenant Web)**
+  1. Lock `POST /apps/launch` to a strict GUI allowlist + enforce global emergency-stop lock (S1–S2) and Tailscale/loopback bind check (S3).
+  2. Fix `startswith("chenxuanchuah")` host escalation and remove `"REDACTED"` literals in `core/memory.py` (S4).
+  3. Fix cross-tenant `facts.content` overwrite & `client_scope` leaks (S5), disable `SkillForge` raw `exec()` (S6), add WebSocket `Origin` check (S7), and move shared user/session state into a request-scoped `TurnContext` (S8).
+* \[ \] **Day 7 — Tier 0 Security Part 2 + Logs & Dictation**
+  1. Remove `localStorage` token writes (S9–S10), restrict file bridge extensions + streaming upload size check (S11), stop logging plaintext OTPs (S12), and fix `close_app` substring kill (S15).
+  2. Add `RotatingFileHandler` to `libra_runtime.log`, debounce `FolderWatchdog`, and fix Win64 `core/dictation.py` + `core/briefing.py` `.speak()`.
+
+---
+
+### Phase 2 (Week 2): Raspberry Pi 4 Voice Edge Node + Main PC Camera
+
+*Goal: Speak to your Pi 4 to wake your PC via WoL, forward voice commands to Libra, and add on-demand PC webcam vision.*
+
+* \[ \] **Day 8 — Pi 4 Audio, Wake-Word Service & Voice Lock:** Verify mic/speaker levels on Pi 4, run `openWakeWord` (`Hey_Libra.onnx`) as a systemd service, and train `openWakeWord`'s `custom_verifier_model` on your voice clips (deploy to both Pi 4 and main PC so speakers/friends don't trigger Libra).
+* \[ \] **Day 9 — Voice → Wake-on-LAN ("Open My Desktop"):** Add a lightweight local intent handler on Pi 4 so saying *"open my desktop"* sends the WoL magic packet to your PC's 2.5GbE MAC and confirms aloud via speaker.
+* \[ \] **Day 10 — Pi 4 → PC Handoff & Readiness Poll:** Poll Libra's `/api/health` over Tailscale after WoL, announce *"Desktop is ready,"* and forward voice utterances to Libra's `/api/voice` endpoint while the PC is awake.
+* \[ \] **Day 11 — Pi 4 Offline Fallback (PC Asleep):** When the PC is off, let the Pi 4 handle quick voice questions (weather, reminders, quick Q&A) via Gemini Flash with a clean offline message if credits are exhausted.
+* \[ \] **Day 12 — Main PC Camera Tool (Local-First):** Add an opt-in `camera_snapshot` tool (`opencv-python`) in Libra that captures a frame on demand and runs **local `qwen2.5vl:7b`** first (escalating to Gemini Coach only if the user asks for deeper visual analysis).
+* \[ \] **Day 13 — Weekly Gemini Coach Audit Script:** Build a small script that feeds the week's failed `ubuntu_agent_audit.jsonl` traces to Gemini to generate suggested prompt/skill improvements for your local models.
+* \[ \] **Day 14 — End-to-End Integration + Credit Check:** Test Pi 4 → WoL → Libra → Camera flow; claim your next \$10 credit if your RM120 hold has cleared.
+
+---
+
+### Phase 3 (Week 3): Ubuntu Server Admin + Netflix-Style ML Jellyfin Automation
+
+*Goal: Clean up `chenserver` routing/monitoring and build your ML-curated, storage-smart Jellyfin pipeline.*
+
+* \[ \] **Day 15 — Verify Nginx Proxy Manager + Install Cockpit:** Check if Nginx Proxy Manager is already running in Docker on `chenserver` (or deploy it) to route Jellyfin, Immich, and Cockpit cleanly; install **Cockpit** (`sudo apt install cockpit`, port `9090`).
+* \[ \] **Day 16 — Netflix-Style Jellyfin UI:** Apply a Netflix-style skin (e.g., **Jellyflix** or **ElegantFin** CSS + Home Screen Sections) and deploy **Jellyseerr** (or a lightweight custom companion UI) for browsing trending/recommended titles.
+* \[ \] **Day 17 — Watch-History Collector & ML Recommender:** Build a Python job on `chenserver` that pulls Jellyfin watch history via API, enriches titles with TMDB/AniList metadata, and computes cosine-similarity recommendations + weekly trending anime/movies in SQLite.
+* \[ \] **Day 18 — Auto-Fetcher & New-Episode Scheduler:** Schedule a fetcher (cron/systemd timer + `aria2c`) that grabs new episodes for active shows + top ML picks, names them cleanly for Jellyfin, and triggers a library scan.
+* \[ \] **Day 19 — 30-Day Auto-Evict Storage Janitor:** Build a storage daemon: once a show/movie is **Watched** and untouched for **30 days** (or disk hits 80%), delete the heavy video file while preserving the folder, `.nfo` metadata, poster thumbnail, and a `.strm` placeholder.
+* \[ \] **Day 20 — "Click Thumbnail to Re-Download" Endpoint:** Point `.strm` placeholders to a tiny FastAPI endpoint on `chenserver`: clicking a cleared thumbnail queues an instant re-download, plays a short *"Downloading now..."* clip, and swaps the real file back in automatically.
+* \[ \] **Day 21 — Full Jellyfin Lifecycle Test:** Dry-run watch → ML recommendation → 30-day eviction → click-to-redownload and tune disk thresholds.
+
+---
+
+### Phase 4 (Week 4): Performance, Docker Sandboxing & Homelab Polish
+
+*Goal: Eliminate Libra's threading/SQLite bottlenecks, wire Docker sandboxing, and add homelab monitoring.*
+
+* \[ \] **Day 22 — SQLite WAL Pool & Thread Safety:** Stop `core/memory.py` from opening fresh connections with 64 MB cache per call; unify WAL + `busy_timeout` across `memory.py`, `scheduler.py`, and `habit_learner.py`; lock CUDA TTS.
+* \[ \] **Day 23 — UI Responsiveness & Mobile PWA:** Move `RemoteNodeController` calls off the Qt main thread, pause the Three.js orb when hidden, and fix Mobile PWA tap targets (`>=44px`) + safe-area insets.
+* \[ \] **Day 24 — Clean Pytest + GitHub Actions CI:** Isolate `test_m6_autonomous_vision_learning.py` from live audit logs, split unit vs. GUI pytest runs, pin `requirements.txt`, and add a GitHub Actions workflow.
+* \[ \] **Day 25 — Pi 4 Homelab Monitor (Uptime Kuma):** Deploy **Uptime Kuma** on the Pi 4 to monitor `chenserver`, Windows PC, Jellyfin, Immich, and Libra Web; verify Pi-hole + Tailscale routing.
+* \[ \] **Day 26 — Wire `SkillForge` to Docker Sandbox:** Connect `core/skill_forge.py` to the hardened `Dockerfile.sandbox` runner in `tools/repl_runner.py` so LLM-generated skills can be safely re-enabled.
+* \[ \] **Day 27 — Full System Stress Test:** Run the complete loop offline (local Ollama only) and with Gemini Coach enabled: Pi 4 voice → WoL → Libra Desktop (`Alt+Space` + Ubuntu Live + Camera) → Libra Web on phone → Jellyfin Netflix UI.
+* \[ \] **Day 28 — Billing Check & Next-Phase Planning:** Review Google Cloud Billing usage, claim next \$10 credit if ready, and promote top items from Section 5 into Phase 5.
+
+---
+
+## 5. Issues & Continuous Backlog (Post-Month 1 / Discovered Bugs)
+
+*Log newly discovered bugs, regressions, or future ideas here so they never derail the active task.*
+
+### Discovered Issues
+
+* **2026-12-21 — [RESOLVED] Ollama Server `OLLAMA_MODELS` Misconfigured (`C:\Users\chenx`):** `%LOCALAPPDATA%\Ollama\db.sqlite` had `settings.models = 'C:\Users\chenx'`, causing `ollama list` and `GET /api/tags` to return empty and creating empty `C:\Users\chenx\blobs` & `C:\Users\chenx\manifests`. Updated `settings.models` to `C:\Users\chenx\.ollama\models`, removed the empty stray folders, and verified all remaining models load at 100% GPU.
+
+### Future Phases / Ideas
+
+* \[ \] **Unified Decision Router (Model + Skill Selection):** Replace fragile branches of `core/llm.py`'s regex cascade with a single \~300 ms pre-run decision call (`nomic-embed-text` top-K pre-filter + single structured JSON call on `qwen3:1.7b`/`qwen3:8b` using prompt + active window context) to pick both task difficulty (`qwen3:8b` vs `qwen3:14b` vs `qwen2.5vl:7b`) and the right skill/tool. Benchmark against a 20+ case trap/implicit test suite before swapping over.
+* \[ \] **Split Libra's Monolith Files:** Break up oversized modules into smaller, testable units after Phase 4 CI is green.
+* \[ \] **Revisit Frozen Modules:** Re-evaluate `core/mcp_client.py`, `core/idle_daemon.py`, `core/workspaces.py`, `tools/computer_use_agent.py`, and `ui/floating_widget.py` once core stability and security are locked in.
+
+---
+
+## 6. Rules for Antigravity on This Roadmap
+
+1. **Flexible Pacing:** Focus on the active item first. If it finishes early and tests pass, rolling straight into the next day/milestone is allowed.
+2. **Verify Before Checking Off:** Run relevant `pytest` suites or live checks before marking any item `[x]`.
+3. **Capture Issues Inline:** If a bug or blocker surfaces outside the active item, add it under **Section 5 (Discovered Issues)** instead of silently ignoring it or derailing the current diff.

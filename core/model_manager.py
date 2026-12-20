@@ -139,11 +139,11 @@ MODEL_PROFILES = {
         "description": "Everyday low-latency voice and OS copilot"
     },
     "heavy_research": {
-        "model": "qwen3:14b",
-        "keep_alive": "2m",
+        "model": "qwen3:8b",
+        "keep_alive": "30m",
         "think": True,
-        "vram_estimate_gb": 9.5,
-        "description": "Deep reasoning, architecture, and multi-source research"
+        "vram_estimate_gb": 5.2,
+        "description": "Deep reasoning, architecture, and multi-source research (qwen3:8b thinking mode)"
     },
     "vision": {
         "model": "qwen2.5vl:7b",
@@ -943,7 +943,7 @@ class ModelManager:
         failed_attempts: Optional[List[Dict[str, Any]]] = None,
         train_mode: bool = False,
         subgoal_checklist: Optional[List[Dict[str, Any]]] = None,
-        timeout: float = 18.0,
+        timeout: float = 40.0,
         cancel_event: Optional[threading.Event] = None,
     ) -> Optional[Dict[str, Any]]:
         """

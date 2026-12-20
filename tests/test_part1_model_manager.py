@@ -59,10 +59,10 @@ def test_acquire_model_keeps_fast_chat_and_vision_coresident():
 @pytest.mark.parametrize(
     "profile_key,initial_model,expected_target,expect_evict",
     [
-        ("heavy_research", "qwen3:8b", "qwen3:14b", True),
-        ("heavy_research", "qwen2.5vl:7b", "qwen3:14b", True),
-        ("heavy_research", "qwen3:14b", "qwen3:14b", False),
-        ("heavy_research", "", "qwen3:14b", False),
+        ("heavy_research", "qwen3:8b", "qwen3:8b", False),
+        ("heavy_research", "qwen2.5vl:7b", "qwen3:8b", True),
+        ("heavy_research", "qwen3:14b", "qwen3:8b", True),
+        ("heavy_research", "", "qwen3:8b", False),
         ("game_mode", "qwen3:8b", "qwen3:1.7b", True),
         ("game_mode", "qwen2.5vl:7b", "qwen3:1.7b", True),
         ("game_mode", "qwen3:1.7b", "qwen3:1.7b", False),

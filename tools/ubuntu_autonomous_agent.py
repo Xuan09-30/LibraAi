@@ -134,6 +134,7 @@ _KNOWN_POST_CONDITION_APPS: Dict[str, Tuple[str, ...]] = {
     "google": ("google",),
     "files": ("files", "thunar", "nautilus", "dolphin", "pcmanfm", "file manager"),
     "terminal": ("terminal", "xfce4-terminal", "gnome-terminal", "konsole", "xterm", "bash", "zsh"),
+    "browser": ("chrome", "chromium", "google-chrome", "firefox"),
 }
 _POST_COND_STOPWORDS = frozenset({
     "a", "an", "and", "the", "for", "on", "in", "to", "of", "with", "into", "from",
@@ -2680,7 +2681,7 @@ class UbuntuAutonomousAgent:
         if self.use_llm_planner:
             if st is not None and self._is_cancelled(st):
                 return {"action": "wait", "args": {"seconds": 0.0}, "plan_failure_reason": "cancelled", "thought": "Planner cancelled."}
-            plan_timeout = 60.0 if not self._planner_warm else 20.0
+            plan_timeout = 60.0 if not self._planner_warm else 40.0
             vlm_plan = None
             exc_reason = ""
             exc_detail = ""
@@ -4009,6 +4010,44 @@ class UbuntuAutonomousAgent:
                     current_obs = None
                     continue
 
+                # Phase: pre-plan goal completion check (after step 1, when no user steering overrides it)
+                if step_num > 1 and not steering and not self._is_cancelled(st):
+                    pre_plan_progress = self._goal_progress_check(clean_goal, obs, st.steps)
+                    if pre_plan_progress.get("all_satisfied"):
+                        pre_status_tag, pre_verify_reason = self._verify_done_post_condition(
+                            clean_goal,
+                            obs,
+                            st,
+                            {"action": "done", "summary": f"Goal reached at step {step_num}"},
+                            post_condition=eff_post_condition,
+                        )
+                        if pre_status_tag != "failed":
+                            is_v = pre_status_tag == "verified"
+                            pre_win_title = str(obs.get("active_window") or "").strip()
+                            pre_step_timing = self._build_step_timing(
+                                timings,
+                                {},
+                                step_t0,
+                                skill_lookup_extra_ms=0.0,
+                            )
+                            return self._finalize_completed_goal(
+                                jid=jid,
+                                clean_goal=clean_goal,
+                                step_num=step_num,
+                                st=st,
+                                done_summary=f"Goal reached at step {step_num}: {clean_goal}",
+                                is_verified=is_v,
+                                verify_reason=pre_verify_reason,
+                                window_title=pre_win_title,
+                                step_timing=pre_step_timing,
+                                eff_train_mode=eff_train_mode,
+                                eff_post_condition=eff_post_condition,
+                                save_skill_allowed=is_v,
+                                goal_reached_auto=True,
+                                thought=f"Goal reached at step {step_num}",
+                                on_step_callback=on_step_callback,
+                            )
+
                 # Phase: plan
                 if self._is_cancelled(st):
                     break
@@ -5219,7 +5258,7 @@ class UbuntuAutonomousAgent:
                     and not post_observe_err
                     and not self._is_cancelled(st)
                     and not st.paused
-                    and act not in ("wait", "needs_help", "done")
+                    and act not in ("needs_help", "done")
                     and not self._detect_password_prompt(after_obs)
                 ):
                     post_progress = self._goal_progress_check(clean_goal, after_obs, st.steps)
@@ -5252,7 +5291,7 @@ class UbuntuAutonomousAgent:
                                 thought=f"Goal reached at step {step_num}",
                                 on_step_callback=on_step_callback,
                             )
-                    elif post_progress.get("inconclusive") and (step_num % 3 == 0):
+                    elif act != "wait" and post_progress.get("inconclusive") and (step_num % 3 == 0):
                         judge = self._judge_goal_completion(clean_goal, after_obs, st.steps, st)
                         if isinstance(judge, dict) and judge.get("complete") is True:
                             j_reason = str(judge.get("reason") or "Completion judge confirmed goal").strip()

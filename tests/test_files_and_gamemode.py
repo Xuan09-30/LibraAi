@@ -95,9 +95,9 @@ def run_tests():
         print(f"  [FAIL] Test 2: normal_ok={normal_ok}, traversal_ok={traversal_ok}")
 
     # -------------------------------------------------------------
-    # Test 3: VRAM Swapper & qwen3:14b Deep Research Routing
+    # Test 3: VRAM Swapper & Deep Research Routing (qwen3:8b thinking mode)
     # -------------------------------------------------------------
-    print("\n[RUNNING] Test 3: VRAM Swapper & qwen3:14b Deep Research Routing...")
+    print("\n[RUNNING] Test 3: VRAM Swapper & Deep Research Routing (qwen3:8b)...")
     # Fresh LLM instance
     llm_vram = LocalLLM()
     # Initial state
@@ -114,15 +114,14 @@ def run_tests():
     t3_pass = (
         research_plan.get("action") == "deep_research"
         and research_plan.get("profile") == "heavy_research"
-        and research_plan.get("model") == "qwen3:14b"
+        and research_plan.get("model") == "qwen3:8b"
         and model_spec.get("think") is True
-        and len(llm_vram.model_mgr.eviction_history) > initial_evictions
-        and llm_vram.model_mgr.eviction_history[-1]["evicted"] == "qwen3:8b"
+        and len(llm_vram.model_mgr.eviction_history) == initial_evictions
     )
 
     if t3_pass:
         passed += 1
-        print("  [PASS] Test 3: Deep research routing, qwen3:14b target, think=True, and 8B VRAM eviction verified.")
+        print("  [PASS] Test 3: Deep research routing, qwen3:8b fallback, think=True, and no unnecessary eviction verified.")
     else:
         print(f"  [FAIL] Test 3: action={research_plan.get('action')}, model={research_plan.get('model')}, evictions={llm_vram.model_mgr.eviction_history}")
 
