@@ -13,13 +13,14 @@ import ctypes
 from ctypes import wintypes
 import importlib.util
 import os
+import re
 import sys
 import threading
 import time
 from typing import Optional
 
 import requests
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QEventLoop, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QGuiApplication, QKeyEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -64,18 +65,44 @@ MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
+VK_MENU = 0x12
 VK_SPACE = 0x20
 VK_CONTROL = 0x11
 VK_C = 0x43
 VK_V = 0x56
 VK_L = 0x4C
 WM_QUIT = 0x0012
+WM_CANCELMODE = 0x001F
 WM_HOTKEY = 0x0312
+SW_SHOW = 5
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_SHOWWINDOW = 0x0040
+DESKTOP_ACCESS = 0x01FF
 HOTKEY_ID_SPOTLIGHT = 9001
 HOTKEY_ID_SPOTLIGHT_FALLBACK = 9002
 
 KEYEVENTF_KEYUP = 0x0002
 INPUT_KEYBOARD = 1
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*", re.IGNORECASE | re.DOTALL)
+_ORPHAN_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def strip_think_tags(text: Optional[str]) -> str:
+    """
+    Removes raw `<think>...</think>` blocks (including multiline, repeated,
+    unclosed `<think>...` tails, and orphan `</think>` tags) from model output.
+    """
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", str(text))
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    cleaned = _ORPHAN_CLOSE_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
+
 
 if sys.platform == "win32":
     try:
@@ -90,6 +117,14 @@ if sys.platform == "win32":
         user32.PostThreadMessageW.restype = wintypes.BOOL
         user32.PostQuitMessage.argtypes = [ctypes.c_int]
         user32.PostQuitMessage.restype = None
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenDesktopW.restype = wintypes.HANDLE
+        user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+        user32.SetThreadDesktop.restype = wintypes.BOOL
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
     except Exception:
         pass
 
@@ -121,6 +156,112 @@ def _is_spotlight_gaming_mode_active() -> bool:
         return bool(get_vram_governor().is_gaming_lite_mode())
     except Exception:
         return False
+
+
+def _attach_thread_to_input_desktop(u32=None) -> bool:
+    """
+    Attaches the calling Win32 thread to the active input desktop (falling back to
+    the 'Default' desktop) and guarantees `CloseDesktop(hdesk)` runs in `finally`
+    so no kernel HDESK handle is ever leaked. Never closes a `GetThreadDesktop` handle.
+    """
+    if sys.platform != "win32":
+        return False
+    u32 = u32 or ctypes.windll.user32
+    h_desk = None
+    try:
+        try:
+            h_desk = u32.OpenInputDesktop(0, False, DESKTOP_ACCESS)
+        except Exception:
+            h_desk = None
+        if not h_desk:
+            h_desk = u32.OpenDesktopW("Default", 0, False, DESKTOP_ACCESS)
+        if not h_desk:
+            return False
+        return bool(u32.SetThreadDesktop(h_desk))
+    except Exception:
+        return False
+    finally:
+        if h_desk:
+            try:
+                u32.CloseDesktop(h_desk)
+            except Exception:
+                pass
+
+
+def _release_hotkey_modifiers(u32=None) -> None:
+    """Releases Alt and Space via SendInput KEYUP so Windows does not open the native system menu."""
+    if sys.platform != "win32" or _is_spotlight_gaming_mode_active():
+        return
+    u32 = u32 or ctypes.windll.user32
+    inputs = [
+        INPUT(type=INPUT_KEYBOARD, u=INPUT_UNION(ki=KEYBDINPUT(wVk=VK_SPACE, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=None))),
+        INPUT(type=INPUT_KEYBOARD, u=INPUT_UNION(ki=KEYBDINPUT(wVk=VK_MENU, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=None))),
+    ]
+    inp_array = (INPUT * 2)(*inputs)
+    try:
+        u32.SendInput(2, ctypes.byref(inp_array), ctypes.sizeof(INPUT))
+    except Exception:
+        pass
+
+
+def _force_foreground_window(hwnd: int, prev_hwnd: Optional[int] = None, u32=None, k32=None) -> bool:
+    """
+    Reliably raises and focuses `hwnd` above active Windows apps by temporarily
+    attaching input threads (`AttachThreadInput`) inside try/finally alongside
+    topmost Z-order placement and `SetForegroundWindow`.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    u32 = u32 or ctypes.windll.user32
+    k32 = k32 or ctypes.windll.kernel32
+    attached = False
+    cur_tid = 0
+    fg_tid = 0
+    try:
+        fg_hwnd = u32.GetForegroundWindow() or prev_hwnd
+        cur_tid = int(k32.GetCurrentThreadId())
+        if fg_hwnd and int(fg_hwnd) != int(hwnd):
+            fg_tid = int(u32.GetWindowThreadProcessId(fg_hwnd, None))
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(u32.AttachThreadInput(cur_tid, fg_tid, True))
+        u32.ShowWindow(hwnd, SW_SHOW)
+        try:
+            u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        except Exception:
+            pass
+        try:
+            u32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+        ok = bool(u32.SetForegroundWindow(hwnd))
+        try:
+            u32.SetActiveWindow(hwnd)
+        except Exception:
+            pass
+        return ok
+    except Exception:
+        return False
+    finally:
+        if attached and cur_tid and fg_tid:
+            try:
+                u32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+
+
+def _qt_nonblocking_delay(ms: int) -> None:
+    """
+    Non-blocking Qt event-loop delay backed by `QTimer.singleShot` so the UI
+    thread never blocks on `time.sleep(...)`.
+    """
+    delay_ms = max(0, int(ms))
+    if delay_ms <= 0:
+        return
+    if QApplication.instance() is None:
+        return
+    loop = QEventLoop()
+    QTimer.singleShot(delay_ms, loop.quit)
+    loop.exec()
 
 
 def _synthesize_key_combo(vk_modifier: int, vk_key: int):
@@ -165,12 +306,7 @@ class GlobalHotkeyThread(QThread):
         except Exception:
             self._win32_thread_id = None
 
-        try:
-            h_desk = u32.OpenDesktopW("Default", 0, False, 0x01FF)
-            if h_desk:
-                u32.SetThreadDesktop(h_desk)
-        except Exception:
-            pass
+        _attach_thread_to_input_desktop(u32)
 
         success1 = u32.RegisterHotKey(None, HOTKEY_ID_SPOTLIGHT, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
         success2 = u32.RegisterHotKey(
@@ -189,18 +325,25 @@ class GlobalHotkeyThread(QThread):
             return
 
         msg = wintypes.MSG()
-        while self._running:
-            res = u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if not isinstance(res, int) or res <= 0:
-                break
-            if msg.message == WM_HOTKEY and msg.wParam in (HOTKEY_ID_SPOTLIGHT, HOTKEY_ID_SPOTLIGHT_FALLBACK):
-                self._safe_trigger()
-            u32.TranslateMessage(ctypes.byref(msg))
-            u32.DispatchMessageW(ctypes.byref(msg))
-
-        u32.UnregisterHotKey(None, HOTKEY_ID_SPOTLIGHT)
-        u32.UnregisterHotKey(None, HOTKEY_ID_SPOTLIGHT_FALLBACK)
-        self._win32_thread_id = None
+        try:
+            while self._running:
+                res = u32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if not isinstance(res, int) or res <= 0:
+                    break
+                if msg.message == WM_HOTKEY and msg.wParam in (HOTKEY_ID_SPOTLIGHT, HOTKEY_ID_SPOTLIGHT_FALLBACK):
+                    self._safe_trigger()
+                u32.TranslateMessage(ctypes.byref(msg))
+                u32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            try:
+                u32.UnregisterHotKey(None, HOTKEY_ID_SPOTLIGHT)
+            except Exception:
+                pass
+            try:
+                u32.UnregisterHotKey(None, HOTKEY_ID_SPOTLIGHT_FALLBACK)
+            except Exception:
+                pass
+            self._win32_thread_id = None
 
     def stop(self):
         self._running = False
@@ -317,7 +460,7 @@ class SpotlightBar(QWidget):
         self.action_row.addStretch()
 
         self.replace_btn = QPushButton("Replace selection")
-        self.replace_btn.clicked.connect(self.inject_replacement)
+        self.replace_btn.clicked.connect(lambda: self.inject_replacement(async_dispatch=True))
         self.replace_btn.hide()
         self.action_row.addWidget(self.replace_btn)
 
@@ -440,14 +583,33 @@ class SpotlightBar(QWidget):
             pass
         return "qwen3:8b", {"temperature": 0.2, "num_ctx": get_model_num_ctx("qwen3:8b")}
 
+    def _dismiss_spotlight(self, restore_focus: bool = True):
+        """Hides the Spotlight HUD and optionally restores focus to the prior foreground window."""
+        self.hide()
+        if restore_focus and sys.platform == "win32" and self.prev_hwnd:
+            try:
+                _force_foreground_window(int(self.prev_hwnd))
+            except Exception:
+                pass
+
     def trigger_spotlight(self):
         """Called when Alt + Space or Ctrl + Shift + L global hotkey fires."""
         if self.isVisible():
-            self.hide()
+            self._dismiss_spotlight(restore_focus=True)
             return
 
         if sys.platform == "win32":
-            self.prev_hwnd = ctypes.windll.user32.GetForegroundWindow()
+            try:
+                u32 = ctypes.windll.user32
+                self.prev_hwnd = u32.GetForegroundWindow()
+                # Dismiss any native Windows Alt+Space system menu on the active app
+                if self.prev_hwnd:
+                    try:
+                        u32.PostMessageW(self.prev_hwnd, WM_CANCELMODE, 0, 0)
+                    except Exception:
+                        pass
+            except Exception:
+                self.prev_hwnd = None
 
         self.active_selection = self._capture_active_selection()
         if self.active_selection:
@@ -477,13 +639,11 @@ class SpotlightBar(QWidget):
         if sys.platform == "win32":
             try:
                 hwnd = int(self.winId())
-                ctypes.windll.user32.ShowWindow(hwnd, 5)
-                ctypes.windll.user32.SetForegroundWindow(hwnd)
-                ctypes.windll.user32.SetActiveWindow(hwnd)
+                _force_foreground_window(hwnd, prev_hwnd=self.prev_hwnd)
             except Exception:
                 pass
 
-        self.input_field.setFocus()
+        self.input_field.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def pause_hotkeys(self):
         if getattr(self, "hotkey_thread", None):
@@ -520,16 +680,14 @@ class SpotlightBar(QWidget):
             except Exception:
                 pass
 
-        if sys.platform == "win32":
-            ctypes.windll.user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
-            ctypes.windll.user32.keybd_event(0x20, 0, KEYEVENTF_KEYUP, 0)
+        _release_hotkey_modifiers()
 
         if clipboard:
             clipboard.clear()
-        time.sleep(0.01)
+        _qt_nonblocking_delay(10)
 
         _synthesize_key_combo(VK_CONTROL, VK_C)
-        time.sleep(0.035)
+        _qt_nonblocking_delay(35)
 
         captured = clipboard.text() if clipboard else ""
         if prev_clipboard and clipboard:
@@ -544,7 +702,7 @@ class SpotlightBar(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key.Key_Escape:
-            self.hide()
+            self._dismiss_spotlight(restore_focus=True)
         else:
             super().keyPressEvent(event)
 
@@ -595,21 +753,25 @@ class SpotlightBar(QWidget):
                     "or conversational markdown wrappers unless code blocks were originally present."
                 )
                 user_msg = f"User Request: {prompt}\n\nSelection to transform:\n{selection}"
+                payload = {
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "stream": False,
+                    "options": opts,
+                }
+                if "qwen3" in model_name.lower():
+                    payload["think"] = False
                 resp = requests.post(
                     f"{self.ollama_url}/api/chat",
-                    json={
-                        "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": sys_prompt},
-                            {"role": "user", "content": user_msg},
-                        ],
-                        "stream": False,
-                        "options": opts,
-                    },
+                    json=payload,
                     timeout=20,
                 )
                 if resp.status_code == 200:
-                    out = resp.json().get("message", {}).get("content", "").strip()
+                    raw_out = resp.json().get("message", {}).get("content", "")
+                    out = strip_think_tags(raw_out)
                     self.transform_ready.emit(out)
                 else:
                     self.error_ready.emit(f"Ollama error: HTTP {resp.status_code}")
@@ -619,11 +781,11 @@ class SpotlightBar(QWidget):
         threading.Thread(target=_worker, daemon=True, name="SpotlightTransform").start()
 
     def _on_transform_complete(self, replacement: str):
-        self.output_box.setPlainText(replacement)
+        self.output_box.setPlainText(strip_think_tags(replacement))
         self.replace_btn.setFocus()
 
     def _on_explanation_complete(self, text: str):
-        self.output_box.setPlainText(text)
+        self.output_box.setPlainText(strip_think_tags(text))
 
     def _on_worker_error(self, message: str):
         self.output_box.setPlainText(message)
@@ -641,24 +803,28 @@ class SpotlightBar(QWidget):
         def _worker():
             try:
                 context_part = f"\nContext:\n{selection}\n" if selection else ""
+                payload = {
+                    "model": model_name,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "You are Libra, a local desktop AI assistant. Provide concise, direct answers.",
+                        },
+                        {"role": "user", "content": f"{prompt}{context_part}"},
+                    ],
+                    "stream": False,
+                    "options": opts,
+                }
+                if "qwen3" in model_name.lower():
+                    payload["think"] = False
                 resp = requests.post(
                     f"{self.ollama_url}/api/chat",
-                    json={
-                        "model": model_name,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": "You are Libra, a local desktop AI assistant. Provide concise, direct answers.",
-                            },
-                            {"role": "user", "content": f"{prompt}{context_part}"},
-                        ],
-                        "stream": False,
-                        "options": opts,
-                    },
+                    json=payload,
                     timeout=20,
                 )
                 if resp.status_code == 200:
-                    out = resp.json().get("message", {}).get("content", "").strip()
+                    raw_out = resp.json().get("message", {}).get("content", "")
+                    out = strip_think_tags(raw_out)
                     self.explanation_ready.emit(out)
                 else:
                     self.error_ready.emit(f"Inference error: HTTP {resp.status_code}")
@@ -667,31 +833,54 @@ class SpotlightBar(QWidget):
 
         threading.Thread(target=_worker, daemon=True, name="SpotlightExplain").start()
 
-    def inject_replacement(self):
-        """Restores foreground focus to target window and injects replacement via Ctrl + V."""
-        replacement = self.output_box.toPlainText()
+    def inject_replacement(self, async_dispatch: bool = False):
+        """
+        Restores foreground focus to target window and injects sanitized replacement via Ctrl + V
+        without blocking the Qt UI thread on `time.sleep`.
+        """
+        replacement = strip_think_tags(self.output_box.toPlainText())
         if not replacement or sys.platform != "win32":
             return
 
         self.hide()
-        if self.prev_hwnd:
-            ctypes.windll.user32.SetForegroundWindow(self.prev_hwnd)
-            time.sleep(0.05)
-
         clipboard = QApplication.clipboard()
         prev_clip = clipboard.text() if clipboard else ""
+
+        if self.prev_hwnd:
+            _force_foreground_window(int(self.prev_hwnd))
+
+        if async_dispatch:
+            def _step_set_clipboard():
+                if clipboard:
+                    clipboard.setText(replacement)
+                QTimer.singleShot(20, _step_paste)
+
+            def _step_paste():
+                _synthesize_key_combo(VK_CONTROL, VK_V)
+                QTimer.singleShot(50, _step_restore)
+
+            def _step_restore():
+                if prev_clip and clipboard:
+                    clipboard.setText(prev_clip)
+
+            QTimer.singleShot(50 if self.prev_hwnd else 0, _step_set_clipboard)
+            return
+
+        if self.prev_hwnd:
+            _qt_nonblocking_delay(50)
+
         if clipboard:
             clipboard.setText(replacement)
-        time.sleep(0.02)
+        _qt_nonblocking_delay(20)
 
         _synthesize_key_combo(VK_CONTROL, VK_V)
-        time.sleep(0.05)
+        _qt_nonblocking_delay(50)
 
         if prev_clip and clipboard:
             clipboard.setText(prev_clip)
 
     def copy_output(self):
-        text = self.output_box.toPlainText()
+        text = strip_think_tags(self.output_box.toPlainText())
         if text:
             clipboard = QApplication.clipboard()
             if clipboard:

@@ -59,9 +59,9 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
 * \[x\] **Day 3 (Done) — Build the "Gemini Observer & Coach" Module**
   1. \[x\] Added `core/cloud_coach.py` using `google-genai` (`gemini-3.8-flash` default, configurable in `config.json` with `cloud_coach.enabled: false`), key lookup via OS keyring -> `config.local.json` -> `GEMINI_API_KEY`, and graceful offline fallback on missing key/SDK/quota/network errors.
   2. \[x\] Wired into `tools/ubuntu_autonomous_agent.py` strictly on failure (`needs_help`, `loop_warning`, or 2nd planner timeout): injects corrective hint for local Ollama and distills semantic playbooks (`assets/vault/ubuntu_skills/`) + concise rules (`assets/LESSONS.md`) on coached success while blocking raw `x,y` coordinates and CAPTCHA flows (50/50 pytest passed).
-* \[ \] **Day 4 — Port `pstack` into Antigravity + Fix `Alt+Space`**
+* \[x\] **Day 4 (Done) — Port `pstack` into Antigravity + Fix `Alt+Space`**
   1. \[x\] Port core `pstack` planning, TDD, and review rules into `AGENTS.md` (consolidated from redundant `.antigravity/rules.md`).
-  2. \[ \] Fix `ui/spotlight_bar.py`: reliable `Alt+Space` global hotkey, remove UI-thread sleep, fix `HDESK` handle leak, strip raw `<think>` tags.
+  2. \[x\] Fixed `ui/spotlight_bar.py`: reliable `Alt+Space` global hotkey + `AttachThreadInput` / `SetForegroundWindow` / `WM_CANCELMODE` focus & toggle handling, removed all UI-thread `time.sleep` calls (replaced with `QTimer.singleShot` / non-blocking Qt delay), fixed `HDESK` handle leak (`CloseDesktop` in `finally`), and stripped raw `<think>...</think>` (including multiline/unclosed) tags before UI render and paste (46/46 pytest passed).
 * \[ \] **Day 5 — Fix the 7 Desktop↔Web Breaks**
   1. Unify Google OAuth config keys (`google_oauth.*`).
   2. Fix Gaming Shield `set_manual_override` in `ui/gui.py` and Web modal keys in `web/static/app.js`.
