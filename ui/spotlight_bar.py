@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -83,11 +84,27 @@ SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_SHOWWINDOW = 0x0040
 DESKTOP_ACCESS = 0x01FF
+GW_HWNDNEXT = 2
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+DWMWA_CLOAKED = 14
 HOTKEY_ID_SPOTLIGHT = 9001
 HOTKEY_ID_SPOTLIGHT_FALLBACK = 9002
 
 KEYEVENTF_KEYUP = 0x0002
 INPUT_KEYBOARD = 1
+
+_SHELL_WINDOW_CLASSES = frozenset({
+    "progman",
+    "workerw",
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+    "windows.ui.core.corewindow",
+    "dv2controlhost",
+    "msctfime ui",
+    "ime",
+})
 
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*", re.IGNORECASE | re.DOTALL)
@@ -95,7 +112,8 @@ _ORPHAN_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 _VISUAL_FOLLOWUP_RE = re.compile(
     r"\b(?:screen|window|see|seeing|look|looking|read|showing|visible|screenshot|image|"
     r"chart|graph|table|button|icon|menu|top|bottom|left|right|color|highlight|"
-    r"this page|on here|what is this|what's on|whats on|error message)\b",
+    r"this page|on here|what is this|what's on|whats on|error message|"
+    r"how about now|what about now|now|what am i looking|behind you)\b",
     re.IGNORECASE,
 )
 MAX_WINDOW_CAPTURE_WIDTH = 896
@@ -376,6 +394,144 @@ def _grab_bbox_in_memory(bbox: Tuple[int, int, int, int]):
     return result.get("image")
 
 
+def _exclude_window_from_capture(hwnd: int, u32=None) -> bool:
+    """Marks `hwnd` with WDA_EXCLUDEFROMCAPTURE (0x11) so screenshots never capture Spotlight itself."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    u32 = u32 or ctypes.windll.user32
+    try:
+        return bool(u32.SetWindowDisplayAffinity(int(hwnd), WDA_EXCLUDEFROMCAPTURE))
+    except Exception:
+        return False
+
+
+def _get_window_metadata(hwnd: Optional[int], u32=None) -> Tuple[str, str]:
+    """Lightweight metadata-only lookup returning `(app_name, window_title)` for `hwnd` (never captures pixels)."""
+    if sys.platform != "win32" or not hwnd:
+        return "", ""
+    u32 = u32 or ctypes.windll.user32
+    title = ""
+    try:
+        length = int(u32.GetWindowTextLengthW(hwnd))
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            u32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+    except Exception:
+        title = ""
+
+    app_name = ""
+    try:
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            from tools.window_context import APP_FRIENDLY_NAMES, _get_safe_process_name
+
+            proc_name = _get_safe_process_name(int(pid.value))
+            if proc_name:
+                friendly = APP_FRIENDLY_NAMES.get(proc_name.lower())
+                app_name = friendly[0] if friendly else proc_name.removesuffix(".exe")
+    except Exception:
+        app_name = ""
+
+    return app_name, title
+
+
+def _is_window_cloaked(hwnd: int, dwmapi=None) -> bool:
+    """Returns True if a UWP/modern Windows window is DWM-cloaked (hidden on another virtual desktop)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        dwm = dwmapi or ctypes.windll.dwmapi
+        cloaked = wintypes.DWORD(0)
+        hr = dwm.DwmGetWindowAttribute(
+            int(hwnd),
+            DWMWA_CLOAKED,
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return int(hr) == 0 and bool(cloaked.value)
+    except Exception:
+        return False
+
+
+def _get_window_behind_spotlight(
+    spotlight_hwnd: Optional[int],
+    *,
+    u32=None,
+    dwmapi=None,
+    max_walk: int = 256,
+) -> Optional[int]:
+    """
+    Walks the Win32 Z-order (`GetWindow(hwnd, GW_HWNDNEXT)`) starting from `spotlight_hwnd`
+    and returns the top visible, non-cloaked, non-tool, non-shell app window directly behind Spotlight.
+    """
+    if sys.platform != "win32" or not spotlight_hwnd:
+        return None
+    u32 = u32 or ctypes.windll.user32
+    seen = {int(spotlight_hwnd)}
+    try:
+        cur = u32.GetWindow(int(spotlight_hwnd), GW_HWNDNEXT)
+    except Exception:
+        return None
+
+    steps = 0
+    while cur and steps < max_walk:
+        steps += 1
+        cur_int = int(cur)
+        if cur_int in seen:
+            break
+        seen.add(cur_int)
+
+        try:
+            if not u32.IsWindowVisible(cur_int) or u32.IsIconic(cur_int):
+                cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+                continue
+
+            try:
+                ex_style = int(u32.GetWindowLongW(cur_int, GWL_EXSTYLE))
+                if ex_style & WS_EX_TOOLWINDOW:
+                    cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+                    continue
+            except Exception:
+                pass
+
+            if _is_window_cloaked(cur_int, dwmapi=dwmapi):
+                cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+                continue
+
+            try:
+                cls_buf = ctypes.create_unicode_buffer(128)
+                if u32.GetClassNameW(cur_int, cls_buf, 128) > 0:
+                    if cls_buf.value.strip().lower() in _SHELL_WINDOW_CLASSES:
+                        cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+                        continue
+            except Exception:
+                pass
+
+            title_len = int(u32.GetWindowTextLengthW(cur_int))
+            if title_len <= 0:
+                cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+                continue
+
+            rect = _RECT()
+            if u32.GetWindowRect(cur_int, ctypes.byref(rect)):
+                if (rect.right - rect.left) < MIN_WINDOW_CAPTURE_DIM or (rect.bottom - rect.top) < MIN_WINDOW_CAPTURE_DIM:
+                    cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+                    continue
+
+            return cur_int
+        except Exception:
+            pass
+
+        try:
+            cur = u32.GetWindow(cur_int, GW_HWNDNEXT)
+        except Exception:
+            break
+
+    return None
+
+
 def capture_window_context(
     hwnd: Optional[int],
     *,
@@ -400,32 +556,8 @@ def capture_window_context(
 
     u32 = u32 or ctypes.windll.user32
     try:
-        # 1. Window title
-        title = ""
-        try:
-            length = int(u32.GetWindowTextLengthW(hwnd))
-            if length > 0:
-                buf = ctypes.create_unicode_buffer(length + 1)
-                u32.GetWindowTextW(hwnd, buf, length + 1)
-                title = buf.value.strip()
-        except Exception:
-            title = ""
+        app_name, title = _get_window_metadata(hwnd, u32=u32)
         ctx["window_title"] = title
-
-        # 2. Process / friendly app name (anti-cheat safe via window_context)
-        app_name = ""
-        try:
-            pid = wintypes.DWORD(0)
-            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value:
-                from tools.window_context import APP_FRIENDLY_NAMES, _get_safe_process_name
-
-                proc_name = _get_safe_process_name(int(pid.value))
-                if proc_name:
-                    friendly = APP_FRIENDLY_NAMES.get(proc_name.lower())
-                    app_name = friendly[0] if friendly else proc_name.removesuffix(".exe")
-        except Exception:
-            app_name = ""
         ctx["app_name"] = app_name
 
         # 3. Skip screenshot if minimized or Gaming Mode is active
@@ -574,6 +706,8 @@ class SpotlightBar(QWidget):
         self.theme = theme
         self.prev_hwnd: Optional[int] = None
         self._last_captured_hwnd: Optional[int] = None
+        self._last_screenshot_hwnd: Optional[int] = None
+        self._last_screenshot_title: str = ""
         self.active_selection: str = ""
         try:
             from core.model_manager import resolve_ollama_host
@@ -607,6 +741,16 @@ class SpotlightBar(QWidget):
         self.error_ready.connect(self._on_worker_error)
 
         self.init_ui()
+        if sys.platform == "win32":
+            try:
+                _exclude_window_from_capture(int(self.winId()))
+            except Exception:
+                pass
+
+        # Metadata-only timer (never captures screenshots) while Spotlight is visible
+        self._window_poll_timer = QTimer(self)
+        self._window_poll_timer.setInterval(450)
+        self._window_poll_timer.timeout.connect(self._poll_behind_window_metadata)
 
         self.hotkey_thread: Optional[GlobalHotkeyThread] = GlobalHotkeyThread(self)
         self.hotkey_thread.hotkey_triggered.connect(self.trigger_spotlight)
@@ -624,31 +768,44 @@ class SpotlightBar(QWidget):
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(10)
 
-        # 1. Top row: Window context badge + Selection pill + New Chat + hint
-        self.top_row = QHBoxLayout()
+        # 1. Fixed-height header bar: Window context badge + Selection pill + New Chat + hint
+        self.header_bar = QWidget(self.container)
+        self.header_bar.setFixedHeight(32)
+        self.header_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.top_row = QHBoxLayout(self.header_bar)
+        self.top_row.setContentsMargins(0, 0, 0, 0)
         self.top_row.setSpacing(8)
 
-        self.window_pill = QLabel("")
+        self.window_pill = QLabel("", self.header_bar)
+        self.window_pill.setFixedHeight(24)
+        self.window_pill.setWordWrap(False)
+        self.window_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.window_pill.hide()
-        self.top_row.addWidget(self.window_pill)
+        self.top_row.addWidget(self.window_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.pill_btn = QPushButton("")
+        self.pill_btn = QPushButton("", self.header_bar)
+        self.pill_btn.setFixedHeight(24)
+        self.pill_btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.pill_btn.setToolTip("Click to remove captured selection context")
         self.pill_btn.clicked.connect(self.clear_selection)
         self.pill_btn.hide()
-        self.top_row.addWidget(self.pill_btn)
+        self.top_row.addWidget(self.pill_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.top_row.addStretch()
+        self.top_row.addStretch(1)
 
-        self.new_chat_btn = QPushButton("New Chat")
+        self.new_chat_btn = QPushButton("New Chat", self.header_bar)
+        self.new_chat_btn.setFixedHeight(24)
+        self.new_chat_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.new_chat_btn.setToolTip("Clear Spotlight conversation and re-capture active window (Ctrl+L)")
         self.new_chat_btn.clicked.connect(self.new_chat)
-        self.top_row.addWidget(self.new_chat_btn)
+        self.top_row.addWidget(self.new_chat_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.esc_hint = QLabel("Esc · Ctrl+L new")
-        self.top_row.addWidget(self.esc_hint)
+        self.esc_hint = QLabel("Esc · Ctrl+L new", self.header_bar)
+        self.esc_hint.setFixedHeight(24)
+        self.esc_hint.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.top_row.addWidget(self.esc_hint, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        layout.addLayout(self.top_row)
+        layout.addWidget(self.header_bar, stretch=0)
 
         # 2. Input Box
         input_row = QHBoxLayout()
@@ -667,14 +824,16 @@ class SpotlightBar(QWidget):
         self.input_field.returnPressed.connect(self.on_submit)
         input_row.addWidget(self.input_field, stretch=1)
 
-        layout.addLayout(input_row)
+        layout.addLayout(input_row, stretch=0)
 
         # 3. Scrollable Multi-Turn Chat Transcript
         self.output_box = QTextEdit()
         self.output_box.setReadOnly(True)
-        self.output_box.setFixedHeight(250)
+        self.output_box.setMinimumHeight(180)
+        self.output_box.setMaximumHeight(280)
+        self.output_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.output_box.hide()
-        layout.addWidget(self.output_box)
+        layout.addWidget(self.output_box, stretch=1)
 
         # 4. Action bar
         self.action_row = QHBoxLayout()
@@ -691,10 +850,11 @@ class SpotlightBar(QWidget):
         self.copy_btn.hide()
         self.action_row.addWidget(self.copy_btn)
 
-        layout.addLayout(self.action_row)
+        layout.addLayout(self.action_row, stretch=0)
         root_layout.addWidget(self.container)
 
         self.apply_theme(self.theme)
+        self._resize_compact()
 
     def apply_theme(self, theme: str = "dark"):
         self.theme = theme
@@ -868,18 +1028,53 @@ class SpotlightBar(QWidget):
         prof_key = "vision" if use_vision else "fast_chat"
         return MODEL_PROFILES.get(prof_key, {}).get("keep_alive")
 
+    def _resize_compact(self) -> None:
+        """Collapses Spotlight cleanly to its compact height whenever the transcript is hidden."""
+        self.container.adjustSize()
+        self.adjustSize()
+        sh = self.sizeHint()
+        if sh.height() > 0:
+            self.resize(self.width(), sh.height())
+
+    def _resolve_behind_window_hwnd(self) -> Optional[int]:
+        """Returns the real visible app window directly behind Spotlight right now."""
+        if sys.platform != "win32":
+            return self.prev_hwnd
+        try:
+            self_hwnd = int(self.winId())
+        except Exception:
+            self_hwnd = 0
+        behind = _get_window_behind_spotlight(self_hwnd)
+        return behind if behind else self.prev_hwnd
+
+    def _poll_behind_window_metadata(self) -> None:
+        """Lightweight metadata-only poll (never takes screenshots) while Spotlight is visible."""
+        if not self.isVisible() or sys.platform != "win32":
+            return
+        behind_hwnd = self._resolve_behind_window_hwnd()
+        if not behind_hwnd:
+            return
+        app_nm, win_ttl = _get_window_metadata(behind_hwnd)
+        prev_hwnd = self._window_context.get("hwnd")
+        prev_title = self._window_context.get("window_title", "")
+        prev_app = self._window_context.get("app_name", "")
+        if behind_hwnd != prev_hwnd or win_ttl != prev_title or app_nm != prev_app:
+            self.prev_hwnd = behind_hwnd
+            self._window_context["hwnd"] = behind_hwnd
+            self._window_context["app_name"] = app_nm
+            self._window_context["window_title"] = win_ttl
+            self._update_window_pill()
+
     def _update_window_pill(self) -> None:
         app_nm = str(self._window_context.get("app_name") or "").strip()
         win_ttl = str(self._window_context.get("window_title") or "").strip()
-        has_img = bool(self._window_context.get("image_b64"))
         if app_nm and win_ttl:
             label = f"{app_nm} — {win_ttl}"
         else:
             label = app_nm or win_ttl
         if label:
             short = label if len(label) <= 44 else (label[:41] + "...")
-            prefix = "Viewing: " if has_img else "Window: "
-            self.window_pill.setText(f"{prefix}{short}")
+            self.window_pill.setText(f"Viewing: {short}")
             self.window_pill.show()
         else:
             self.window_pill.hide()
@@ -942,7 +1137,11 @@ class SpotlightBar(QWidget):
             )
 
         self.output_box.setHtml("".join(blocks))
+        was_hidden = not self.output_box.isVisible()
         self.output_box.show()
+        if was_hidden:
+            self.container.adjustSize()
+            self.adjustSize()
         sb = self.output_box.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
@@ -953,45 +1152,47 @@ class SpotlightBar(QWidget):
             self._render_chat_transcript(streaming_reply=clean)
 
     def new_chat(self):
-        """Clears Spotlight chat history and refreshes the behind-window capture for `prev_hwnd`."""
+        """Clears Spotlight chat history and refreshes the behind-window capture for the active window behind Spotlight."""
         self._chat_history = []
         self._latest_reply = ""
         self._window_image_sent = False
+        self._last_screenshot_hwnd = None
+        self._last_screenshot_title = ""
         self._in_flight = False
         self.output_box.clear()
         self.output_box.hide()
         self.replace_btn.hide()
         self.copy_btn.hide()
+        self._resize_compact()
 
-        # Re-capture prev_hwnd cleanly (briefly hide if visible so Spotlight isn't in the frame)
-        if self.prev_hwnd and sys.platform == "win32":
-            was_visible = self.isVisible()
-            if was_visible:
-                self.hide()
-                _qt_nonblocking_delay(15)
-            self._window_context = capture_window_context(self.prev_hwnd)
-            self._last_captured_hwnd = self.prev_hwnd
-            self._update_window_pill()
-            if was_visible:
-                self.show()
-                self.raise_()
-                self.activateWindow()
-                try:
-                    _force_foreground_window(int(self.winId()), prev_hwnd=self.prev_hwnd)
-                except Exception:
-                    pass
+        if sys.platform == "win32":
+            target_hwnd = self._resolve_behind_window_hwnd()
+            if target_hwnd:
+                self.prev_hwnd = target_hwnd
+                self._window_context = capture_window_context(target_hwnd)
+                self._last_captured_hwnd = target_hwnd
+                self._last_screenshot_hwnd = target_hwnd
+                self._last_screenshot_title = str(self._window_context.get("window_title") or "")
+                self._update_window_pill()
 
         self.input_field.clear()
         self.input_field.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _dismiss_spotlight(self, restore_focus: bool = True):
-        """Hides the Spotlight HUD and optionally restores focus to the prior foreground window."""
+        """Hides the Spotlight HUD, stops metadata polling, and optionally restores focus to `prev_hwnd`."""
+        if getattr(self, "_window_poll_timer", None):
+            self._window_poll_timer.stop()
         self.hide()
         if restore_focus and sys.platform == "win32" and self.prev_hwnd:
             try:
                 _force_foreground_window(int(self.prev_hwnd))
             except Exception:
                 pass
+
+    def hideEvent(self, event):
+        if getattr(self, "_window_poll_timer", None):
+            self._window_poll_timer.stop()
+        super().hideEvent(event)
 
     def trigger_spotlight(self):
         """Called when Alt + Space or Ctrl + Shift + L global hotkey fires."""
@@ -1012,12 +1213,15 @@ class SpotlightBar(QWidget):
             except Exception:
                 self.prev_hwnd = None
 
-        # Capture strictly prev_hwnd window metadata + cropped screenshot BEFORE showing Spotlight
+        # Capture strictly prev_hwnd window metadata + cropped screenshot BEFORE showing Spotlight.
+        # Keep existing chat history intact across window switches (only cleared by New Chat / Ctrl+L).
         switched_window = bool(self.prev_hwnd and self.prev_hwnd != self._last_captured_hwnd)
         self._window_context = capture_window_context(self.prev_hwnd)
         if switched_window:
             self._window_image_sent = False
         self._last_captured_hwnd = self.prev_hwnd
+        self._last_screenshot_hwnd = self.prev_hwnd
+        self._last_screenshot_title = str(self._window_context.get("window_title") or "")
         self._update_window_pill()
 
         self.active_selection = self._capture_active_selection()
@@ -1029,18 +1233,16 @@ class SpotlightBar(QWidget):
             self.pill_btn.hide()
 
         self.input_field.clear()
-        if self._chat_history and not switched_window:
+        if self._chat_history:
             self._render_chat_transcript()
             if self._latest_reply:
                 self.copy_btn.show()
         else:
-            if switched_window:
-                self._chat_history = []
-                self._latest_reply = ""
             self.output_box.clear()
             self.output_box.hide()
             self.replace_btn.hide()
             self.copy_btn.hide()
+            self._resize_compact()
 
         screen_obj = QGuiApplication.primaryScreen()
         if screen_obj is not None:
@@ -1056,10 +1258,13 @@ class SpotlightBar(QWidget):
         if sys.platform == "win32":
             try:
                 hwnd = int(self.winId())
+                _exclude_window_from_capture(hwnd)
                 _force_foreground_window(hwnd, prev_hwnd=self.prev_hwnd)
             except Exception:
                 pass
 
+        if getattr(self, "_window_poll_timer", None):
+            self._window_poll_timer.start()
         self.input_field.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def pause_hotkeys(self):
@@ -1074,6 +1279,8 @@ class SpotlightBar(QWidget):
             self.hotkey_thread.start()
 
     def cleanup(self):
+        if getattr(self, "_window_poll_timer", None):
+            self._window_poll_timer.stop()
         self.pause_hotkeys()
         self.hide()
 
@@ -1244,6 +1451,32 @@ class SpotlightBar(QWidget):
         selection = self.active_selection if selection is None else selection
         if not prompt:
             return
+
+        # Resolve current window behind Spotlight & refresh cropped 896px screenshot if
+        # behind-window HWND/title changed, turn 1, or prompt asks a visual/screen follow-up.
+        visual_cue = bool(_VISUAL_FOLLOWUP_RE.search(prompt or ""))
+        behind_hwnd = self._resolve_behind_window_hwnd()
+        if behind_hwnd and sys.platform == "win32" and not _is_spotlight_gaming_mode_active():
+            cur_app, cur_title = _get_window_metadata(behind_hwnd)
+            if cur_app or cur_title:
+                self._window_context["hwnd"] = behind_hwnd
+                self._window_context["app_name"] = cur_app
+                self._window_context["window_title"] = cur_title
+                self._update_window_pill()
+            target_changed = (
+                behind_hwnd != self._last_screenshot_hwnd
+                or (bool(cur_title) and cur_title != self._last_screenshot_title)
+            )
+            if target_changed or (not self._window_image_sent and not self._window_context.get("image_b64")) or visual_cue:
+                fresh = capture_window_context(behind_hwnd)
+                if fresh.get("image_b64"):
+                    self._window_context = fresh
+                    self.prev_hwnd = behind_hwnd
+                    self._last_captured_hwnd = behind_hwnd
+                    self._last_screenshot_hwnd = behind_hwnd
+                    self._last_screenshot_title = str(fresh.get("window_title") or "")
+                    self._window_image_sent = False
+                    self._update_window_pill()
 
         attach_image = self._should_attach_window_image(prompt)
         image_b64 = str(self._window_context.get("image_b64") or "") if attach_image else ""

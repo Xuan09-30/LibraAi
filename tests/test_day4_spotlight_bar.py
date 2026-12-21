@@ -33,10 +33,12 @@ from ui.spotlight_bar import (
     VK_CONTROL,
     VK_V,
     WM_CANCELMODE,
+    WS_EX_TOOLWINDOW,
     _attach_thread_to_input_desktop,
     _clamp_window_bbox,
     _encode_pil_image_to_b64,
     _force_foreground_window,
+    _get_window_behind_spotlight,
     capture_window_context,
     strip_think_tags,
 )
@@ -399,14 +401,14 @@ def test_trigger_spotlight_captures_prev_hwnd_before_show_and_refreshes_on_switc
             bar._chat_history.append({"role": "user", "content": "old question"})
             bar._window_image_sent = True
 
-            # Dismiss then reopen on window 2 -> refreshes capture & resets history
+            # Dismiss then reopen on window 2 -> refreshes capture, resets image flag, keeps chat history intact
             bar.trigger_spotlight()
             assert bar.isVisible() is False
             fake_u32.GetForegroundWindow.return_value = 0xBBB2
             bar.trigger_spotlight()
             assert events[-2:] == [("capture", 0xBBB2), ("show", 0xBBB2)]
             assert "Google Chrome" in bar.window_pill.text()
-            assert bar._chat_history == []
+            assert bar._chat_history == [{"role": "user", "content": "old question"}]
             assert bar._window_image_sent is False
     finally:
         bar.cleanup()
@@ -460,6 +462,8 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
 
     try:
         bar.prev_hwnd = 0x5555
+        bar._last_screenshot_hwnd = 0x5555
+        bar._last_screenshot_title = "server.py"
         bar._window_context = {
             "hwnd": 0x5555,
             "app_name": "VS Code",
@@ -470,6 +474,9 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
         bar._window_image_sent = False
 
         with patch("ui.spotlight_bar.requests.post", side_effect=_fake_post), \
+             patch("ui.spotlight_bar._get_window_behind_spotlight", return_value=0x5555), \
+             patch("ui.spotlight_bar._get_window_metadata", return_value=("VS Code", "server.py")), \
+             patch("ui.spotlight_bar.capture_window_context", return_value=dict(bar._window_context)), \
              patch("ui.spotlight_bar._is_spotlight_gaming_mode_active", return_value=False):
             # Turn 1: attaches image -> routes to local vision model (qwen2.5vl:7b) with streaming + num_ctx=8192
             bar.input_field.setText("What is wrong here?")
@@ -531,7 +538,8 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
             assert "<think>" not in bar.output_box.toPlainText()
 
         # New Chat resets history and re-captures prev_hwnd
-        with patch("ui.spotlight_bar.capture_window_context", return_value={
+        with patch("ui.spotlight_bar._get_window_behind_spotlight", return_value=0x5555), \
+             patch("ui.spotlight_bar.capture_window_context", return_value={
             "hwnd": 0x5555,
             "app_name": "VS Code",
             "window_title": "server.py",
@@ -544,6 +552,175 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
         assert bar._latest_reply == ""
         assert bar._window_image_sent is False
         assert bar._window_context["image_b64"] == "cmVjYXB0dXJlZA=="
+    finally:
+        bar.cleanup()
+        bar.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Live Behind-Window Z-Order Tracking & Fixed-Height Header Layout
+# ---------------------------------------------------------------------------
+
+
+def test_get_window_behind_spotlight_skips_invisible_tool_cloaked_and_shell():
+    # Z-order chain: Spotlight(100) -> Invisible(101) -> Tool(102) -> Cloaked(103) -> Progman(104) -> Chrome(105)
+    next_map = {100: 101, 101: 102, 102: 103, 103: 104, 104: 105, 105: 0}
+    visible_set = {102, 103, 104, 105}
+    class_map = {104: "Progman", 105: "Chrome_WidgetWin_1"}
+
+    fake_u32 = MagicMock()
+    fake_u32.GetWindow.side_effect = lambda h, _cmd: next_map.get(int(h), 0)
+    fake_u32.IsWindowVisible.side_effect = lambda h: 1 if int(h) in visible_set else 0
+    fake_u32.IsIconic.return_value = 0
+    fake_u32.GetWindowLongW.side_effect = lambda h, _idx: WS_EX_TOOLWINDOW if int(h) == 102 else 0
+    fake_u32.GetWindowTextLengthW.return_value = 12
+
+    def _get_cls(h, buf, _n):
+        cls_name = class_map.get(int(h), "GenericWnd")
+        buf.value = cls_name
+        return len(cls_name)
+
+    def _get_rect(_h, rect_ptr):
+        r = rect_ptr._obj
+        r.left, r.top, r.right, r.bottom = (0, 0, 1280, 720)
+        return 1
+
+    fake_u32.GetClassNameW.side_effect = _get_cls
+    fake_u32.GetWindowRect.side_effect = _get_rect
+
+    fake_dwm = MagicMock()
+
+    def _dwm_attr(h, _attr, ptr, _sz):
+        ptr._obj.value = 1 if int(h) == 103 else 0
+        return 0
+
+    fake_dwm.DwmGetWindowAttribute.side_effect = _dwm_attr
+
+    with patch.object(sb_mod.sys, "platform", "win32"):
+        found = _get_window_behind_spotlight(100, u32=fake_u32, dwmapi=fake_dwm)
+
+    assert found == 105
+
+
+def test_live_window_switch_updates_pill_and_triggers_fresh_capture_on_prompt(qapp):
+    import json
+
+    sent_calls = []
+
+    class _StreamResp:
+        def __init__(self, text: str):
+            self.status_code = 200
+            self._lines = [
+                json.dumps({"message": {"content": text}, "done": False}),
+                json.dumps({"message": {"content": ""}, "done": True}),
+            ]
+
+        def iter_lines(self, decode_unicode: bool = True):
+            return iter(self._lines)
+
+        def close(self):
+            pass
+
+    def _fake_post(url, json=None, timeout=None, stream=False):
+        sent_calls.append(json)
+        return _StreamResp("I now see YouTube in Chrome.")
+
+    with patch.object(GlobalHotkeyThread, "start", return_value=None):
+        bar = SpotlightBar(theme="dark", parent=None)
+
+    def _wait_reply():
+        loop = QEventLoop()
+        QTimer.singleShot(80, loop.quit)
+        loop.exec()
+
+    try:
+        bar.show()
+        bar.prev_hwnd = 0x1001
+        bar._last_screenshot_hwnd = 0x1001
+        bar._last_screenshot_title = "Docs - Google Chrome"
+        bar._window_context = {
+            "hwnd": 0x1001,
+            "app_name": "Google Chrome",
+            "window_title": "Docs - Google Chrome",
+            "bbox": (0, 0, 1280, 720),
+            "image_b64": "b2xkX2ltZw==",
+        }
+        bar._window_image_sent = True
+        bar._chat_history = [
+            {"role": "user", "content": "What page is this?"},
+            {"role": "assistant", "content": "Google Docs."},
+        ]
+
+        # 1. Metadata poll detects browser tab title change WITHOUT calling capture_window_context
+        with patch("ui.spotlight_bar._get_window_behind_spotlight", return_value=0x1001), \
+             patch("ui.spotlight_bar._get_window_metadata", return_value=("Google Chrome", "YouTube - Google Chrome")), \
+             patch("ui.spotlight_bar.capture_window_context", side_effect=AssertionError("Timer must not take screenshots")):
+            bar._poll_behind_window_metadata()
+
+        assert "Viewing: Google Chrome — YouTube" in bar.window_pill.text()
+
+        # 2. Submitting "how about now" triggers fresh capture & routes to qwen2.5vl:7b keeping prior history
+        fresh_ctx = {
+            "hwnd": 0x1001,
+            "app_name": "Google Chrome",
+            "window_title": "YouTube - Google Chrome",
+            "bbox": (0, 0, 1280, 720),
+            "image_b64": "bmV3X3lvdXR1YmVfaW1n",
+        }
+        with patch("ui.spotlight_bar._get_window_behind_spotlight", return_value=0x1001), \
+             patch("ui.spotlight_bar._get_window_metadata", return_value=("Google Chrome", "YouTube - Google Chrome")), \
+             patch("ui.spotlight_bar.capture_window_context", return_value=fresh_ctx) as mock_cap, \
+             patch("ui.spotlight_bar.requests.post", side_effect=_fake_post), \
+             patch("ui.spotlight_bar._is_spotlight_gaming_mode_active", return_value=False):
+            bar.input_field.setText("how about now")
+            bar.on_submit()
+            _wait_reply()
+
+        mock_cap.assert_called_once_with(0x1001)
+        assert len(sent_calls) == 1
+        assert sent_calls[0]["model"] == "qwen2.5vl:7b"
+        assert sent_calls[0]["messages"][-1]["images"] == ["bmV3X3lvdXR1YmVfaW1n"]
+        assert "Google Chrome - YouTube - Google Chrome" in sent_calls[0]["messages"][0]["content"]
+        # Prior chat history preserved across tab/window switch
+        assert len(bar._chat_history) == 4
+        assert bar._chat_history[0]["content"] == "What page is this?"
+    finally:
+        bar.cleanup()
+        bar.close()
+
+
+def test_header_bar_and_window_pill_fixed_height_never_stretch(qapp):
+    with patch.object(GlobalHotkeyThread, "start", return_value=None):
+        bar = SpotlightBar(theme="dark", parent=None)
+
+    try:
+        bar._window_context = {
+            "hwnd": 0x2002,
+            "app_name": "Antigravity IDE",
+            "window_title": "spotlight_bar.py — LibraAi",
+            "bbox": (0, 0, 1280, 720),
+            "image_b64": "ZmFrZQ==",
+        }
+        bar._update_window_pill()
+        bar.show()
+        qapp.processEvents()
+
+        # Compact state (transcript hidden): header & pill strictly <= 36px
+        assert bar.output_box.isVisible() is False
+        assert bar.header_bar.height() <= 36
+        assert bar.window_pill.height() <= 36
+        assert bar.window_pill.wordWrap() is False
+
+        # Even if Spotlight is forcibly resized taller, header_bar and window_pill stay fixed height
+        bar.resize(720, 420)
+        qapp.processEvents()
+        assert bar.header_bar.height() == 32
+        assert bar.window_pill.height() == 24
+
+        # _resize_compact collapses empty space back down
+        bar._resize_compact()
+        qapp.processEvents()
+        assert bar.height() < 200
     finally:
         bar.cleanup()
         bar.close()
