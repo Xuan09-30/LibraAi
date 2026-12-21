@@ -299,14 +299,15 @@ def test_clamp_window_bbox_and_downscale_encoding():
     assert _clamp_window_bbox((-32000, -32000, -31840, -31972), (0, 0, 1920, 1080)) is None
     assert _clamp_window_bbox((100, 100, 120, 120), (0, 0, 1920, 1080)) is None
 
-    # Wide image downscales cleanly in memory to <= MAX_WINDOW_CAPTURE_WIDTH
+    # Wide image downscales cleanly in memory to <= MAX_WINDOW_CAPTURE_WIDTH (896px)
+    assert MAX_WINDOW_CAPTURE_WIDTH == 896
     wide_img = Image.new("RGB", (2560, 1440), color=(40, 90, 140))
     b64 = _encode_pil_image_to_b64(wide_img)
     assert len(b64) > 100
     import base64, io
     decoded = Image.open(io.BytesIO(base64.b64decode(b64)))
-    assert decoded.width == MAX_WINDOW_CAPTURE_WIDTH
-    assert decoded.height == 720
+    assert decoded.width == 896
+    assert decoded.height == 504
 
 
 def test_capture_window_context_handles_minimized_and_valid_rects():
@@ -413,18 +414,40 @@ def test_trigger_spotlight_captures_prev_hwnd_before_show_and_refreshes_on_switc
 
 
 def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
-    sent_payloads = []
+    import json
+
+    sent_calls = []
     reply_queue = [
         "<think>looking at screenshot</think>That is a FastAPI route error on line 42.",
         "<think>follow up reasoning</think>Add a try/except around the JSON parse.",
         "<think>rechecking image</think>The red badge at the top right says 3 errors.",
     ]
 
-    def _fake_post(url, json=None, timeout=None):
-        sent_payloads.append(json)
-        idx = len(sent_payloads) - 1
-        resp = MagicMock(status_code=200)
-        resp.json.return_value = {"message": {"content": reply_queue[idx]}}
+    class _FakeStreamResp:
+        def __init__(self, text: str):
+            self.status_code = 200
+            self.closed = False
+            mid = max(1, len(text) // 2)
+            self._lines = [
+                json.dumps({"message": {"content": text[:mid]}, "done": False}),
+                json.dumps({"message": {"content": text[mid:]}, "done": False}),
+                json.dumps({"message": {"content": ""}, "done": True}),
+            ]
+
+        def iter_lines(self, decode_unicode: bool = True):
+            for ln in self._lines:
+                yield ln if decode_unicode else ln.encode("utf-8")
+
+        def close(self):
+            self.closed = True
+
+    created_resps = []
+
+    def _fake_post(url, json=None, timeout=None, stream=False):
+        sent_calls.append({"url": url, "json": json, "timeout": timeout, "stream": stream})
+        idx = len(sent_calls) - 1
+        resp = _FakeStreamResp(reply_queue[idx])
+        created_resps.append(resp)
         return resp
 
     with patch.object(GlobalHotkeyThread, "start", return_value=None):
@@ -448,16 +471,24 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
 
         with patch("ui.spotlight_bar.requests.post", side_effect=_fake_post), \
              patch("ui.spotlight_bar._is_spotlight_gaming_mode_active", return_value=False):
-            # Turn 1: attaches image -> routes to local vision model (qwen2.5vl:7b)
+            # Turn 1: attaches image -> routes to local vision model (qwen2.5vl:7b) with streaming + num_ctx=8192
             bar.input_field.setText("What is wrong here?")
             bar.on_submit()
             assert bar.input_field.text() == ""
+            assert "Analyzing window..." in bar.output_box.toPlainText()
             _wait_reply()
 
-            assert len(sent_payloads) == 1
-            assert sent_payloads[0]["model"] == "qwen2.5vl:7b"
-            assert "VS Code - server.py" in sent_payloads[0]["messages"][0]["content"]
-            assert sent_payloads[0]["messages"][-1]["images"] == ["ZmFrZV9qcGVn"]
+            assert len(sent_calls) == 1
+            c0 = sent_calls[0]
+            assert c0["stream"] is True
+            assert c0["timeout"] == (10, 90)
+            assert c0["json"]["stream"] is True
+            assert c0["json"]["model"] == "qwen2.5vl:7b"
+            assert c0["json"]["options"]["num_ctx"] == 8192
+            assert c0["json"]["options"]["num_predict"] == 384
+            assert "VS Code - server.py" in c0["json"]["messages"][0]["content"]
+            assert c0["json"]["messages"][-1]["images"] == ["ZmFrZV9qcGVn"]
+            assert created_resps[0].closed is True
             assert bar._latest_reply == "That is a FastAPI route error on line 42."
             assert "<think>" not in bar.output_box.toPlainText()
 
@@ -466,11 +497,16 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
             bar.on_submit()
             _wait_reply()
 
-            assert len(sent_payloads) == 2
-            assert sent_payloads[1]["model"] == "qwen3:8b"
-            assert sent_payloads[1].get("think") is False
-            assert "images" not in sent_payloads[1]["messages"][-1]
-            roles = [m["role"] for m in sent_payloads[1]["messages"]]
+            assert len(sent_calls) == 2
+            c1 = sent_calls[1]
+            assert c1["stream"] is True
+            assert c1["timeout"] == (10, 90)
+            assert c1["json"]["model"] == "qwen3:8b"
+            assert c1["json"]["options"]["num_ctx"] == 8192
+            assert c1["json"]["options"]["num_predict"] == 384
+            assert c1["json"].get("think") is False
+            assert "images" not in c1["json"]["messages"][-1]
+            roles = [m["role"] for m in c1["json"]["messages"]]
             assert roles == ["system", "user", "assistant", "user"]
             assert bar._latest_reply == "Add a try/except around the JSON parse."
 
@@ -485,9 +521,11 @@ def test_multiturn_chat_vision_routing_copy_latest_and_new_chat(qapp):
             bar.on_submit()
             _wait_reply()
 
-            assert len(sent_payloads) == 3
-            assert sent_payloads[2]["model"] == "qwen2.5vl:7b"
-            assert sent_payloads[2]["messages"][-1]["images"] == ["ZmFrZV9qcGVn"]
+            assert len(sent_calls) == 3
+            c2 = sent_calls[2]
+            assert c2["json"]["model"] == "qwen2.5vl:7b"
+            assert c2["json"]["options"]["num_ctx"] == 8192
+            assert c2["json"]["messages"][-1]["images"] == ["ZmFrZV9qcGVn"]
             assert bar._latest_reply == "The red badge at the top right says 3 errors."
             assert len(bar._chat_history) == 6
             assert "<think>" not in bar.output_box.toPlainText()

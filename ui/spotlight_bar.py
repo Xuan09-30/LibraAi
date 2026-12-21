@@ -98,9 +98,12 @@ _VISUAL_FOLLOWUP_RE = re.compile(
     r"this page|on here|what is this|what's on|whats on|error message)\b",
     re.IGNORECASE,
 )
-MAX_WINDOW_CAPTURE_WIDTH = 1280
+MAX_WINDOW_CAPTURE_WIDTH = 896
+WINDOW_CAPTURE_JPEG_QUALITY = 78
 MIN_WINDOW_CAPTURE_DIM = 40
 MAX_CHAT_HISTORY_MESSAGES = 20
+SPOTLIGHT_OLLAMA_TIMEOUT = (10, 90)
+SPOTLIGHT_NUM_PREDICT = 384
 
 
 def strip_think_tags(text: Optional[str]) -> str:
@@ -335,7 +338,7 @@ def _encode_pil_image_to_b64(img: Any, max_width: int = MAX_WINDOW_CAPTURE_WIDTH
             new_h = max(1, int(round(h * scale)))
             img = img.resize((max_width, new_h))
         buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="JPEG", quality=82)
+        img.convert("RGB").save(buf, format="JPEG", quality=WINDOW_CAPTURE_JPEG_QUALITY)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
     except Exception:
         return ""
@@ -562,6 +565,7 @@ class SpotlightBar(QWidget):
 
     transform_ready = pyqtSignal(str)
     explanation_ready = pyqtSignal(str)
+    stream_chunk_ready = pyqtSignal(str)
     error_ready = pyqtSignal(str)
 
     def __init__(self, orchestrator=None, theme: str = "dark", parent=None):
@@ -571,7 +575,12 @@ class SpotlightBar(QWidget):
         self.prev_hwnd: Optional[int] = None
         self._last_captured_hwnd: Optional[int] = None
         self.active_selection: str = ""
-        self.ollama_url = "http://localhost:11434"
+        try:
+            from core.model_manager import resolve_ollama_host
+
+            self.ollama_url = resolve_ollama_host()
+        except Exception:
+            self.ollama_url = "http://127.0.0.1:11434"
         self._chat_history: List[Dict[str, str]] = []
         self._latest_reply: str = ""
         self._window_context: Dict[str, Any] = {
@@ -594,6 +603,7 @@ class SpotlightBar(QWidget):
 
         self.transform_ready.connect(self._on_transform_complete)
         self.explanation_ready.connect(self._on_explanation_complete)
+        self.stream_chunk_ready.connect(self._on_stream_chunk)
         self.error_ready.connect(self._on_worker_error)
 
         self.init_ui()
@@ -829,9 +839,34 @@ class SpotlightBar(QWidget):
             pass
         if use_vision:
             vision_model = str(MODEL_PROFILES.get("vision", {}).get("model") or "qwen2.5vl:7b")
-            return vision_model, {"temperature": 0.2, "num_ctx": get_model_num_ctx(vision_model)}
+            return vision_model, {
+                "temperature": 0.2,
+                "num_ctx": get_model_num_ctx(vision_model),
+                "num_predict": SPOTLIGHT_NUM_PREDICT,
+            }
         chat_model = str(MODEL_PROFILES.get("fast_chat", {}).get("model") or "qwen3:8b")
-        return chat_model, {"temperature": 0.2, "num_ctx": get_model_num_ctx(chat_model)}
+        return chat_model, {
+            "temperature": 0.2,
+            "num_ctx": get_model_num_ctx(chat_model),
+            "num_predict": SPOTLIGHT_NUM_PREDICT,
+        }
+
+    @staticmethod
+    def _resolve_ollama_keep_alive(model_name: str, use_vision: bool = False) -> Optional[Any]:
+        """
+        Matches the user's `OLLAMA_KEEP_ALIVE` env var (e.g. `-1` for Forever) so Spotlight
+        never shortens or forces eviction/reload of a pinned GPU model.
+        """
+        env_ka = os.environ.get("OLLAMA_KEEP_ALIVE", "").strip()
+        if env_ka:
+            try:
+                return int(env_ka)
+            except ValueError:
+                return env_ka
+        from core.model_manager import MODEL_PROFILES
+
+        prof_key = "vision" if use_vision else "fast_chat"
+        return MODEL_PROFILES.get(prof_key, {}).get("keep_alive")
 
     def _update_window_pill(self) -> None:
         app_nm = str(self._window_context.get("app_name") or "").strip()
@@ -871,7 +906,7 @@ class SpotlightBar(QWidget):
             return True
         return bool(_VISUAL_FOLLOWUP_RE.search(prompt or ""))
 
-    def _render_chat_transcript(self, *, pending_status: str = "") -> None:
+    def _render_chat_transcript(self, *, pending_status: str = "", streaming_reply: str = "") -> None:
         """Renders multi-turn conversation cleanly in `output_box` and auto-scrolls to the bottom."""
         p = get_palette(self.theme)
         blocks: List[str] = []
@@ -892,7 +927,15 @@ class SpotlightBar(QWidget):
                     f'<span style="color:{p["text_primary"]};">{content}</span>'
                     f'</div>'
                 )
-        if pending_status:
+        if streaming_reply:
+            esc_stream = html.escape(streaming_reply).replace("\n", "<br>")
+            blocks.append(
+                f'<div style="margin-bottom:10px; padding-left:6px; border-left:2px solid {p["accent_border"]};">'
+                f'<span style="color:{p["text_secondary"]}; font-weight:600;">Libra:</span> '
+                f'<span style="color:{p["text_primary"]};">{esc_stream}</span>'
+                f'</div>'
+            )
+        elif pending_status:
             esc_status = html.escape(pending_status)
             blocks.append(
                 f'<div style="color:{p["text_dim"]}; font-style:italic;">{esc_status}</div>'
@@ -903,6 +946,11 @@ class SpotlightBar(QWidget):
         sb = self.output_box.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
+
+    def _on_stream_chunk(self, partial_text: str):
+        clean = strip_think_tags(partial_text)
+        if clean:
+            self._render_chat_transcript(streaming_reply=clean)
 
     def new_chat(self):
         """Clears Spotlight chat history and refreshes the behind-window capture for `prev_hwnd`."""
@@ -1139,12 +1187,15 @@ class SpotlightBar(QWidget):
                     "stream": False,
                     "options": opts,
                 }
+                ka = self._resolve_ollama_keep_alive(model_name, use_vision=False)
+                if ka is not None:
+                    payload["keep_alive"] = ka
                 if "qwen3" in model_name.lower():
                     payload["think"] = False
                 resp = requests.post(
                     f"{self.ollama_url}/api/chat",
                     json=payload,
-                    timeout=35,
+                    timeout=SPOTLIGHT_OLLAMA_TIMEOUT,
                 )
                 if resp.status_code == 200:
                     raw_out = resp.json().get("message", {}).get("content", "")
@@ -1203,10 +1254,13 @@ class SpotlightBar(QWidget):
         self._chat_history.append({"role": "user", "content": prompt})
         if len(self._chat_history) > MAX_CHAT_HISTORY_MESSAGES:
             self._chat_history = self._chat_history[-MAX_CHAT_HISTORY_MESSAGES:]
-        self._render_chat_transcript(pending_status="Libra is thinking...")
+        self._render_chat_transcript(
+            pending_status="Analyzing window..." if image_b64 else "Libra is thinking..."
+        )
         self.copy_btn.show()
 
         model_name, opts = self._resolve_ollama_model_and_options(use_vision=bool(image_b64))
+        keep_alive = self._resolve_ollama_keep_alive(model_name, use_vision=bool(image_b64))
         sys_prompt = self._build_window_system_prompt()
 
         # Build multi-turn messages snapshot (attaching image strictly to the latest user turn)
@@ -1225,28 +1279,79 @@ class SpotlightBar(QWidget):
             messages.append(msg)
 
         def _worker():
+            resp = None
             try:
+                import json
+
                 payload: Dict[str, Any] = {
                     "model": model_name,
                     "messages": messages,
-                    "stream": False,
+                    "stream": True,
                     "options": opts,
                 }
+                if keep_alive is not None:
+                    payload["keep_alive"] = keep_alive
                 if "qwen3" in model_name.lower() and "vl" not in model_name.lower():
                     payload["think"] = False
                 resp = requests.post(
                     f"{self.ollama_url}/api/chat",
                     json=payload,
-                    timeout=40 if image_b64 else 25,
+                    timeout=SPOTLIGHT_OLLAMA_TIMEOUT,
+                    stream=True,
                 )
-                if resp.status_code == 200:
+                if getattr(resp, "status_code", None) != 200:
+                    self.error_ready.emit(f"Inference error: HTTP {getattr(resp, 'status_code', 'unknown')}")
+                    return
+
+                raw_parts: List[str] = []
+                used_stream = False
+                if hasattr(resp, "iter_lines"):
+                    try:
+                        lines_iter = resp.iter_lines(decode_unicode=True)
+                    except TypeError:
+                        lines_iter = resp.iter_lines()
+                    for raw_line in lines_iter:
+                        if not raw_line:
+                            continue
+                        used_stream = True
+                        line_str = (
+                            raw_line.decode("utf-8", errors="replace").strip()
+                            if isinstance(raw_line, bytes)
+                            else str(raw_line).strip()
+                        )
+                        if not line_str:
+                            continue
+                        try:
+                            chunk = json.loads(line_str)
+                        except Exception:
+                            continue
+                        if isinstance(chunk, dict):
+                            msg_obj = chunk.get("message")
+                            piece = ""
+                            if isinstance(msg_obj, dict) and msg_obj.get("content"):
+                                piece = str(msg_obj.get("content"))
+                            elif chunk.get("response"):
+                                piece = str(chunk.get("response"))
+                            if piece:
+                                raw_parts.append(piece)
+                                self.stream_chunk_ready.emit("".join(raw_parts))
+                            if chunk.get("done"):
+                                break
+
+                if used_stream:
+                    out = strip_think_tags("".join(raw_parts))
+                else:
                     raw_out = resp.json().get("message", {}).get("content", "")
                     out = strip_think_tags(raw_out)
-                    self.explanation_ready.emit(out)
-                else:
-                    self.error_ready.emit(f"Inference error: HTTP {resp.status_code}")
+                self.explanation_ready.emit(out)
             except Exception as exc:
                 self.error_ready.emit(f"Error: {exc}")
+            finally:
+                if resp is not None and hasattr(resp, "close"):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
 
         threading.Thread(target=_worker, daemon=True, name="SpotlightExplain").start()
 
