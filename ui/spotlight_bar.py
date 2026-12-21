@@ -9,15 +9,18 @@ Obsidian Linen & Warm Brass styling + F13 fixes:
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
+import html
 import importlib.util
+import io
 import os
 import re
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from PyQt6.QtCore import QEventLoop, Qt, QThread, QTimer, pyqtSignal
@@ -89,6 +92,15 @@ INPUT_KEYBOARD = 1
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*", re.IGNORECASE | re.DOTALL)
 _ORPHAN_CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+_VISUAL_FOLLOWUP_RE = re.compile(
+    r"\b(?:screen|window|see|seeing|look|looking|read|showing|visible|screenshot|image|"
+    r"chart|graph|table|button|icon|menu|top|bottom|left|right|color|highlight|"
+    r"this page|on here|what is this|what's on|whats on|error message)\b",
+    re.IGNORECASE,
+)
+MAX_WINDOW_CAPTURE_WIDTH = 1280
+MIN_WINDOW_CAPTURE_DIM = 40
+MAX_CHAT_HISTORY_MESSAGES = 20
 
 
 def strip_think_tags(text: Optional[str]) -> str:
@@ -264,6 +276,185 @@ def _qt_nonblocking_delay(ms: int) -> None:
     loop.exec()
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+def _get_screen_bounds(u32=None) -> Tuple[int, int, int, int]:
+    """Returns `(left, top, right, bottom)` for the primary/virtual screen."""
+    try:
+        screen_obj = QGuiApplication.primaryScreen()
+        if screen_obj is not None:
+            geo = screen_obj.geometry()
+            return (int(geo.left()), int(geo.top()), int(geo.left() + geo.width()), int(geo.top() + geo.height()))
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            u32 = u32 or ctypes.windll.user32
+            w = int(u32.GetSystemMetrics(0))
+            h = int(u32.GetSystemMetrics(1))
+            if w > 0 and h > 0:
+                return (0, 0, w, h)
+        except Exception:
+            pass
+    return (0, 0, 1920, 1080)
+
+
+def _clamp_window_bbox(
+    raw_rect: Tuple[int, int, int, int],
+    screen_bounds: Tuple[int, int, int, int],
+) -> Optional[Tuple[int, int, int, int]]:
+    """Clamps `(left, top, right, bottom)` to `screen_bounds` and rejects minimized/degenerate rects."""
+    l, t, r, b = (int(raw_rect[0]), int(raw_rect[1]), int(raw_rect[2]), int(raw_rect[3]))
+    sl, st, sr, sb = (int(screen_bounds[0]), int(screen_bounds[1]), int(screen_bounds[2]), int(screen_bounds[3]))
+    cl = max(sl, l)
+    ct = max(st, t)
+    cr = min(sr, r)
+    cb = min(sb, b)
+    if (cr - cl) < MIN_WINDOW_CAPTURE_DIM or (cb - ct) < MIN_WINDOW_CAPTURE_DIM:
+        return None
+    return (cl, ct, cr, cb)
+
+
+def _encode_pil_image_to_b64(img: Any, max_width: int = MAX_WINDOW_CAPTURE_WIDTH) -> str:
+    """Downscales PIL image cleanly to `max_width` and encodes as in-memory JPEG base64 (zero temp files)."""
+    if img is None or not hasattr(img, "save"):
+        return ""
+    try:
+        w, h = int(img.width), int(img.height)
+        if w <= 0 or h <= 0:
+            return ""
+        if w > max_width:
+            scale = float(max_width) / float(w)
+            new_h = max(1, int(round(h * scale)))
+            img = img.resize((max_width, new_h))
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=82)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def _grab_bbox_in_memory(bbox: Tuple[int, int, int, int]):
+    """Captures strictly `bbox` in memory (PIL ImageGrab -> mss fallback) with clean HDESK handling."""
+    if _is_spotlight_gaming_mode_active():
+        return None
+    result: Dict[str, Any] = {"image": None}
+
+    def _grab():
+        _attach_thread_to_input_desktop()
+        try:
+            from PIL import ImageGrab
+
+            result["image"] = ImageGrab.grab(bbox=bbox)
+            return
+        except Exception:
+            pass
+        try:
+            import mss
+            from PIL import Image
+
+            l, t, r, b = bbox
+            with mss.MSS() as sct:
+                raw = sct.grab({"left": l, "top": t, "width": r - l, "height": b - t})
+                result["image"] = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        except Exception:
+            result["image"] = None
+
+    th = threading.Thread(target=_grab, daemon=True, name="SpotlightWindowGrab")
+    th.start()
+    th.join(timeout=1.5)
+    return result.get("image")
+
+
+def capture_window_context(
+    hwnd: Optional[int],
+    *,
+    u32=None,
+    screen_bounds: Optional[Tuple[int, int, int, int]] = None,
+    capture_fn=None,
+) -> Dict[str, Any]:
+    """
+    Captures window title, friendly app/process name, and a cropped in-memory screenshot
+    of strictly `hwnd` (the window behind Spotlight) before Spotlight is shown.
+    Handles minimized/invalid rects and Gaming Mode gracefully.
+    """
+    ctx: Dict[str, Any] = {
+        "hwnd": int(hwnd) if hwnd else None,
+        "app_name": "",
+        "window_title": "",
+        "bbox": None,
+        "image_b64": "",
+    }
+    if sys.platform != "win32" or not hwnd:
+        return ctx
+
+    u32 = u32 or ctypes.windll.user32
+    try:
+        # 1. Window title
+        title = ""
+        try:
+            length = int(u32.GetWindowTextLengthW(hwnd))
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                u32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+        except Exception:
+            title = ""
+        ctx["window_title"] = title
+
+        # 2. Process / friendly app name (anti-cheat safe via window_context)
+        app_name = ""
+        try:
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value:
+                from tools.window_context import APP_FRIENDLY_NAMES, _get_safe_process_name
+
+                proc_name = _get_safe_process_name(int(pid.value))
+                if proc_name:
+                    friendly = APP_FRIENDLY_NAMES.get(proc_name.lower())
+                    app_name = friendly[0] if friendly else proc_name.removesuffix(".exe")
+        except Exception:
+            app_name = ""
+        ctx["app_name"] = app_name
+
+        # 3. Skip screenshot if minimized or Gaming Mode is active
+        try:
+            if bool(u32.IsIconic(hwnd)):
+                return ctx
+        except Exception:
+            pass
+
+        if _is_spotlight_gaming_mode_active():
+            return ctx
+
+        # 4. Bounding rectangle clamped to screen bounds
+        rect = _RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return ctx
+        bounds = screen_bounds if screen_bounds is not None else _get_screen_bounds(u32=u32)
+        bbox = _clamp_window_bbox((rect.left, rect.top, rect.right, rect.bottom), bounds)
+        if bbox is None:
+            return ctx
+        ctx["bbox"] = bbox
+
+        # 5. In-memory cropped screenshot
+        grabber = capture_fn if capture_fn is not None else _grab_bbox_in_memory
+        img = grabber(bbox)
+        if img is not None:
+            ctx["image_b64"] = _encode_pil_image_to_b64(img)
+    except Exception:
+        pass
+    return ctx
+
+
 def _synthesize_key_combo(vk_modifier: int, vk_key: int):
     """Synthesizes modifier + key press (e.g. Ctrl + C or Ctrl + V). Disabled in Gaming Mode."""
     if sys.platform != "win32" or _is_spotlight_gaming_mode_active():
@@ -378,8 +569,20 @@ class SpotlightBar(QWidget):
         self.orchestrator = orchestrator
         self.theme = theme
         self.prev_hwnd: Optional[int] = None
+        self._last_captured_hwnd: Optional[int] = None
         self.active_selection: str = ""
         self.ollama_url = "http://localhost:11434"
+        self._chat_history: List[Dict[str, str]] = []
+        self._latest_reply: str = ""
+        self._window_context: Dict[str, Any] = {
+            "hwnd": None,
+            "app_name": "",
+            "window_title": "",
+            "bbox": None,
+            "image_b64": "",
+        }
+        self._window_image_sent: bool = False
+        self._in_flight: bool = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -411,9 +614,13 @@ class SpotlightBar(QWidget):
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(10)
 
-        # 1. Top row: Selection pill + hint
+        # 1. Top row: Window context badge + Selection pill + New Chat + hint
         self.top_row = QHBoxLayout()
         self.top_row.setSpacing(8)
+
+        self.window_pill = QLabel("")
+        self.window_pill.hide()
+        self.top_row.addWidget(self.window_pill)
 
         self.pill_btn = QPushButton("")
         self.pill_btn.setToolTip("Click to remove captured selection context")
@@ -423,7 +630,12 @@ class SpotlightBar(QWidget):
 
         self.top_row.addStretch()
 
-        self.esc_hint = QLabel("Esc to dismiss · Enter to run")
+        self.new_chat_btn = QPushButton("New Chat")
+        self.new_chat_btn.setToolTip("Clear Spotlight conversation and re-capture active window (Ctrl+L)")
+        self.new_chat_btn.clicked.connect(self.new_chat)
+        self.top_row.addWidget(self.new_chat_btn)
+
+        self.esc_hint = QLabel("Esc · Ctrl+L new")
         self.top_row.addWidget(self.esc_hint)
 
         layout.addLayout(self.top_row)
@@ -439,7 +651,7 @@ class SpotlightBar(QWidget):
         self.input_field = QLineEdit()
         self.input_box = self.input_field
         self.input_field.setPlaceholderText(
-            "Ask Libra, or enter an inline edit (fix, rewrite, refactor, explain)..."
+            "Ask Libra about this window, or enter an inline edit (fix, rewrite, explain)..."
         )
         self.input_field.setFont(QFont("Segoe UI", 11))
         self.input_field.returnPressed.connect(self.on_submit)
@@ -447,10 +659,10 @@ class SpotlightBar(QWidget):
 
         layout.addLayout(input_row)
 
-        # 3. Response Box
+        # 3. Scrollable Multi-Turn Chat Transcript
         self.output_box = QTextEdit()
         self.output_box.setReadOnly(True)
-        self.output_box.setFixedHeight(190)
+        self.output_box.setFixedHeight(250)
         self.output_box.hide()
         layout.addWidget(self.output_box)
 
@@ -503,6 +715,36 @@ class SpotlightBar(QWidget):
                 background: {p['danger_soft']};
                 color: {p['danger']};
                 border-color: {p['danger']};
+            }}
+            """
+        )
+        self.window_pill.setStyleSheet(
+            f"""
+            QLabel {{
+                background: {p['bg_surface']};
+                color: {p['text_secondary']};
+                border: 1px solid {p['border_subtle']};
+                border-radius: 6px;
+                padding: 3px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            """
+        )
+        self.new_chat_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: {p['bg_surface']};
+                color: {p['text_secondary']};
+                border: 1px solid {p['border_default']};
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background: {p['bg_hover']};
+                color: {p['text_primary']};
+                border-color: {p['border_strong']};
             }}
             """
         )
@@ -563,9 +805,13 @@ class SpotlightBar(QWidget):
             """
         )
 
-    def _resolve_ollama_model_and_options(self) -> tuple[str, dict]:
-        """Respects Gaming Shield VRAMAutoGovernor so Spotlight never wakes GPU VRAM during games."""
-        from core.model_manager import get_model_num_ctx
+    def _resolve_ollama_model_and_options(self, *, use_vision: bool = False) -> tuple[str, dict]:
+        """
+        Respects Gaming Shield VRAMAutoGovernor so Spotlight never wakes GPU VRAM during games.
+        Routes image-attached turns to Libra's configured local vision model (`qwen2.5vl:7b` from
+        `MODEL_PROFILES["vision"]`), and text-only turns to `qwen3:8b`.
+        """
+        from core.model_manager import MODEL_PROFILES, get_model_num_ctx
         try:
             from core.vram_governor import get_vram_governor
 
@@ -581,7 +827,114 @@ class SpotlightBar(QWidget):
                 }
         except Exception:
             pass
-        return "qwen3:8b", {"temperature": 0.2, "num_ctx": get_model_num_ctx("qwen3:8b")}
+        if use_vision:
+            vision_model = str(MODEL_PROFILES.get("vision", {}).get("model") or "qwen2.5vl:7b")
+            return vision_model, {"temperature": 0.2, "num_ctx": get_model_num_ctx(vision_model)}
+        chat_model = str(MODEL_PROFILES.get("fast_chat", {}).get("model") or "qwen3:8b")
+        return chat_model, {"temperature": 0.2, "num_ctx": get_model_num_ctx(chat_model)}
+
+    def _update_window_pill(self) -> None:
+        app_nm = str(self._window_context.get("app_name") or "").strip()
+        win_ttl = str(self._window_context.get("window_title") or "").strip()
+        has_img = bool(self._window_context.get("image_b64"))
+        if app_nm and win_ttl:
+            label = f"{app_nm} — {win_ttl}"
+        else:
+            label = app_nm or win_ttl
+        if label:
+            short = label if len(label) <= 44 else (label[:41] + "...")
+            prefix = "Viewing: " if has_img else "Window: "
+            self.window_pill.setText(f"{prefix}{short}")
+            self.window_pill.show()
+        else:
+            self.window_pill.hide()
+
+    def _build_window_system_prompt(self) -> str:
+        app_nm = str(self._window_context.get("app_name") or "").strip()
+        win_ttl = str(self._window_context.get("window_title") or "").strip()
+        if app_nm and win_ttl:
+            win_desc = f"{app_nm} - {win_ttl}"
+        else:
+            win_desc = app_nm or win_ttl or "the active desktop window"
+        return (
+            f"You are Libra, a local desktop Spotlight overlay looking at the user's active window ({win_desc}). "
+            "Answer questions directly and concisely about what is on that window or in the conversation. "
+            "Never hallucinate text you cannot clearly read."
+        )
+
+    def _should_attach_window_image(self, prompt: str) -> bool:
+        if not self._window_context.get("image_b64"):
+            return False
+        if _is_spotlight_gaming_mode_active():
+            return False
+        if not self._window_image_sent:
+            return True
+        return bool(_VISUAL_FOLLOWUP_RE.search(prompt or ""))
+
+    def _render_chat_transcript(self, *, pending_status: str = "") -> None:
+        """Renders multi-turn conversation cleanly in `output_box` and auto-scrolls to the bottom."""
+        p = get_palette(self.theme)
+        blocks: List[str] = []
+        for turn in self._chat_history:
+            role = turn.get("role", "assistant")
+            content = html.escape(str(turn.get("content") or "")).replace("\n", "<br>")
+            if role == "user":
+                blocks.append(
+                    f'<div style="margin-bottom:8px;">'
+                    f'<span style="color:{p["accent"]}; font-weight:600;">You:</span> '
+                    f'<span style="color:{p["text_primary"]};">{content}</span>'
+                    f'</div>'
+                )
+            else:
+                blocks.append(
+                    f'<div style="margin-bottom:10px; padding-left:6px; border-left:2px solid {p["border_default"]};">'
+                    f'<span style="color:{p["text_secondary"]}; font-weight:600;">Libra:</span> '
+                    f'<span style="color:{p["text_primary"]};">{content}</span>'
+                    f'</div>'
+                )
+        if pending_status:
+            esc_status = html.escape(pending_status)
+            blocks.append(
+                f'<div style="color:{p["text_dim"]}; font-style:italic;">{esc_status}</div>'
+            )
+
+        self.output_box.setHtml("".join(blocks))
+        self.output_box.show()
+        sb = self.output_box.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    def new_chat(self):
+        """Clears Spotlight chat history and refreshes the behind-window capture for `prev_hwnd`."""
+        self._chat_history = []
+        self._latest_reply = ""
+        self._window_image_sent = False
+        self._in_flight = False
+        self.output_box.clear()
+        self.output_box.hide()
+        self.replace_btn.hide()
+        self.copy_btn.hide()
+
+        # Re-capture prev_hwnd cleanly (briefly hide if visible so Spotlight isn't in the frame)
+        if self.prev_hwnd and sys.platform == "win32":
+            was_visible = self.isVisible()
+            if was_visible:
+                self.hide()
+                _qt_nonblocking_delay(15)
+            self._window_context = capture_window_context(self.prev_hwnd)
+            self._last_captured_hwnd = self.prev_hwnd
+            self._update_window_pill()
+            if was_visible:
+                self.show()
+                self.raise_()
+                self.activateWindow()
+                try:
+                    _force_foreground_window(int(self.winId()), prev_hwnd=self.prev_hwnd)
+                except Exception:
+                    pass
+
+        self.input_field.clear()
+        self.input_field.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _dismiss_spotlight(self, restore_focus: bool = True):
         """Hides the Spotlight HUD and optionally restores focus to the prior foreground window."""
@@ -611,6 +964,14 @@ class SpotlightBar(QWidget):
             except Exception:
                 self.prev_hwnd = None
 
+        # Capture strictly prev_hwnd window metadata + cropped screenshot BEFORE showing Spotlight
+        switched_window = bool(self.prev_hwnd and self.prev_hwnd != self._last_captured_hwnd)
+        self._window_context = capture_window_context(self.prev_hwnd)
+        if switched_window:
+            self._window_image_sent = False
+        self._last_captured_hwnd = self.prev_hwnd
+        self._update_window_pill()
+
         self.active_selection = self._capture_active_selection()
         if self.active_selection:
             snippet = self.active_selection.strip().replace("\n", " ")[:30]
@@ -620,10 +981,18 @@ class SpotlightBar(QWidget):
             self.pill_btn.hide()
 
         self.input_field.clear()
-        self.output_box.clear()
-        self.output_box.hide()
-        self.replace_btn.hide()
-        self.copy_btn.hide()
+        if self._chat_history and not switched_window:
+            self._render_chat_transcript()
+            if self._latest_reply:
+                self.copy_btn.show()
+        else:
+            if switched_window:
+                self._chat_history = []
+                self._latest_reply = ""
+            self.output_box.clear()
+            self.output_box.hide()
+            self.replace_btn.hide()
+            self.copy_btn.hide()
 
         screen_obj = QGuiApplication.primaryScreen()
         if screen_obj is not None:
@@ -703,13 +1072,19 @@ class SpotlightBar(QWidget):
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key.Key_Escape:
             self._dismiss_spotlight(restore_focus=True)
+        elif (
+            event.key() == Qt.Key.Key_L
+            and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ):
+            self.new_chat()
         else:
             super().keyPressEvent(event)
 
     def on_submit(self):
         prompt = self.input_field.text().strip()
-        if not prompt:
+        if not prompt or self._in_flight:
             return
+        self.input_field.clear()
 
         is_transform = any(
             k in prompt.lower()
@@ -736,13 +1111,15 @@ class SpotlightBar(QWidget):
     def _execute_transformation(self, prompt: Optional[str] = None, selection: Optional[str] = None):
         prompt = self.input_field.text().strip() if prompt is None else prompt
         selection = self.active_selection if selection is None else selection
-        self.output_box.clear()
-        self.output_box.setPlaceholderText("Processing inline transformation...")
-        self.output_box.show()
+        self._in_flight = True
+        self._chat_history.append({"role": "user", "content": prompt})
+        if len(self._chat_history) > MAX_CHAT_HISTORY_MESSAGES:
+            self._chat_history = self._chat_history[-MAX_CHAT_HISTORY_MESSAGES:]
+        self._render_chat_transcript(pending_status="Processing inline transformation...")
         self.replace_btn.show()
         self.copy_btn.show()
 
-        model_name, opts = self._resolve_ollama_model_and_options()
+        model_name, opts = self._resolve_ollama_model_and_options(use_vision=False)
 
         def _worker():
             try:
@@ -767,7 +1144,7 @@ class SpotlightBar(QWidget):
                 resp = requests.post(
                     f"{self.ollama_url}/api/chat",
                     json=payload,
-                    timeout=20,
+                    timeout=35,
                 )
                 if resp.status_code == 200:
                     raw_out = resp.json().get("message", {}).get("content", "")
@@ -781,46 +1158,86 @@ class SpotlightBar(QWidget):
         threading.Thread(target=_worker, daemon=True, name="SpotlightTransform").start()
 
     def _on_transform_complete(self, replacement: str):
-        self.output_box.setPlainText(strip_think_tags(replacement))
+        self._in_flight = False
+        clean = strip_think_tags(replacement)
+        self._latest_reply = clean
+        self._chat_history.append({"role": "assistant", "content": clean})
+        if len(self._chat_history) > MAX_CHAT_HISTORY_MESSAGES:
+            self._chat_history = self._chat_history[-MAX_CHAT_HISTORY_MESSAGES:]
+        self._render_chat_transcript()
+        self.replace_btn.show()
+        self.copy_btn.show()
         self.replace_btn.setFocus()
 
     def _on_explanation_complete(self, text: str):
-        self.output_box.setPlainText(strip_think_tags(text))
+        self._in_flight = False
+        clean = strip_think_tags(text)
+        self._latest_reply = clean
+        self._chat_history.append({"role": "assistant", "content": clean})
+        if len(self._chat_history) > MAX_CHAT_HISTORY_MESSAGES:
+            self._chat_history = self._chat_history[-MAX_CHAT_HISTORY_MESSAGES:]
+        self._render_chat_transcript()
+        self.copy_btn.show()
+        self.input_field.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _on_worker_error(self, message: str):
-        self.output_box.setPlainText(message)
+        self._in_flight = False
+        clean = strip_think_tags(message)
+        self._latest_reply = clean
+        self._chat_history.append({"role": "assistant", "content": clean})
+        self._render_chat_transcript()
+        self.input_field.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _execute_explanation(self, prompt: Optional[str] = None, selection: Optional[str] = None):
         prompt = self.input_field.text().strip() if prompt is None else prompt
         selection = self.active_selection if selection is None else selection
-        self.output_box.clear()
-        self.output_box.setPlaceholderText("Thinking...")
-        self.output_box.show()
+        if not prompt:
+            return
+
+        attach_image = self._should_attach_window_image(prompt)
+        image_b64 = str(self._window_context.get("image_b64") or "") if attach_image else ""
+        if attach_image and image_b64:
+            self._window_image_sent = True
+
+        self._in_flight = True
+        self._chat_history.append({"role": "user", "content": prompt})
+        if len(self._chat_history) > MAX_CHAT_HISTORY_MESSAGES:
+            self._chat_history = self._chat_history[-MAX_CHAT_HISTORY_MESSAGES:]
+        self._render_chat_transcript(pending_status="Libra is thinking...")
         self.copy_btn.show()
 
-        model_name, opts = self._resolve_ollama_model_and_options()
+        model_name, opts = self._resolve_ollama_model_and_options(use_vision=bool(image_b64))
+        sys_prompt = self._build_window_system_prompt()
+
+        # Build multi-turn messages snapshot (attaching image strictly to the latest user turn)
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        history_snapshot = list(self._chat_history)
+        for idx, turn in enumerate(history_snapshot):
+            msg: Dict[str, Any] = {
+                "role": turn["role"],
+                "content": turn["content"],
+            }
+            if idx == len(history_snapshot) - 1 and turn["role"] == "user":
+                if selection:
+                    msg["content"] = f"{turn['content']}\n\nSelected Text:\n{selection}"
+                if image_b64:
+                    msg["images"] = [image_b64]
+            messages.append(msg)
 
         def _worker():
             try:
-                context_part = f"\nContext:\n{selection}\n" if selection else ""
-                payload = {
+                payload: Dict[str, Any] = {
                     "model": model_name,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are Libra, a local desktop AI assistant. Provide concise, direct answers.",
-                        },
-                        {"role": "user", "content": f"{prompt}{context_part}"},
-                    ],
+                    "messages": messages,
                     "stream": False,
                     "options": opts,
                 }
-                if "qwen3" in model_name.lower():
+                if "qwen3" in model_name.lower() and "vl" not in model_name.lower():
                     payload["think"] = False
                 resp = requests.post(
                     f"{self.ollama_url}/api/chat",
                     json=payload,
-                    timeout=20,
+                    timeout=40 if image_b64 else 25,
                 )
                 if resp.status_code == 200:
                     raw_out = resp.json().get("message", {}).get("content", "")
@@ -838,7 +1255,8 @@ class SpotlightBar(QWidget):
         Restores foreground focus to target window and injects sanitized replacement via Ctrl + V
         without blocking the Qt UI thread on `time.sleep`.
         """
-        replacement = strip_think_tags(self.output_box.toPlainText())
+        raw_text = self._latest_reply if self._latest_reply else self.output_box.toPlainText()
+        replacement = strip_think_tags(raw_text)
         if not replacement or sys.platform != "win32":
             return
 
@@ -880,7 +1298,8 @@ class SpotlightBar(QWidget):
             clipboard.setText(prev_clip)
 
     def copy_output(self):
-        text = strip_think_tags(self.output_box.toPlainText())
+        raw_text = self._latest_reply if self._latest_reply else self.output_box.toPlainText()
+        text = strip_think_tags(raw_text)
         if text:
             clipboard = QApplication.clipboard()
             if clipboard:
