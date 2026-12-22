@@ -15,9 +15,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QEventLoop, Qt, QTimer
+from PyQt6.QtCore import QEventLoop, Qt, QTimer, QUrl
 from PyQt6.QtGui import QKeyEvent
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QTextBrowser
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -27,6 +27,7 @@ import ui.spotlight_bar as sb_mod
 from ui.spotlight_bar import (
     DESKTOP_ACCESS,
     GlobalHotkeyThread,
+    MAX_CHAT_TURNS,
     MAX_WINDOW_CAPTURE_WIDTH,
     SpotlightBar,
     VK_C,
@@ -40,8 +41,14 @@ from ui.spotlight_bar import (
     _force_foreground_window,
     _get_window_behind_spotlight,
     capture_window_context,
+    compute_drag_position,
+    compute_spotlight_position,
+    is_sensitive_window,
+    parse_slash_command,
+    render_markdown_to_html,
     strip_think_tags,
 )
+from ui.tokens import get_palette
 
 
 @pytest.fixture(scope="module")
@@ -721,6 +728,212 @@ def test_header_bar_and_window_pill_fixed_height_never_stretch(qapp):
         bar._resize_compact()
         qapp.processEvents()
         assert bar.height() < 200
+    finally:
+        bar.cleanup()
+        bar.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Polish Pass: Rich Markdown, Slash Commands, Privacy/Vision, Drag & Cap
+# ---------------------------------------------------------------------------
+
+
+def test_markdown_rendering_and_per_block_code_copy(qapp):
+    code_blocks = {}
+    pal = get_palette("dark")
+    md = (
+        "Here is **bold**, *italic*, and `inline_fn()`.\n"
+        "- First bullet\n"
+        "- Second bullet\n"
+        "```python\n"
+        "def add(a, b):\n"
+        "    return a + b\n"
+        "```\n"
+        "```bash\n"
+        "pytest -q\n"
+        "```"
+    )
+    rendered = render_markdown_to_html(md, code_blocks=code_blocks, palette=pal)
+    assert "<b>bold</b>" in rendered
+    assert "<i>italic</i>" in rendered
+    assert "inline_fn()" in rendered
+    assert "<ul " in rendered and "<li " in rendered
+    assert 'href="copy-code://0"' in rendered
+    assert 'href="copy-code://1"' in rendered
+    assert code_blocks[0] == "def add(a, b):\n    return a + b"
+    assert code_blocks[1] == "pytest -q"
+
+    with patch.object(GlobalHotkeyThread, "start", return_value=None):
+        bar = SpotlightBar(theme="dark", parent=None)
+    try:
+        assert isinstance(bar.output_box, QTextBrowser)
+        assert bar.output_box.openExternalLinks() is False
+        assert bar.output_box.openLinks() is False
+
+        bar._on_explanation_complete(md)
+        assert bar._code_blocks[0] == "def add(a, b):\n    return a + b"
+
+        clipboard = QApplication.clipboard()
+        clipboard.clear()
+        bar._on_transcript_anchor_clicked(QUrl("copy-code://0"))
+        assert clipboard.text() == "def add(a, b):\n    return a + b"
+        assert bar.copy_btn.text() == "Copied code"
+    finally:
+        bar.cleanup()
+        bar.close()
+
+
+def test_slash_commands_and_unknown_passthrough():
+    cmd, expanded, vis = parse_slash_command("/fix")
+    assert cmd == "fix" and vis is True and "fix" in expanded.lower()
+
+    cmd2, expanded2, vis2 = parse_slash_command("/FIX handle empty list")
+    assert cmd2 == "fix" and vis2 is True and "handle empty list" in expanded2
+
+    cmd3, expanded3, vis3 = parse_slash_command("/explain this traceback")
+    assert cmd3 == "explain" and vis3 is True and "this traceback" in expanded3
+
+    cmd4, expanded4, vis4 = parse_slash_command("/summarize")
+    assert cmd4 == "summarize" and vis4 is True and "bullet-point" in expanded4.lower()
+
+    # Unknown slash command & regular text pass through untouched
+    cmd_u, expanded_u, vis_u = parse_slash_command("/unknown foo")
+    assert cmd_u is None and expanded_u == "/unknown foo" and vis_u is False
+
+    cmd_n, expanded_n, vis_n = parse_slash_command("hello libra")
+    assert cmd_n is None and expanded_n == "hello libra" and vis_n is False
+
+
+def test_vision_toggle_and_privacy_blocklist(qapp):
+    # Automatic privacy blocklist checks
+    assert is_sensitive_window("Bitwarden", "Vault") is True
+    assert is_sensitive_window("Google Chrome", "Docs - Incognito") is True
+    assert is_sensitive_window("Microsoft Edge", "Search - InPrivate") is True
+    assert is_sensitive_window("VS Code", ".env — LibraAi") is True
+    assert is_sensitive_window("VS Code", "vertex_sa.json — LibraAi") is True
+    assert is_sensitive_window("KeePassXC", "Passwords.kdbx") is True
+    assert is_sensitive_window("VS Code", "spotlight_bar.py — LibraAi") is False
+    assert is_sensitive_window("Google Chrome", "YouTube") is False
+
+    import json
+
+    sent_models = []
+
+    class _StreamResp:
+        status_code = 200
+
+        def iter_lines(self, decode_unicode: bool = True):
+            return iter([
+                json.dumps({"message": {"content": "Text-only reply."}, "done": False}),
+                json.dumps({"message": {"content": ""}, "done": True}),
+            ])
+
+        def close(self):
+            pass
+
+    def _fake_post(url, json=None, timeout=None, stream=False):
+        sent_models.append((json["model"], "images" in json["messages"][-1]))
+        return _StreamResp()
+
+    with patch.object(GlobalHotkeyThread, "start", return_value=None):
+        bar = SpotlightBar(theme="dark", parent=None)
+
+    def _wait_reply():
+        loop = QEventLoop()
+        QTimer.singleShot(80, loop.quit)
+        loop.exec()
+
+    try:
+        bar.prev_hwnd = 0x6001
+        bar._window_context = {
+            "hwnd": 0x6001,
+            "app_name": "VS Code",
+            "window_title": "app.py",
+            "bbox": (0, 0, 1280, 720),
+            "image_b64": "ZmFrZQ==",
+        }
+
+        # 1. Ctrl+Shift+V toggles Vision OFF -> skips capture & routes text-only qwen3:8b
+        ev = QKeyEvent(
+            QKeyEvent.Type.KeyPress,
+            Qt.Key.Key_V,
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        bar.keyPressEvent(ev)
+        assert bar._vision_enabled is False
+        assert bar.vision_btn.text() == "Vision: OFF"
+        assert "(Vision Off)" in bar.window_pill.text()
+
+        with patch("ui.spotlight_bar._get_window_behind_spotlight", return_value=0x6001), \
+             patch("ui.spotlight_bar._get_window_metadata", return_value=("VS Code", "app.py")), \
+             patch("ui.spotlight_bar.capture_window_context", side_effect=AssertionError("Must skip capture when Vision OFF")), \
+             patch("ui.spotlight_bar.requests.post", side_effect=_fake_post), \
+             patch("ui.spotlight_bar._is_spotlight_gaming_mode_active", return_value=False):
+            bar.input_field.setText("what is on my screen")
+            bar.on_submit()
+            _wait_reply()
+
+        assert sent_models[-1] == ("qwen3:8b", False)
+
+        # 2. Re-enable Vision ON, but switch behind-window to Bitwarden -> Privacy Protected blocks capture
+        bar.toggle_vision()
+        assert bar._vision_enabled is True
+        with patch("ui.spotlight_bar._get_window_behind_spotlight", return_value=0x6002), \
+             patch("ui.spotlight_bar._get_window_metadata", return_value=("Bitwarden", "Bitwarden Vault")), \
+             patch("ui.spotlight_bar.capture_window_context", side_effect=AssertionError("Must block capture on Bitwarden")), \
+             patch("ui.spotlight_bar.requests.post", side_effect=_fake_post), \
+             patch("ui.spotlight_bar._is_spotlight_gaming_mode_active", return_value=False):
+            bar.input_field.setText("read my password")
+            bar.on_submit()
+            _wait_reply()
+
+        assert bar._privacy_blocked is True
+        assert bar.window_pill.text() == "Privacy Protected (Vision Paused)"
+        assert sent_models[-1] == ("qwen3:8b", False)
+    finally:
+        bar.cleanup()
+        bar.close()
+
+
+def test_sliding_window_history_cap_trims_to_10_turns(qapp):
+    with patch.object(GlobalHotkeyThread, "start", return_value=None):
+        bar = SpotlightBar(theme="dark", parent=None)
+    try:
+        assert MAX_CHAT_TURNS == 10
+        for i in range(15):
+            bar._chat_history.append({"role": "user", "content": f"q{i}"})
+            bar._chat_history.append({"role": "assistant", "content": f"a{i}"})
+        bar._trim_chat_history()
+        assert len(bar._chat_history) == 20
+        assert bar._chat_history[0] == {"role": "user", "content": "q5"}
+        assert bar._chat_history[-1] == {"role": "assistant", "content": "a14"}
+    finally:
+        bar.cleanup()
+        bar.close()
+
+
+def test_drag_offset_active_monitor_clamping_and_header_height(qapp):
+    assert compute_drag_position((500, 300), (120, 16)) == (380, 284)
+
+    # Secondary monitor at x=1920..3840 -> centered horizontally on monitor 2
+    x2, y2 = compute_spotlight_position((720, 140), (1920, 0, 1920, 1040))
+    assert x2 == 1920 + (1920 - 720) // 2
+    assert 40 <= y2 <= 1040 - 140
+
+    # Small screen clamps cleanly inside available geometry
+    xs, ys = compute_spotlight_position((720, 300), (100, 50, 600, 250))
+    assert xs == 100
+    assert ys == 50
+
+    with patch.object(GlobalHotkeyThread, "start", return_value=None):
+        bar = SpotlightBar(theme="dark", parent=None)
+    try:
+        bar.show()
+        bar.resize(720, 400)
+        qapp.processEvents()
+        assert bar.header_bar.height() <= 36
+        assert bar.header_bar.height() == 32
+        assert bar.vision_btn.height() == 24
     finally:
         bar.cleanup()
         bar.close()
