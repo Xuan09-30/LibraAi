@@ -18,6 +18,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import io
+import ipaddress
 import json
 import os
 import platform
@@ -63,6 +64,77 @@ _SERVER_START_TIME = time.monotonic()
 
 EXECUTOR_PROTOCOL_VERSION = 2
 EXECUTOR_BUILD_ID = "2026-12-15-v2.3"
+
+
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+_DISALLOWED_LAUNCH_BINARIES = frozenset({
+    "sh", "bash", "zsh", "dash", "fish", "csh", "ksh",
+    "python", "python3", "perl", "ruby", "node", "php", "lua",
+    "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp",
+    "sudo", "su", "pkexec", "rm", "dd", "mkfs", "chmod", "chown", "kill", "killall",
+})
+
+GUI_APP_ALLOWLIST = frozenset({
+    "chrome", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+    "browser", "firefox",
+    "discord", "discord-canary",
+    "whatsapp", "whatsapp-for-linux", "whatsapp-desktop",
+    "spotify",
+    "vscode", "code",
+    "terminal", "xfce4-terminal", "x-terminal-emulator", "gnome-terminal", "konsole", "xterm",
+    "files", "file manager", "file system", "thunar", "nautilus", "dolphin", "pcmanfm",
+    "text editor", "editor", "mousepad", "gedit", "xed", "kate",
+    "gmail", "youtube", "telegram", "slack", "libreoffice", "vlc", "calculator", "gnome-calculator",
+})
+
+
+def is_allowed_gui_app(app_name: str) -> bool:
+    """
+    S1 Safety Invariant: `POST /apps/launch` accepts only apps in the explicit GUI allowlist
+    (plus optional non-shell `EXECUTOR_EXTRA_ALLOWED_APPS`), never arbitrary binaries or paths.
+    """
+    clean = str(app_name or "").strip().lower()
+    if not clean or "/" in clean or "\\" in clean:
+        return False
+    if clean in _DISALLOWED_LAUNCH_BINARIES:
+        return False
+    if clean in GUI_APP_ALLOWLIST:
+        return True
+    extra_raw = os.environ.get("EXECUTOR_EXTRA_ALLOWED_APPS", "")
+    if extra_raw:
+        extras = {
+            item.strip().lower()
+            for item in extra_raw.split(",")
+            if item.strip() and item.strip().lower() not in _DISALLOWED_LAUNCH_BINARIES
+        }
+        if clean in extras:
+            return True
+    return False
+
+
+def is_allowed_executor_bind_host(host: str) -> bool:
+    """
+    S3 Safety Invariant: Executor binds strictly to loopback (`127.0.0.1`, `::1`, `localhost`)
+    or a Tailscale CGNAT address (`100.64.0.0/10`), never `0.0.0.0` or LAN/public interfaces
+    unless `EXECUTOR_ALLOW_UNSAFE_BIND=1` is explicitly set.
+    """
+    if os.environ.get("EXECUTOR_ALLOW_UNSAFE_BIND", "0").strip() == "1":
+        return True
+    clean = str(host or "").strip().lower()
+    if not clean:
+        return False
+    if clean in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT_NET:
+            return True
+    except ValueError:
+        return False
+    return False
 
 
 class AppNotFoundError(RuntimeError):
@@ -1115,6 +1187,8 @@ class ExecutorBackend:
         clean = str(app or "").strip()
         if not clean or any(ch in clean for ch in (";", "|", "&", "`", "$", "\n", "\r")):
             raise ValueError(f"Unsafe or empty application name: {app!r}")
+        if not is_allowed_gui_app(clean):
+            raise PermissionError(f"Application '{clean}' is not in the GUI launch allowlist.")
         low = clean.lower()
         tried: List[str] = []
 
@@ -1581,6 +1655,7 @@ def create_app(
     task_lock = threading.RLock()
     tasks_store: Dict[str, Dict[str, Any]] = {}
     task_order: List[str] = []
+    emergency_stop_state: Dict[str, bool] = {"active": False}
     PAUSED_GATE_STATES = frozenset({"paused", "user_takeover", "waiting_approval", "cancelled"})
 
     def _utc_now() -> str:
@@ -1614,22 +1689,29 @@ def create_app(
     def check_job_gate(
         x_libra_job_id: Optional[str] = Header(None, alias="X-Libra-Job-Id"),
     ) -> Optional[str]:
-        """Cooperative pause gate: blocks mutating input when the caller's job is paused/takeover/cancelled."""
+        """Cooperative pause & global emergency-stop gate: blocks mutating input when locked."""
         jid = (x_libra_job_id or "").strip()
-        if not jid:
-            return None
         with task_lock:
-            job = tasks_store.get(jid)
-            if job is not None and job.get("status") in PAUSED_GATE_STATES:
+            if jid:
+                job = tasks_store.get(jid)
+                if job is not None and job.get("status") in PAUSED_GATE_STATES:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "detail": "job_paused_or_takeover",
+                            "job_id": jid,
+                            "status": job.get("status"),
+                        },
+                    )
+            if emergency_stop_state["active"]:
                 raise HTTPException(
-                    status_code=409,
+                    status_code=423,
                     detail={
-                        "detail": "job_paused_or_takeover",
-                        "job_id": jid,
-                        "status": job.get("status"),
+                        "detail": "emergency_stop_active",
+                        "message": "Global emergency stop is active. Reset via POST /tasks/emergency_stop/reset.",
                     },
                 )
-        return jid
+        return jid or None
 
     def _registered_routes() -> List[str]:
         return sorted(
@@ -2033,6 +2115,14 @@ def create_app(
 
     @app.post("/apps/launch", dependencies=[Depends(require_auth), Depends(check_job_gate)])
     def launch_app(req: AppLaunchRequest):
+        clean_app = str(req.app or "").strip()
+        if not clean_app or any(ch in clean_app for ch in (";", "|", "&", "`", "$", "\n", "\r")):
+            raise HTTPException(status_code=400, detail=f"Unsafe or empty application name: {req.app!r}")
+        if not is_allowed_gui_app(clean_app):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: application '{clean_app}' is outside the GUI allowlist.",
+            )
         try:
             kwargs: Dict[str, Any] = {
                 "args": req.args,
@@ -2046,7 +2136,9 @@ def create_app(
                     kwargs["dry_run"] = req.dry_run
             except Exception:
                 pass
-            return exec_backend.launch_app(req.app, **kwargs)
+            return exec_backend.launch_app(clean_app, **kwargs)
+        except PermissionError as pe:
+            raise HTTPException(status_code=403, detail=str(pe))
         except AppNotFoundError as exc:
             return JSONResponse(
                 status_code=404,
@@ -2138,6 +2230,7 @@ def create_app(
     def emergency_stop_tasks() -> Dict[str, Any]:
         cancelled: List[str] = []
         with task_lock:
+            emergency_stop_state["active"] = True
             for jid, job in tasks_store.items():
                 if job.get("status") not in ("completed", "failed", "cancelled"):
                     job["status"] = "cancelled"
@@ -2146,7 +2239,13 @@ def create_app(
                     _record_task_event(job, "emergency_stop", {"status": "cancelled"})
                     cancelled.append(jid)
         exec_backend.release_all_inputs()
-        return {"status": "stopped", "cancelled_ids": cancelled}
+        return {"status": "stopped", "emergency_stop_active": True, "cancelled_ids": cancelled}
+
+    @app.post("/tasks/emergency_stop/reset", dependencies=[Depends(require_auth)])
+    def reset_emergency_stop() -> Dict[str, Any]:
+        with task_lock:
+            emergency_stop_state["active"] = False
+        return {"status": "ready", "emergency_stop_active": False}
 
     @app.get("/tasks/{job_id}", dependencies=[Depends(require_auth)])
     def get_task(job_id: str) -> Dict[str, Any]:
@@ -2269,6 +2368,11 @@ if __name__ == "__main__":
     import uvicorn
 
     bind_host = os.environ.get("EXECUTOR_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    if not is_allowed_executor_bind_host(bind_host):
+        raise SystemExit(
+            f"[Libra Remote Executor BLOCKED] Refusing to bind to non-loopback/non-Tailscale host '{bind_host}'. "
+            "Use 127.0.0.1 or a Tailscale 100.64.0.0/10 IP (or set EXECUTOR_ALLOW_UNSAFE_BIND=1 to override)."
+        )
     bind_port = int(os.environ.get("EXECUTOR_PORT", "8790"))
     token_env = os.environ.get("EXECUTOR_TOKEN", "")
     if not is_valid_server_token(token_env):

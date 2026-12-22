@@ -87,6 +87,42 @@ def extract_valid_json(text: str) -> dict:
 
 
 class LocalLLM:
+    def _get_turn_user_email(self) -> str:
+        """Reads request-scoped TurnContext user_email first, falling back to instance attribute."""
+        try:
+            from core.turn_context import get_turn_context
+
+            ctx = get_turn_context()
+            if ctx is not None:
+                return ctx.user_email
+        except Exception:
+            pass
+        return str(getattr(self, "active_user_email", "") or "")
+
+    def _get_turn_user_role(self, default: str = "tester") -> str:
+        """Reads request-scoped TurnContext user_role first, falling back to instance attribute."""
+        try:
+            from core.turn_context import get_turn_context
+
+            ctx = get_turn_context()
+            if ctx is not None and ctx.user_role:
+                return ctx.user_role
+        except Exception:
+            pass
+        return str(getattr(self, "active_user_role", default) or default)
+
+    def _get_turn_session_id(self) -> str:
+        """Reads request-scoped TurnContext session_id first, falling back to active_session_id."""
+        try:
+            from core.turn_context import get_turn_context
+
+            ctx = get_turn_context()
+            if ctx is not None and ctx.session_id:
+                return ctx.session_id
+        except Exception:
+            pass
+        return str(getattr(self, "active_session_id", "default") or "default")
+
     def __init__(self, host: Optional[str] = None):
         self.host = resolve_ollama_host(host)
         self.models = {
@@ -2801,7 +2837,7 @@ class LocalLLM:
             clean_fact = raw_fact.rstrip(".?!")
             plan_res = {"action": "remember_fact", "args": {"fact": clean_fact}, "fact": clean_fact}
             if not dry_run:
-                self.memory.remember_fact(clean_fact, user_email=getattr(self, "active_user_email", ""), role=getattr(self, "active_user_role", "host" if client_scope == "local_desktop" else "tester"))
+                self.memory.remember_fact(clean_fact, user_email=self._get_turn_user_email(), role=self._get_turn_user_role("host" if client_scope == "local_desktop" else "tester"))
                 msg = f"Got it. I've committed that to memory: {clean_fact}."
                 plan_res["voice_response"] = msg
                 self._record_turn(prompt, msg)
@@ -2816,7 +2852,7 @@ class LocalLLM:
             clean_target = raw_target.rstrip(".?!")
             plan_res = {"action": "forget_memory", "args": {"target": clean_target}, "target": clean_target}
             if not dry_run:
-                purged = self.memory.forget_fact(clean_target, user_email=getattr(self, "active_user_email", ""), role=getattr(self, "active_user_role", "host" if client_scope == "local_desktop" else "tester"))
+                purged = self.memory.forget_fact(clean_target, user_email=self._get_turn_user_email(), role=self._get_turn_user_role("host" if client_scope == "local_desktop" else "tester"))
                 msg = f"Removed memory regarding {purged}." if purged else f"No memory found for {clean_target}."
                 plan_res["voice_response"] = msg
                 self._record_turn(prompt, msg)
@@ -2840,11 +2876,11 @@ class LocalLLM:
             query = recall_match.group(1).strip().rstrip(".?!")
             plan_res = {"action": "recall_memory", "args": {"query": query}, "query": query}
             if not dry_run:
-                relevant = self.memory.recall_relevant(query, limit=3, user_email=getattr(self, "active_user_email", ""))
+                relevant = self.memory.recall_relevant(query, limit=3, user_email=self._get_turn_user_email())
                 if relevant:
                     facts_str = "\n".join([f"- {r['content']}" for r in relevant])
                 else:
-                    facts_str = self.memory.get_context_summary(current_query=query, user_email=getattr(self, "active_user_email", ""))
+                    facts_str = self.memory.get_context_summary(current_query=query, user_email=self._get_turn_user_email())
                 synth = (
                     f"You are Libra. Location: {self.city}.\n"
                     f"<user_context>\n{facts_str}\n</user_context>\n\n"
@@ -4409,7 +4445,7 @@ class LocalLLM:
                 "file": doc_file,
                 "question": rag_question
             }
-            active_email = getattr(self, "active_user_email", "")
+            active_email = self._get_turn_user_email()
             if not dry_run:
                 rag_res = self.document_rag.query_document(
                     doc_file, rag_question, dry_run=False, llm=self,
@@ -5032,7 +5068,7 @@ class LocalLLM:
         else:
             plan_res = {"action": "chat", "args": {}}
             if not dry_run:
-                relevant_memories = self.memory.recall_relevant(prompt, limit=2, user_email=getattr(self, "active_user_email", ""))
+                relevant_memories = self.memory.recall_relevant(prompt, limit=2, user_email=self._get_turn_user_email())
                 relevant_episodes = self.memory.recall_episodes(prompt, limit=2)
                 ctx_blocks = []
                 # Phase 11: Ingest live active window and currently running game so chat never hallucinates stale games

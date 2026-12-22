@@ -66,10 +66,10 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
   1. \[x\] Unified Google OAuth config keys (`google_oauth.*` + OS keyring) in `ui/views/settings_view.py` with legacy `web_server.google_client_id` read fallback.
   2. \[x\] Fixed Gaming Shield `set_manual_override` -> `set_override_mode` in `ui/gui.py` and Web Gaming modal/badge keys (`gaming_shield_active`, `gaming_lite_mode`, `active_game`) in `web/static/app.js`.
   3. \[x\] Fixed guest invite URL hash (`list_guest_tokens()` session raw-token cache + hashed-token guard), Bug Tracker schema alignment (`description`/`category`/`reporter` + `bug_history.json` archiving), live `guest_trial_toggled` signal wiring (`ui/gui.py` + `web/server.py`), and Ubuntu Live danger button `setProperty("danger", True)` styling (70/70 pytest passed).
-* \[ \] **Day 6 — Tier 0 Security Part 1 (Ubuntu + Multi-Tenant Web)**
-  1. Lock `POST /apps/launch` to a strict GUI allowlist + enforce global emergency-stop lock (S1–S2) and Tailscale/loopback bind check (S3).
-  2. Fix `startswith("chenxuanchuah")` host escalation and remove `"REDACTED"` literals in `core/memory.py` (S4).
-  3. Fix cross-tenant `facts.content` overwrite & `client_scope` leaks (S5), disable `SkillForge` raw `exec()` (S6), add WebSocket `Origin` check (S7), and move shared user/session state into a request-scoped `TurnContext` (S8).
+* \[x\] **Day 6 (Done) — Tier 0 Security Part 1 (Ubuntu + Multi-Tenant Web)**
+  1. \[x\] Locked `POST /apps/launch` to strict `GUI_APP_ALLOWLIST` + enforced global emergency-stop lock (`423 Locked` + `POST /tasks/emergency_stop/reset`) and Tailscale (`100.64.0.0/10`) / loopback startup bind check in `remote_node/executor_server.py` (S1–S3).
+  2. \[x\] Verified exact-match host allowlist (no `startswith("chenxuanchuah")`) and removed `"REDACTED"` literals/defaults in `core/memory.py` (S4).
+  3. \[x\] Fixed cross-tenant `facts.content` `IntegrityError` overwrite & `local_desktop` `client_scope` session leaks in `core/memory.py` (S5), disabled `SkillForge` raw `exec()` by default in `core/skill_forge.py` (S6), added WebSocket `Origin` validation on `/api/ws` and `/ws` in `web/server.py` (S7), and moved shared user/session state into request-scoped `TurnContext` (`core/turn_context.py`, `core/llm.py`, `web/server.py`) (S8; 89/89 pytest passed).
 * \[ \] **Day 7 — Tier 0 Security Part 2 + Logs & Dictation**
   1. Remove `localStorage` token writes (S9–S10), restrict file bridge extensions + streaming upload size check (S11), stop logging plaintext OTPs (S12), and fix `close_app` substring kill (S15).
   2. Add `RotatingFileHandler` to `libra_runtime.log`, debounce `FolderWatchdog`, and fix Win64 `core/dictation.py` + `core/briefing.py` `.speak()`.

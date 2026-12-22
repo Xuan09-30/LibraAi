@@ -41,6 +41,7 @@ from core.config_manager import (
     save_local_config_section as _cm_save_local_config_section,
     set_secret as _cm_set_secret,
 )
+from core.turn_context import TurnContext, run_in_turn_context
 from core.context_distiller import ContextDistiller
 from tools.system_monitor import SystemMonitor
 from tools.computer_use_agent import AutonomousComputerUseAgent
@@ -546,6 +547,35 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
     for orig in default_origins:
         if orig not in cors_origins:
             cors_origins.append(orig)
+
+    _ws_origin_re = re.compile(
+        r"^https?://(localhost|127\.0\.0\.1|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(:\d+)?$"
+        r"|^https://[a-zA-Z0-9-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)$",
+        re.IGNORECASE,
+    )
+
+    def _is_allowed_ws_origin(origin_hdr: Optional[str], host_hdr: Optional[str]) -> bool:
+        """
+        S7 Safety Invariant: Validates the browser `Origin` header on WebSocket upgrades
+        to prevent Cross-Site WebSocket Hijacking (CSWSH). Empty `Origin` (non-browser clients)
+        is allowed; browser origins must match `cors_origins`, same-origin `Host`, or allowed tunnel/local regex.
+        """
+        clean_orig = str(origin_hdr or "").strip()
+        if not clean_orig:
+            return True
+        if clean_orig in cors_origins:
+            return True
+        if _ws_origin_re.match(clean_orig):
+            return True
+        if host_hdr:
+            try:
+                parsed_orig = urllib.parse.urlparse(clean_orig)
+                orig_netloc = (parsed_orig.netloc or "").strip().lower()
+                if orig_netloc and orig_netloc == str(host_hdr).strip().lower():
+                    return True
+            except Exception:
+                pass
+        return False
 
     app.add_middleware(
         CORSMiddleware,
@@ -2842,11 +2872,6 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         if req.session_id:
             _assert_session_access(str(req.session_id), auth, allow_nonexistent=True)
 
-        if hasattr(supervisor, "llm") and supervisor.llm is not None:
-            with app.state.llm_request_lock:
-                supervisor.llm.active_user_email = user_email
-                supervisor.llm.active_user_role = role
-
         should_stream = (stream is True) or (req.stream is True)
 
         # -------------------------------------------------------------------
@@ -3293,6 +3318,8 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                     # Security Boundary (F5): Remote Ubuntu execution & computer-use are strictly
                     # exclusive to the Owner's Main PC Desktop GUI, never runnable via the Web Companion.
                     res_proc = await asyncio.to_thread(
+                        run_in_turn_context,
+                        TurnContext(user_email=user_email, user_role=role, session_id=sid, client_scope=eff_scope),
                         supervisor.process_command,
                         req.prompt.strip(),
                         client_scope=eff_scope,
@@ -3991,6 +4018,8 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 except Exception as img_err:
                     logger.error(f"Image vision analysis error: {img_err}")
                     result = await asyncio.to_thread(
+                        run_in_turn_context,
+                        TurnContext(user_email=user_email, user_role=role, session_id=sid, client_scope=scope),
                         supervisor.process_command,
                         f"[Attached Image: {attached_file_info['filename']}] {req.prompt}",
                         client_scope=scope,
@@ -4031,6 +4060,8 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                     f"User instruction: {req.prompt.strip() or 'Please analyze this document, summarize the key findings, and explain how it helps me.'}"
                 )
                 result = await asyncio.to_thread(
+                    run_in_turn_context,
+                    TurnContext(user_email=user_email, user_role=role, session_id=sid, client_scope=effective_scope),
                     supervisor.process_command,
                     doc_prompt,
                     client_scope=effective_scope,
@@ -4038,8 +4069,10 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                     session_id=sid,
                 )
         else:
-            # Standard Text Execution (non-blocking)
+            # Standard Text Execution (non-blocking, request-scoped TurnContext)
             result = await asyncio.to_thread(
+                run_in_turn_context,
+                TurnContext(user_email=user_email, user_role=role, session_id=sid, client_scope=effective_scope),
                 supervisor.process_command,
                 req.prompt,
                 client_scope=effective_scope,
@@ -4257,12 +4290,15 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             else:
                 sid = "default" if role_audio == "host" else f"sess_{secrets.token_hex(5)}"
 
-        if hasattr(supervisor, "llm") and supervisor.llm is not None:
-            with app.state.llm_request_lock:
-                supervisor.llm.active_user_email = user_email
-                supervisor.llm.active_user_role = role_audio
-
+        audio_turn_ctx = TurnContext(
+            user_email=user_email,
+            user_role=role_audio,
+            session_id=sid,
+            client_scope=scope,
+        )
         res = await asyncio.to_thread(
+            run_in_turn_context,
+            audio_turn_ctx,
             supervisor.process_command,
             transcribed_text,
             client_scope=scope,
@@ -4621,6 +4657,13 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
     @app.websocket("/api/ws")
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(None)):
+        # S7 Safety Invariant: reject disallowed cross-site browser Origin BEFORE accepting upgrade
+        ws_origin = websocket.headers.get("origin")
+        ws_host_hdr = websocket.headers.get("host")
+        if not _is_allowed_ws_origin(ws_origin, ws_host_hdr):
+            await websocket.close(code=1008, reason="Origin not allowed")
+            return
+
         ws_token = (
             (token or "").strip()
             or (websocket.cookies.get("libra_token") or "").strip()
@@ -4692,12 +4735,15 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                         else:
                             sid = "default" if is_ws_host else f"sess_{secrets.token_hex(5)}"
 
-                    if hasattr(supervisor, "llm") and supervisor.llm is not None:
-                        with app.state.llm_request_lock:
-                            supervisor.llm.active_user_email = ws_email
-                            supervisor.llm.active_user_role = ws_role
-
+                    ws_turn_ctx = TurnContext(
+                        user_email=ws_email,
+                        user_role=ws_role,
+                        session_id=sid,
+                        client_scope=scope,
+                    )
                     res = await asyncio.to_thread(
+                        run_in_turn_context,
+                        ws_turn_ctx,
                         supervisor.process_command,
                         prompt,
                         client_scope=scope,

@@ -579,6 +579,17 @@ def test_execute_contract_and_speed():
                 "voice_response": f"Executable module missing for skill '{skill_slug}'."
             }
 
+        # S6 Safety Invariant: raw unsandboxed exec() is disabled until Phase 4 Docker sandboxing
+        if os.environ.get("SKILL_FORGE_ALLOW_UNSAFE_EXEC", "0").strip() != "1":
+            return {
+                "status": "disabled",
+                "error": "skill_forge_exec_disabled",
+                "skill_slug": skill_slug,
+                "voice_response": (
+                    f"Dynamic SkillForge execution for '{skill_slug}' is disabled until Docker sandboxing is wired."
+                ),
+            }
+
         # Helper to load and execute cleanly without bytecode cache issues
         def _exec_module(path: str) -> Dict[str, Any]:
             import types

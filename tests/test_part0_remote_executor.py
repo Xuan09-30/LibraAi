@@ -252,27 +252,27 @@ def test_part0_app_not_found_returns_structured_404_json_and_client_error(monkey
     app = create_app(token=TEST_TOKEN, backend=backend)
     tc = TestClient(app)
 
-    # Direct server check
+    # Direct server check (allowlisted GUI app that is not installed -> structured 404)
     raw_resp = tc.post(
         "/apps/launch",
-        json={"app": "nonexistent_custom_app_xyz"},
+        json={"app": "vlc"},
         headers={"Authorization": f"Bearer {TEST_TOKEN}"},
     )
     assert raw_resp.status_code == 404
     body = raw_resp.json()
     assert body["error"] == "app_not_found"
-    assert body["app"] == "nonexistent_custom_app_xyz"
-    assert body["tried"] == ["nonexistent_custom_app_xyz"]
+    assert body["app"] == "vlc"
+    assert body["tried"] == ["vlc"]
     assert body.get("detail") != "Not Found"
 
     # Client check
     events: List[Dict[str, Any]] = []
     agent = _make_remote_agent(_TestClientAdapter(tc), on_action_callback=events.append)
-    res = agent.launch_app("nonexistent_custom_app_xyz")
+    res = agent.launch_app("vlc")
     assert res["status"] == "error"
     assert res["status_code"] == 404
     assert res["error_code"] == "app_not_found"
-    assert res["tried"] == ["nonexistent_custom_app_xyz"]
+    assert res["tried"] == ["vlc"]
     assert "POST /apps/launch -> 404" in res["message"]
     assert "app_not_found" in res["message"]
     assert not res.get("outdated")
