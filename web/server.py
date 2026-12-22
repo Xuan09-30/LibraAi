@@ -964,6 +964,63 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
     os.makedirs(upload_dir, exist_ok=True)
 
+    # S11 Security Invariant: Strict extension allowlists & streaming size enforcement
+    _ALLOWED_UPLOAD_EXTS = frozenset({
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+        ".pdf", ".txt", ".md", ".csv", ".json", ".yaml", ".yml",
+        ".docx", ".xlsx", ".pptx", ".log",
+        ".py", ".ts", ".css",
+        ".mp3", ".wav", ".m4a", ".ogg", ".webm",
+    })
+    _ALLOWED_BRIDGE_DROP_EXTS = frozenset({
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+        ".pdf", ".txt", ".md", ".csv", ".json", ".yaml", ".yml",
+        ".docx", ".xlsx", ".pptx", ".log",
+        ".mp3", ".wav", ".m4a", ".ogg", ".mp4", ".mov", ".mkv", ".webm",
+        ".zip",
+    })
+    _ALLOWED_BRIDGE_OPEN_EXTS = frozenset({
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+        ".pdf", ".txt", ".md", ".csv", ".docx", ".xlsx", ".pptx",
+        ".mp3", ".wav", ".mp4", ".mov",
+    })
+
+    async def _stream_upload_to_file(
+        upload_file: UploadFile,
+        dest_path: str,
+        max_bytes: int,
+        chunk_size: int = 1024 * 1024,
+    ) -> int:
+        """Streams an UploadFile to disk in chunks, aborting immediately with 413 if max_bytes is exceeded."""
+        total = 0
+        succeeded = False
+        try:
+            with open(dest_path, "wb") as out_f:
+                while True:
+                    chunk = await upload_file.read(chunk_size)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Uploaded file exceeds {max_bytes // (1024 * 1024)}MB limit.",
+                        )
+                    out_f.write(chunk)
+            succeeded = True
+            return total
+        finally:
+            try:
+                await upload_file.close()
+            except Exception:
+                pass
+            if not succeeded:
+                try:
+                    if os.path.exists(dest_path):
+                        os.remove(dest_path)
+                except OSError:
+                    pass
+
     @app.post("/api/upload")
 
     async def upload_file(
@@ -976,7 +1033,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
     ):
 
-        """Accepts image, PDF, or document uploads from web & mobile clients."""
+        """Accepts allowlisted image, PDF, or document uploads via streaming size-checked write."""
 
         import uuid
 
@@ -988,6 +1045,12 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
         file_ext = os.path.splitext(clean_filename)[1].lower()
 
+        if not file_ext or file_ext not in _ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File type '{file_ext or '(none)'}' is not allowed for upload.",
+            )
+
         file_id = uuid.uuid4().hex[:10]
         user_ns = re.sub(r"[^a-z0-9._@-]", "_", (auth.get("email") or auth.get("role") or "anonymous").strip().lower()) or "anonymous"
         user_upload_dir = os.path.join(upload_dir, user_ns)
@@ -995,15 +1058,9 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         saved_name = f"{file_id}_{clean_filename}"
         saved_path = os.path.join(user_upload_dir, saved_name)
 
-        if file_ext in {".exe", ".bat", ".cmd", ".vbs", ".ps1", ".sh", ".msi", ".scr", ".com", ".pif"}:
-            raise HTTPException(status_code=400, detail="Executable files are forbidden for upload.")
-        content = await file.read()
-        if len(content) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Uploaded file exceeds 50MB limit.")
-        with open(saved_path, "wb") as f:
-            f.write(content)
+        file_size = await _stream_upload_to_file(file, saved_path, max_bytes=50 * 1024 * 1024)
 
-        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".svg"}
+        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
         file_type = "image" if file_ext in image_exts else "document"
 
@@ -1021,7 +1078,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
             "file_type": file_type,
 
-            "file_size": len(content),
+            "file_size": file_size,
 
             "url": f"/api/files/{saved_name}",
 
@@ -1175,18 +1232,16 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         raw_filename = file.filename or "dropped_file"
         clean_filename = os.path.basename(raw_filename)
         ext = os.path.splitext(clean_filename)[1].lower()
-        if ext in {".exe", ".bat", ".cmd", ".vbs", ".ps1", ".scr", ".com", ".msi", ".pif", ".wsf"}:
-            raise HTTPException(status_code=400, detail="Executable files cannot be transferred via Bridge.")
+        if not ext or ext not in _ALLOWED_BRIDGE_DROP_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File type '{ext or '(none)'}' is not allowed via Bridge Drop.",
+            )
         dest_path = os.path.join(drop_dir, clean_filename)
-        content = await file.read()
-        if len(content) > 100 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="File too large (max 100MB)")
-
-        with open(dest_path, "wb") as f:
-            f.write(content)
+        file_size = await _stream_upload_to_file(file, dest_path, max_bytes=100 * 1024 * 1024)
 
         rag_indexed = False
-        if ext in [".pdf", ".docx", ".txt", ".md", ".py", ".csv", ".json"]:
+        if ext in [".pdf", ".docx", ".txt", ".md", ".csv", ".json"]:
             try:
                 doc_rag = getattr(supervisor.llm, "document_rag", None)
                 if doc_rag and hasattr(doc_rag, "index_file"):
@@ -1196,7 +1251,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 logger.warning(f"RAG auto-index error: {e}")
 
         opened = False
-        if open_on_pc and sys.platform == "win32":
+        if open_on_pc and sys.platform == "win32" and ext in _ALLOWED_BRIDGE_OPEN_EXTS:
             try:
                 os.startfile(dest_path)
                 opened = True
@@ -1208,7 +1263,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             "message": f"Successfully dropped {clean_filename} to PC Downloads/LibraDrop.",
             "path": dest_path,
             "filename": clean_filename,
-            "size": len(content),
+            "size": file_size,
             "indexed_rag": rag_indexed,
             "opened_on_pc": opened
         }
@@ -1358,6 +1413,31 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
     class GuestTrialConfigRequest(BaseModel):
         enabled: bool
+
+    class TokenExchangeRequest(BaseModel):
+        token: str = Field(..., min_length=1, max_length=512)
+
+    @app.post("/api/auth/exchange-token")
+    async def post_exchange_token(req: TokenExchangeRequest, request: Request, response: Response):
+        """
+        S9-S10: Exchanges an invite/access token for an HttpOnly `libra_auth` cookie
+        so browser clients never persist auth tokens in localStorage.
+        """
+        client_ip = _resolve_client_ip(request)
+        _enforce_rate_limit(f"exchange_tok_ip:{client_ip}", max_override=15, window_override=60.0)
+        clean_tok = (req.token or "").strip()
+        identity = _resolve_token_identity(clean_tok)
+        if not identity:
+            raise HTTPException(status_code=401, detail="Invalid or expired access token.")
+        _set_auth_cookie(response, clean_tok, request=request)
+        return {
+            "status": "success",
+            "authenticated": True,
+            "role": identity.get("role", "guest"),
+            "is_host": bool(identity.get("is_host")),
+            "email": identity.get("email", ""),
+            "label": identity.get("label", "User"),
+        }
 
     @app.post("/api/auth/guest-trial")
     async def post_guest_trial(request: Request, response: Response):

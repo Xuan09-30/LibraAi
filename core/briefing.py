@@ -1206,14 +1206,17 @@ class BriefingAndWorkspaces:
         return []
 
     def _speak_tactical_briefing(self, text: str):
-        """Speaks the briefing via Kokoro TTS (af_heart)."""
+        """Speaks the briefing via Kokoro TTS (af_heart), supporting both .speak() and synthesize_stream()."""
         def _speech_worker():
             try:
                 if self.tts is None:
                     from core.kokoro_tts import KokoroTTS
                     self.tts = KokoroTTS(voice="af_heart")
-                if hasattr(self.tts, "speak"):
+                if callable(getattr(self.tts, "speak", None)):
                     self.tts.speak(text)
+                elif callable(getattr(self.tts, "synthesize_stream", None)):
+                    for _chunk in self.tts.synthesize_stream(text):
+                        pass
             except Exception as e:
                 print(f"[Briefing Kokoro TTS Warning]: {e}")
 

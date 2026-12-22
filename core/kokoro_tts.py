@@ -251,3 +251,49 @@ class KokoroTTS:
             audio_scaled = np.clip(audio_np * gain, -1.0, 1.0)
             audio_int16 = (audio_scaled * 32767).astype(np.int16)
             yield audio_int16.tobytes()
+
+    def speak(self, text: str, urgency: str = "normal", current_hour: Optional[int] = None) -> bool:
+        """Synthesizes `text` via `synthesize_stream` and plays PCM audio safely via PyAudio."""
+        clean_text = normalize_for_tts(text or "")
+        if not clean_text.strip() or not self.pipeline:
+            return False
+        try:
+            import pyaudio
+        except ImportError:
+            return False
+
+        pa = None
+        stream = None
+        played = False
+        try:
+            with self._lock:
+                chunks = list(self.synthesize_stream(clean_text, urgency=urgency, current_hour=current_hour))
+            if not chunks:
+                return False
+            pa = pyaudio.PyAudio()
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=int(self.sample_rate or 24000),
+                output=True,
+            )
+            for pcm in chunks:
+                if pcm:
+                    stream.write(pcm)
+                    played = True
+            return played
+        except Exception as exc:
+            print(f"[Kokoro TTS Playback Warning]: {exc}")
+            return False
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass

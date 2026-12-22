@@ -49,7 +49,11 @@ def load_smtp_config(config_path: str = "config.json") -> Dict[str, Any]:
 
 
 def log_verification_code_fallback(to_email: str, code: str) -> str:
-    """Logs the verification code to logs/verification_codes.log for dev testing/troubleshooting."""
+    """
+    Logs a redacted OTP audit event to logs/verification_codes.log.
+    S12 Security Invariant: NEVER writes plaintext OTP codes to disk or logs by default
+    (only writes plaintext when explicit dev override LIBRA_DEV_LOG_PLAINTEXT_OTP=1 is set).
+    """
     import datetime
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     logs_dir = os.path.join(project_root, "logs")
@@ -57,7 +61,9 @@ def log_verification_code_fallback(to_email: str, code: str) -> str:
     log_file = os.path.join(logs_dir, "verification_codes.log")
 
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    entry = f"[{timestamp}] EMAIL: {to_email} | CODE: {code}\n"
+    allow_plaintext = os.environ.get("LIBRA_DEV_LOG_PLAINTEXT_OTP", "0").strip() == "1"
+    display_code = code if allow_plaintext else "****** (REDACTED)"
+    entry = f"[{timestamp}] EMAIL: {to_email} | CODE: {display_code}\n"
 
     try:
         with open(log_file, "a", encoding="utf-8") as f:
@@ -100,7 +106,7 @@ def send_verification_email(
     if not enabled or not smtp_user or not smtp_pass or str(smtp_user).startswith("YOUR_"):
         return (
             False,
-            f"SMTP is not configured on this server. A local passcode was recorded to {os.path.basename(log_file)}."
+            "SMTP is not configured on this server. Contact the Host to configure email delivery."
         )
 
     # Build MIME message

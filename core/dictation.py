@@ -29,18 +29,44 @@ INPUT_KEYBOARD = 1
 VK_RETURN = 0x0D
 
 
+ULONG_PTR = ctypes.c_size_t
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
 class KEYBDINPUT(ctypes.Structure):
     _fields_ = [
         ("wVk", wintypes.WORD),
         ("wScan", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
     ]
 
 
 class INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", KEYBDINPUT)]
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
 
 
 class INPUT(ctypes.Structure):
@@ -53,12 +79,15 @@ class INPUT(ctypes.Structure):
 def type_unicode_text(text: str):
     """
     Types unicode text directly into the active cursor position using Win32 SendInput.
-    Handles newlines as VK_RETURN and unicode code points natively without clipboard pollution.
+    Handles newlines as VK_RETURN and full UTF-16 unicode code units (including surrogate pairs)
+    with proper Win64 INPUT struct sizing (40 bytes on x64) without clipboard pollution.
     """
     if not text or sys.platform != "win32":
         return
 
     user32 = ctypes.windll.user32
+    user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+    user32.SendInput.restype = wintypes.UINT
     inputs = []
 
     for char in text:
@@ -67,25 +96,27 @@ def type_unicode_text(text: str):
         if char == "\n":
             # VK_RETURN key down
             inp_down = INPUT(type=INPUT_KEYBOARD)
-            inp_down.u.ki = KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=0, time=0, dwExtraInfo=None)
+            inp_down.u.ki = KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
             # VK_RETURN key up
             inp_up = INPUT(type=INPUT_KEYBOARD)
-            inp_up.u.ki = KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=None)
+            inp_up.u.ki = KEYBDINPUT(wVk=VK_RETURN, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
             inputs.extend([inp_down, inp_up])
         else:
-            code = ord(char)
-            # Unicode key down
-            inp_down = INPUT(type=INPUT_KEYBOARD)
-            inp_down.u.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
-            # Unicode key up
-            inp_up = INPUT(type=INPUT_KEYBOARD)
-            inp_up.u.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None)
-            inputs.extend([inp_down, inp_up])
+            utf16_bytes = char.encode("utf-16-le")
+            for idx in range(0, len(utf16_bytes), 2):
+                code_unit = int.from_bytes(utf16_bytes[idx:idx + 2], "little")
+                # Unicode key down
+                inp_down = INPUT(type=INPUT_KEYBOARD)
+                inp_down.u.ki = KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+                # Unicode key up
+                inp_up = INPUT(type=INPUT_KEYBOARD)
+                inp_up.u.ki = KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                inputs.extend([inp_down, inp_up])
 
     if inputs:
         n_inputs = len(inputs)
         input_array = (INPUT * n_inputs)(*inputs)
-        user32.SendInput(n_inputs, ctypes.byref(input_array), ctypes.sizeof(INPUT))
+        user32.SendInput(n_inputs, input_array, ctypes.sizeof(INPUT))
 
 
 class WhisperDictationController:

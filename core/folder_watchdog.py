@@ -14,34 +14,59 @@ except ImportError:
 
 class DebouncedEventHandler(FileSystemEventHandler):
     """
-    Thread-safe debouncing event handler for filesystem modifications.
-    Collapses multiple rapid file creation/modification events into a single callback.
+    Thread-safe coalescing/debouncing event handler for filesystem modifications.
+    Collapses bursts of rapid events across one or many paths onto a single
+    resettable background Timer (preventing thread storms) and supports clean
+    cancellation on shutdown.
     """
 
     def __init__(self, callback: Callable[[str, str], None], delay: float = 1.2):
         super().__init__()
         self.callback = callback
-        self.delay = delay
-        self._timers: Dict[str, threading.Timer] = {}
+        self.delay = float(delay)
+        self._pending: Dict[str, str] = {}
+        self._timer: Optional[threading.Timer] = None
+        self._timers: Dict[str, threading.Timer] = {}  # legacy introspection compatibility
         self._lock = threading.Lock()
+        self._cancelled = False
 
-    def _trigger(self, path: str, event_type: str):
+    def _flush(self):
         with self._lock:
-            self._timers.pop(path, None)
-        try:
-            self.callback(path, event_type)
-        except Exception as e:
-            print(f"[FolderWatchdog Callback Error]: {e}")
+            self._timer = None
+            self._timers.clear()
+            if self._cancelled:
+                self._pending.clear()
+                return
+            batch = list(self._pending.items())
+            self._pending.clear()
+        for path, event_type in batch:
+            try:
+                self.callback(path, event_type)
+            except Exception as e:
+                print(f"[FolderWatchdog Callback Error]: {e}")
 
     def _debounce(self, path: str, event_type: str):
         with self._lock:
-            existing = self._timers.get(path)
-            if existing:
-                existing.cancel()
-            timer = threading.Timer(self.delay, self._trigger, args=[path, event_type])
-            self._timers[path] = timer
+            if self._cancelled:
+                return
+            self._pending[path] = event_type
+            if self._timer is not None:
+                self._timer.cancel()
+            timer = threading.Timer(self.delay, self._flush)
             timer.daemon = True
+            self._timer = timer
+            self._timers = {path: timer}
             timer.start()
+
+    def cancel_all(self):
+        """Cancels any pending debounce timer and clears queued events."""
+        with self._lock:
+            self._cancelled = True
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self._timers.clear()
+            self._pending.clear()
 
     def on_created(self, event: FileSystemEvent):
         if not event.is_directory:
@@ -93,10 +118,13 @@ class AutomatedFolderWatchdog:
         self.document_dirs = self._resolve_document_dirs(custom_document_dirs)
 
         self._observer: Optional[Any] = None
+        self._handlers: List[DebouncedEventHandler] = []
         self._running = False
         self._polling_thread: Optional[threading.Thread] = None
         self._last_refresh_time: float = 0.0
         self._refresh_cooldown: float = 8.0
+        self._doc_last_ingested: Dict[str, float] = {}
+        self._doc_cooldown_sec: float = 5.0
 
         self.stats = {
             "is_running": False,
@@ -186,8 +214,18 @@ class AutomatedFolderWatchdog:
             return
 
         filename = os.path.basename(path)
+        p_low = path.lower()
         if filename.startswith((".", "~$")) or filename.endswith(".tmp"):
             return
+        if any(sw in p_low for sw in ("site-packages", "venv", "node_modules", ".git", "cache", "logs", "__pycache__")):
+            return
+
+        now = time.time()
+        norm_key = os.path.normcase(os.path.abspath(path))
+        last_ts = self._doc_last_ingested.get(norm_key, 0.0)
+        if (now - last_ts) < self._doc_cooldown_sec:
+            return
+        self._doc_last_ingested[norm_key] = now
 
         self.stats["document_events_count"] += 1
         self.stats["last_event_time"] = time.time()
@@ -231,6 +269,8 @@ class AutomatedFolderWatchdog:
                 self._observer = Observer()
                 AutomatedFolderWatchdog._ACTIVE_OBSERVER = self._observer
                 prog_handler = DebouncedEventHandler(self._handle_program_event, delay=1.2)
+                doc_handler = DebouncedEventHandler(self._handle_document_event, delay=1.5)
+                self._handlers = [prog_handler, doc_handler]
                 for p_dir in self.program_dirs:
                     if os.path.isdir(p_dir):
                         try:
@@ -238,7 +278,6 @@ class AutomatedFolderWatchdog:
                         except Exception as sched_err:
                             print(f"[FolderWatchdog Warning] Could not watch program dir {p_dir}: {sched_err}")
 
-                doc_handler = DebouncedEventHandler(self._handle_document_event, delay=1.5)
                 for d_dir in self.document_dirs:
                     if os.path.isdir(d_dir):
                         try:
@@ -280,18 +319,26 @@ class AutomatedFolderWatchdog:
         self._polling_thread.start()
 
     def stop(self):
-        """Stops the watchdog observer and background threads."""
+        """Stops the watchdog observer, cancels pending debounce timers, and cleans up."""
         self._running = False
         self.stats["is_running"] = False
-        if self._observer:
-            try:
-                self._observer.stop()
-                self._observer.join(timeout=1.0)
-            except Exception:
-                pass
-            if AutomatedFolderWatchdog._ACTIVE_OBSERVER == self._observer:
-                AutomatedFolderWatchdog._ACTIVE_OBSERVER = None
-            self._observer = None
+        try:
+            for handler in list(self._handlers):
+                try:
+                    handler.cancel_all()
+                except Exception:
+                    pass
+            self._handlers.clear()
+        finally:
+            if self._observer:
+                try:
+                    self._observer.stop()
+                    self._observer.join(timeout=1.0)
+                except Exception:
+                    pass
+                if AutomatedFolderWatchdog._ACTIVE_OBSERVER == self._observer:
+                    AutomatedFolderWatchdog._ACTIVE_OBSERVER = None
+                self._observer = None
 
     def __del__(self):
         try:

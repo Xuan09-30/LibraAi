@@ -776,11 +776,11 @@ class SafeOSDispatcher:
                     if not pname or pname in self.PROTECTED_SYSTEM_PROCESSES:
                         continue
                     pname_stem = pname.replace(".exe", "")
+                    # S15 Safety Invariant: Exact process name / stem match only (no loose substring kill)
                     if (
                         pname in target_names
                         or pname_stem in target_names
                         or pname_stem == norm
-                        or (len(norm) >= 4 and (norm in pname_stem or pname_stem in norm))
                     ):
                         try:
                             proc.kill()

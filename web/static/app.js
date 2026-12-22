@@ -12,7 +12,7 @@
   // STATE
   // ---------------------------------------------------------------------------
   const state = {
-    token: localStorage.getItem('libra_token') || '',
+    token: '',
     user: null, // { role, is_host, email, name, display_name }
     sessions: [],
     currentSessionId: null,
@@ -1165,7 +1165,7 @@
   function handleUnauthorized() {
     state.token = '';
     state.user = null;
-    localStorage.removeItem('libra_token');
+    try { localStorage.removeItem('libra_token'); } catch (_) {}
     updateUIForRole();
     openAuthModal(false);
   }
@@ -1188,8 +1188,7 @@
         return;
       }
       const data = await resp.json();
-      state.token = data.token || '';
-      if (state.token) localStorage.setItem('libra_token', state.token);
+      state.token = '';
       state.user = {
         authenticated: true,
         role: 'guest',
@@ -1216,13 +1215,23 @@
   }
 
   async function initSession() {
-    // Capture ?token= invite link cleanly
+    // S9-S10: Purge any legacy localStorage token and rely on HttpOnly `libra_auth` cookie
+    try { localStorage.removeItem('libra_token'); } catch (_) {}
+    state.token = '';
+
+    // Capture ?token= invite link cleanly and exchange it for an HttpOnly cookie
     const params = new URLSearchParams(window.location.search);
     const urlToken = params.get('token');
     if (urlToken) {
-      state.token = urlToken.trim();
-      localStorage.setItem('libra_token', state.token);
       window.history.replaceState({}, document.title, window.location.pathname);
+      try {
+        await fetch('/api/auth/exchange-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ token: urlToken.trim() }),
+        });
+      } catch (_) {}
     }
 
     try {
@@ -2322,8 +2331,7 @@
         setAuthError(d.detail || 'Verification failed.');
         return;
       }
-      state.token = d.token || '';
-      if (state.token) localStorage.setItem('libra_token', state.token);
+      state.token = '';
       closeAuthModal();
       await initSession();
     });
@@ -2335,16 +2343,19 @@
         setAuthError('Paste an invite token or host access key.');
         return;
       }
-      state.token = raw;
-      localStorage.setItem('libra_token', raw);
-      const check = await apiFetch('/api/auth/me');
+      const check = await fetch('/api/auth/exchange-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ token: raw }),
+      });
       if (check.ok) {
         $('auth-token-input').value = '';
+        state.token = '';
         closeAuthModal();
         await initSession();
       } else {
         state.token = '';
-        localStorage.removeItem('libra_token');
         setAuthError('That access key was not recognized.');
       }
     });

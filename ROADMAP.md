@@ -70,9 +70,9 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
   1. \[x\] Locked `POST /apps/launch` to strict `GUI_APP_ALLOWLIST` + enforced global emergency-stop lock (`423 Locked` + `POST /tasks/emergency_stop/reset`) and Tailscale (`100.64.0.0/10`) / loopback startup bind check in `remote_node/executor_server.py` (S1–S3).
   2. \[x\] Verified exact-match host allowlist (no `startswith("chenxuanchuah")`) and removed `"REDACTED"` literals/defaults in `core/memory.py` (S4).
   3. \[x\] Fixed cross-tenant `facts.content` `IntegrityError` overwrite & `local_desktop` `client_scope` session leaks in `core/memory.py` (S5), disabled `SkillForge` raw `exec()` by default in `core/skill_forge.py` (S6), added WebSocket `Origin` validation on `/api/ws` and `/ws` in `web/server.py` (S7), and moved shared user/session state into request-scoped `TurnContext` (`core/turn_context.py`, `core/llm.py`, `web/server.py`) (S8; 89/89 pytest passed).
-* \[ \] **Day 7 — Tier 0 Security Part 2 + Logs & Dictation**
-  1. Remove `localStorage` token writes (S9–S10), restrict file bridge extensions + streaming upload size check (S11), stop logging plaintext OTPs (S12), and fix `close_app` substring kill (S15).
-  2. Add `RotatingFileHandler` to `libra_runtime.log`, debounce `FolderWatchdog`, and fix Win64 `core/dictation.py` + `core/briefing.py` `.speak()`.
+* \[x\] **Day 7 (Done) — Tier 0 Security Part 2 + Logs & Dictation**
+  1. \[x\] Removed `localStorage` `libra_token` writes/reads in `web/static/app.js` and added `POST /api/auth/exchange-token` (`HttpOnly` `libra_auth` cookie) in `web/server.py` (S9–S10); restricted `/api/upload` and `/api/bridge/drop` to strict extension allowlists with 1MB streaming size-check & partial-file cleanup (S11); stopped logging plaintext OTPs in `core/email_auth.py` (S12); and removed loose substring process killing in `core/dispatcher.py` `close_app` (S15).
+  2. \[x\] Added `RotatingFileHandler`-backed `RotatingRuntimeLogStream` (5MB, 3 backups) for `libra_runtime.log` in `ui/gui.py`, refactored `FolderWatchdog` to coalesce bursts onto a single resettable debounce timer with `cancel_all()` on stop + ignored-dir/cooldown guards in `core/folder_watchdog.py`, fixed Win64 `INPUT` struct sizing (40 bytes) & UTF-16 surrogate handling in `core/dictation.py`, and implemented `KokoroTTS.speak()` + `core/briefing.py` TTS fallback (119/119 pytest passed).
 
 ---
 

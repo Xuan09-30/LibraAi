@@ -42,9 +42,75 @@ from core.config_manager import load_section, save_local_config_section
 from core.version import LIBRA_VERSION, get_client_build_string, get_full_version_string
 from ui.tokens import FONT_DISPLAY, STATUS_THEMES, get_palette, get_shared_qss
 
+from logging.handlers import RotatingFileHandler
+
 log_dir = os.path.join(PROJECT_ROOT, "logs")
 os.makedirs(log_dir, exist_ok=True)
-_runtime_log = open(os.path.join(log_dir, "libra_runtime.log"), "a", encoding="utf-8", buffering=1)
+
+
+class RotatingRuntimeLogStream:
+    """Thread-safe stream adapter backed by RotatingFileHandler for libra_runtime.log."""
+
+    def __init__(self, log_path: str, max_bytes: int = 5 * 1024 * 1024, backup_count: int = 3):
+        self.handler = RotatingFileHandler(
+            log_path,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            delay=False,
+        )
+        self._lock = threading.Lock()
+        self._buf = ""
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        with self._lock:
+            self._buf += data
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._emit_line(line)
+        return len(data)
+
+    def _emit_line(self, line: str) -> None:
+        try:
+            record = logging.LogRecord(
+                name="libra.runtime",
+                level=logging.INFO,
+                pathname="",
+                lineno=0,
+                msg=line,
+                args=(),
+                exc_info=None,
+            )
+            self.handler.emit(record)
+        except Exception:
+            pass
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._buf:
+                self._emit_line(self._buf)
+                self._buf = ""
+            try:
+                self.handler.flush()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.flush()
+        try:
+            self.handler.close()
+        except Exception:
+            pass
+
+
+import logging
+_runtime_log = RotatingRuntimeLogStream(
+    os.path.join(log_dir, "libra_runtime.log"),
+    max_bytes=5 * 1024 * 1024,
+    backup_count=3,
+)
 
 
 class StreamTee:
