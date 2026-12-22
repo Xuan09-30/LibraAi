@@ -249,17 +249,24 @@ def test_f6_svg_xss_attachment_and_payload_caps(m2_env):
     g = c.post("/api/auth/guest-trial").json()
     gh = {"Authorization": f"Bearer {g['token']}"}
 
-    # Upload an SVG and verify download forces attachment + nosniff (no inline XSS)
-    up = c.post(
+    # S11 Security Invariant: SVG uploads are rejected outright (400) to prevent XSS
+    up_svg = c.post(
         "/api/upload",
         files={"file": ("evil.svg", b"<svg onload=alert(1)></svg>", "image/svg+xml")},
+        headers=gh,
+    )
+    assert up_svg.status_code == 400
+
+    # Allowed document upload still serves with X-Content-Type-Options: nosniff
+    up = c.post(
+        "/api/upload",
+        files={"file": ("notes.txt", b"safe text", "text/plain")},
         headers=gh,
     )
     assert up.status_code == 200
     dl = c.get(up.json()["preview_url"], headers=gh)
     assert dl.status_code == 200
     assert dl.headers.get("x-content-type-options") == "nosniff"
-    assert "attachment" in dl.headers.get("content-disposition", "").lower()
 
     # TTS payload cap
     assert c.post("/api/tts", json={"text": "x" * 5000}, headers=gh).status_code == 413
@@ -281,19 +288,20 @@ def test_f8_async_briefing_and_real_vitals(m2_env):
     assert vdata["vram_total_mb"] != 16311
 
 
-def test_activate_and_stop_public_tunnel(monkeypatch):
+def test_tailscale_funnel_public_url_resolution(monkeypatch, tmp_path):
+    import json
     import web.server as srv
 
-    monkeypatch.setattr(srv, "ensure_ngrok_tunnel", lambda port=8765: {})
-    monkeypatch.setattr(
-        srv,
-        "ensure_cloudflare_tunnel",
-        lambda port=8765, force_restart=False: {"public_url": "https://test-libra.trycloudflare.com", "status": "online"},
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({"web_server": {"port": 8765, "public_url": "https://libra-beta.note-loggerhead.ts.net/"}}),
+        encoding="utf-8",
     )
-    provider, info = srv.activate_public_tunnel(port=8765, force_cloudflare=True)
-    assert provider == "cloudflare"
-    assert info["public_url"] == "https://test-libra.trycloudflare.com"
+    assert srv.get_public_companion_url(config_path=str(cfg_file), detect_tailscale=False) == "https://libra-beta.note-loggerhead.ts.net"
 
-    stopped = srv.stop_public_tunnel()
-    assert stopped["status"] == "offline"
-    assert stopped["public_url"] == ""
+    cfg_empty = tmp_path / "config_empty.json"
+    cfg_empty.write_text(json.dumps({"web_server": {"port": 8765, "public_url": ""}}), encoding="utf-8")
+    monkeypatch.setattr(srv, "detect_tailscale_funnel_url", lambda **kw: "https://auto-node.tail123.ts.net")
+    assert srv.get_public_companion_url(config_path=str(cfg_empty), detect_tailscale=True) == "https://auto-node.tail123.ts.net"
+    assert not hasattr(srv, "ensure_ngrok_tunnel")
+    assert not hasattr(srv, "ensure_cloudflare_tunnel")

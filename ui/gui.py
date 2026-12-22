@@ -358,17 +358,17 @@ class VoiceAssistantWorker(QThread):
             self.proactive_speech_queue.put(text.strip())
 
     def get_public_web_url(self) -> str:
+        web_cfg = load_section("web_server", defaults={"port": 8765, "public_url": ""}, project_root=PROJECT_ROOT)
+        configured = str(web_cfg.get("public_url") or "").strip().rstrip("/")
+        if configured:
+            return configured
+        port = int(web_cfg.get("port", 8765) or 8765)
         if not self.web_thread:
-            return "http://127.0.0.1:8765"
-        cf_info = getattr(self.web_thread, "cloudflare_info", {}) or {}
-        if cf_info.get("public_url"):
-            return str(cf_info["public_url"])
-        ts_info = getattr(self.web_thread, "tailscale_info", {}) or {}
-        if ts_info.get("magicdns_domain"):
-            return f"http://{ts_info['magicdns_domain']}:8765"
-        if ts_info.get("tailscale_ip"):
-            return f"http://{ts_info['tailscale_ip']}:8765"
-        return "http://127.0.0.1:8765"
+            return f"http://127.0.0.1:{port}"
+        pub = str(getattr(self.web_thread, "public_url", "") or "").strip().rstrip("/")
+        if pub:
+            return pub
+        return f"http://127.0.0.1:{port}"
 
     def dispatch_text_fallback(self, text: str):
         """
@@ -601,19 +601,12 @@ class VoiceAssistantWorker(QThread):
             except Exception:
                 pass
 
-        # Launch Embedded Friend-Facing Web Companion Server in daemon thread (F13: cloudflare_info lookup)
+        # Launch Embedded Friend-Facing Web Companion Server in daemon thread
         try:
             from web.server import start_web_server_thread
 
             self.web_thread = start_web_server_thread(hub=supervisor)
-            cf_info = getattr(self.web_thread, "cloudflare_info", {}) or {}
-            ts_info = getattr(self.web_thread, "tailscale_info", {}) or {}
-            live_url = (
-                cf_info.get("public_url")
-                or (f"http://{ts_info['magicdns_domain']}:8765" if ts_info.get("magicdns_domain") else "")
-                or (f"http://{ts_info['tailscale_ip']}:8765" if ts_info.get("tailscale_ip") else "")
-                or "http://127.0.0.1:8765"
-            )
+            live_url = str(getattr(self.web_thread, "public_url", "") or "").strip() or "http://127.0.0.1:8765"
             short_label = live_url.replace("https://", "").replace("http://", "")
             self.telemetry_update.emit("WEB_AGENT", f"ONLINE [{short_label}]")
             self.web_url_ready.emit(live_url)
@@ -1625,7 +1618,6 @@ class FuturisticVoiceAssistantUI(QMainWindow):
     file_scan_ready = pyqtSignal(str, dict)
     hud_update_signal = pyqtSignal(str, str)
     orb_state_signal = pyqtSignal(str)
-    tunnel_url_signal = pyqtSignal(str, str)
 
     NAV_ITEMS = [
         ("assistant", "Assistant"),
@@ -1926,9 +1918,8 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         self.settings_view.theme_changed.connect(self.apply_theme)
         self.settings_view.open_ubuntu_live_requested.connect(lambda: self.switch_view("ubuntu_live"))
         self.settings_view.gaming_override_changed.connect(self._on_gaming_override_changed)
-        self.web_portal_view.public_tunnel_toggled.connect(self._on_public_tunnel_toggled)
+        self.web_portal_view.public_url_changed.connect(self._on_public_url_changed)
         self.web_portal_view.guest_trial_toggled.connect(self._on_guest_trial_toggled)
-        self.tunnel_url_signal.connect(self.web_portal_view._on_tunnel_result)
         self.remote_controller.status_updated.connect(self._on_ubuntu_status_for_rail)
         self.remote_controller.approval_requested.connect(self._on_ubuntu_approval_for_chat)
         self.remote_controller.job_completed.connect(self._on_ubuntu_job_completed)
@@ -2072,41 +2063,22 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         except Exception:
             pass
 
-    def _on_public_tunnel_toggled(self, enabled: bool):
-        if os.environ.get("LIBRA_TEST_MODE") == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
-            return
-
-        def _worker():
-            try:
-                from core.config_manager import load_section
-                from web.server import activate_public_tunnel, stop_public_tunnel
-
-                web_cfg = load_section("web_server", defaults={"port": 8765}, project_root=PROJECT_ROOT)
-                port = int(web_cfg.get("port", 8765))
-                if enabled:
-                    provider, info = activate_public_tunnel(port=port, force_cloudflare=True)
-                    pub_url = str((info or {}).get("public_url") or "").strip()
-                    if self.worker is not None and getattr(self.worker, "web_thread", None) is not None:
-                        self.worker.web_thread.cloudflare_info = info
-                    if pub_url:
-                        self.tunnel_url_signal.emit(pub_url, f"Public tunnel online ({provider}): {pub_url}")
-                    else:
-                        self.tunnel_url_signal.emit(
-                            f"http://127.0.0.1:{port}",
-                            "Could not start public tunnel (check bin/cloudflared.exe or ngrok config).",
-                        )
-                else:
-                    info = stop_public_tunnel()
-                    if self.worker is not None and getattr(self.worker, "web_thread", None) is not None:
-                        self.worker.web_thread.cloudflare_info = info
-                    self.tunnel_url_signal.emit(
-                        f"http://127.0.0.1:{port}",
-                        f"Public tunnel stopped. Web Companion is local-only (127.0.0.1:{port}).",
-                    )
-            except Exception as exc:
-                self.tunnel_url_signal.emit("", f"Tunnel update failed: {exc}")
-
-        threading.Thread(target=_worker, daemon=True, name="LibraTunnelToggleThread").start()
+    def _on_public_url_changed(self, url: str):
+        try:
+            clean = str(url or "").strip().rstrip("/")
+            wt = getattr(self.worker, "web_thread", None) if self.worker is not None else None
+            if wt is not None:
+                wt.public_url = clean
+                web_app = getattr(wt, "app", None)
+                if web_app is None:
+                    srv = getattr(wt, "server", None)
+                    cfg = getattr(srv, "config", None) if srv is not None else None
+                    web_app = getattr(cfg, "app", None) if cfg is not None else None
+                if web_app is not None and hasattr(web_app, "state"):
+                    web_app.state.public_url = clean
+                    web_app.state.active_tunnel = "tailscale_funnel" if clean else "none"
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Version Display (Contract #6 preserved, Warm Brass & Emerald palette)

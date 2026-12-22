@@ -40,7 +40,7 @@ class WebPortalView(QWidget):
     """Desktop control center for the embedded friend-facing Web Companion."""
 
     guest_trial_toggled = pyqtSignal(bool)
-    public_tunnel_toggled = pyqtSignal(bool)
+    public_url_changed = pyqtSignal(str)
 
     def __init__(
         self,
@@ -126,20 +126,22 @@ class WebPortalView(QWidget):
         url_row = QHBoxLayout()
         url_row.setSpacing(8)
         self.url_display = QLineEdit(self._public_url)
-        self.url_display.setReadOnly(True)
+        self.url_display.setPlaceholderText("https://your-host.ts.net (Tailscale Funnel public URL)")
         url_row.addWidget(self.url_display, stretch=1)
+
+        self.save_url_btn = QPushButton("Save URL")
+        self.save_url_btn.clicked.connect(self._on_save_public_url)
+        url_row.addWidget(self.save_url_btn)
+
+        self.detect_funnel_btn = QPushButton("Auto-Detect")
+        self.detect_funnel_btn.clicked.connect(self._on_detect_funnel_url)
+        url_row.addWidget(self.detect_funnel_btn)
 
         self.copy_url_btn = QPushButton("Copy Link")
         self.copy_url_btn.setObjectName("primary")
         self.copy_url_btn.clicked.connect(self._copy_public_url)
         url_row.addWidget(self.copy_url_btn)
         u_layout.addLayout(url_row)
-
-        self.public_tunnel_cb = QCheckBox(
-            "Expose Web Companion publicly for friends (Cloudflare Quick Tunnel / ngrok)"
-        )
-        self.public_tunnel_cb.toggled.connect(self._on_public_tunnel_toggled)
-        u_layout.addWidget(self.public_tunnel_cb)
 
         self.guest_trial_cb = QCheckBox("Allow 1-Click Guest Trial ('Continue as Guest' on the web welcome screen)")
         self.guest_trial_cb.toggled.connect(self._on_guest_trial_toggled)
@@ -253,19 +255,21 @@ class WebPortalView(QWidget):
         self.refresh_all()
 
     def refresh_all(self):
-        if callable(self._url_provider):
+        web_cfg = load_section(
+            "web_server",
+            defaults={"allow_guest_trial": True, "port": 8765, "public_url": ""},
+            project_root=self.project_root,
+        )
+        configured_pub = str(web_cfg.get("public_url") or "").strip()
+        port = int(web_cfg.get("port", 8765) or 8765)
+        if configured_pub:
+            self.set_public_url(configured_pub)
+        elif callable(self._url_provider):
             u = self._url_provider()
             if u:
                 self.set_public_url(u)
-
-        web_cfg = load_section(
-            "web_server",
-            defaults={"allow_guest_trial": True, "port": 8765, "cloudflare_quick_tunnel_fallback": False},
-            project_root=self.project_root,
-        )
-        self.public_tunnel_cb.blockSignals(True)
-        self.public_tunnel_cb.setChecked(bool(web_cfg.get("cloudflare_quick_tunnel_fallback", False)))
-        self.public_tunnel_cb.blockSignals(False)
+        else:
+            self.set_public_url(f"http://127.0.0.1:{port}")
 
         self.guest_trial_cb.blockSignals(True)
         self.guest_trial_cb.setChecked(bool(web_cfg.get("allow_guest_trial", True)))
@@ -277,35 +281,49 @@ class WebPortalView(QWidget):
     def _copy_public_url(self):
         clip = QApplication.clipboard()
         if clip:
-            clip.setText(self.url_display.text())
+            clip.setText(self._public_url)
         self._show_notice("Copied Web Companion link to clipboard.")
 
     def _show_notice(self, text: str):
         self.portal_notice.setText(text)
         self.portal_notice.show()
 
-    def _on_public_tunnel_toggled(self, enabled: bool):
+    def _on_save_public_url(self):
+        raw = self.url_display.text().strip().rstrip("/")
+        if raw and not raw.startswith(("http://", "https://")):
+            raw = f"https://{raw}"
         try:
+            web_cfg = load_section("web_server", defaults={"port": 8765}, project_root=self.project_root)
+            port = int(web_cfg.get("port", 8765) or 8765)
             save_local_config_section(
                 "web_server",
-                {"cloudflare_quick_tunnel_fallback": bool(enabled)},
+                {"public_url": raw},
                 merge=True,
                 project_root=self.project_root,
             )
-            self.public_tunnel_toggled.emit(bool(enabled))
-            if enabled:
-                self._show_notice("Starting public Cloudflare tunnel… your shareable URL will appear shortly.")
+            effective = raw or f"http://127.0.0.1:{port}"
+            self.set_public_url(effective)
+            self.public_url_changed.emit(raw)
+            self._refresh_invites()
+            if raw:
+                self._show_notice(f"Saved Tailscale Funnel public URL: {raw}")
             else:
-                self.set_public_url("http://127.0.0.1:8765")
-                self._show_notice("Public tunnel disabled. Web Companion is local-only (127.0.0.1:8765).")
+                self._show_notice(f"Cleared public URL. Web Companion is local-only (127.0.0.1:{port}).")
         except Exception as exc:
-            self._show_notice(f"Could not update public tunnel setting: {exc}")
+            self._show_notice(f"Could not save public URL: {exc}")
 
-    def _on_tunnel_result(self, url: str, notice: str):
-        if url:
-            self.set_public_url(url)
-        if notice:
-            self._show_notice(notice)
+    def _on_detect_funnel_url(self):
+        try:
+            from web.server import detect_tailscale_funnel_url
+
+            detected = detect_tailscale_funnel_url(force_refresh=True)
+            if detected:
+                self.url_display.setText(detected)
+                self._on_save_public_url()
+            else:
+                self._show_notice("No active Tailscale Funnel URL detected. Paste your https://*.ts.net URL and click Save URL.")
+        except Exception as exc:
+            self._show_notice(f"Tailscale Funnel detection failed: {exc}")
 
     def _on_guest_trial_toggled(self, enabled: bool):
         try:

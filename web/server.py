@@ -89,11 +89,15 @@ def load_web_config(config_path: str = "config.json") -> Dict[str, Any]:
     for k in (
         "cloudflare_access",
         "tailscale",
-        "cloudflare_quick_tunnel_fallback",
         "allow_custom_user_email_header",
     ):
         if k in merged:
             cfg[k] = merged[k]
+
+    if "public_url" not in cfg:
+        cfg["public_url"] = ""
+    if "LIBRA_PUBLIC_URL" in os.environ:
+        cfg["public_url"] = os.environ["LIBRA_PUBLIC_URL"].strip().rstrip("/")
 
     # Fix allowed_gmail shadowing: if allowed_gmail is blank or a placeholder, inherit admin_email
     admin_val = str(cfg.get("admin_email") or "").strip()
@@ -550,20 +554,28 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
     _ws_origin_re = re.compile(
         r"^https?://(localhost|127\.0\.0\.1|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(:\d+)?$"
-        r"|^https://[a-zA-Z0-9-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)$",
+        r"|^https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.ts\.net$",
         re.IGNORECASE,
     )
+
+    configured_public_url = str(cfg.get("public_url") or "").strip().rstrip("/")
+    if configured_public_url and configured_public_url not in cors_origins:
+        cors_origins.append(configured_public_url)
 
     def _is_allowed_ws_origin(origin_hdr: Optional[str], host_hdr: Optional[str]) -> bool:
         """
         S7 Safety Invariant: Validates the browser `Origin` header on WebSocket upgrades
         to prevent Cross-Site WebSocket Hijacking (CSWSH). Empty `Origin` (non-browser clients)
-        is allowed; browser origins must match `cors_origins`, same-origin `Host`, or allowed tunnel/local regex.
+        is allowed; browser origins must match `cors_origins`, configured `public_url`,
+        same-origin `Host`, or allowed Tailscale Funnel (*.ts.net) / local regex.
         """
-        clean_orig = str(origin_hdr or "").strip()
+        clean_orig = str(origin_hdr or "").strip().rstrip("/")
         if not clean_orig:
             return True
         if clean_orig in cors_origins:
+            return True
+        live_pub = str(getattr(app.state, "public_url", "") or "").strip().rstrip("/")
+        if live_pub and clean_orig.lower() == live_pub.lower():
             return True
         if _ws_origin_re.match(clean_orig):
             return True
@@ -580,7 +592,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-zA-Z0-9-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)$",
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.ts\.net$",
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Libra-Token", "X-Requested-With"],
@@ -594,6 +606,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
     app.state.rate_limit_buckets = {}
     app.state.trusted_proxy_ips = {"127.0.0.1", "::1", "localhost", "testclient"}
     app.state.allow_guest_trial = bool(cfg.get("allow_guest_trial", True))
+    app.state.public_url = configured_public_url
     app.state.llm_request_lock = threading.RLock()
 
     cf_cfg = cfg.get("cloudflare_access", {})
@@ -628,13 +641,40 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
     def _is_https_request(request: Optional[Request]) -> bool:
         if request is None:
             return False
-        host_hdr = (request.headers.get("host") or "").lower()
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+        host_hdr = (request.headers.get("host") or "").strip().lower()
+        live_pub = str(getattr(app.state, "public_url", "") or "").strip().lower()
+        pub_host = urllib.parse.urlparse(live_pub).netloc.lower() if live_pub.startswith("https://") else ""
         return (
-            request.headers.get("x-forwarded-proto", "").lower() == "https"
+            xf_proto == "https"
             or getattr(getattr(request, "url", None), "scheme", "") == "https"
-            or "trycloudflare" in host_hdr
-            or "ngrok" in host_hdr
+            or xf_host.endswith(".ts.net")
+            or host_hdr.endswith(".ts.net")
+            or (bool(pub_host) and (xf_host == pub_host or host_hdr == pub_host))
         )
+
+    def _resolve_public_base_url(request: Optional[Request] = None, prefer_public: bool = False) -> str:
+        """
+        Resolves the external base URL (e.g. https://libra-beta.note-loggerhead.ts.net)
+        respecting configured `web_server.public_url`, Tailscale Funnel reverse-proxy headers
+        (`X-Forwarded-Proto` / `X-Forwarded-Host`), and local Host fallback.
+        """
+        live_pub = str(getattr(app.state, "public_url", "") or "").strip().rstrip("/")
+        if request is None:
+            return live_pub or f"http://localhost:{cfg.get('port', 8765)}"
+        xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        host_header = xf_host or (request.headers.get("host") or f"localhost:{cfg.get('port', 8765)}").strip()
+        proto = "https" if _is_https_request(request) else "http"
+        if prefer_public and live_pub:
+            return live_pub
+        if live_pub and (
+            xf_host
+            or request.headers.get("x-forwarded-proto")
+            or host_header.lower().endswith(".ts.net")
+        ):
+            return live_pub
+        return f"{proto}://{host_header.rstrip('/')}"
 
     def _set_auth_cookie(response: Response, token_val: str, request: Optional[Request] = None, max_age: int = 2592000):
         response.set_cookie(
@@ -1665,7 +1705,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         }
 
     @app.get("/api/auth/me")
-    async def get_auth_me(auth: Dict[str, Any] = Depends(authenticate_request)):
+    async def get_auth_me(request: Request, auth: Dict[str, Any] = Depends(authenticate_request)):
         """Returns active user role and identity (Host-only tunnel details omitted for non-hosts)."""
         email = auth.get("email", "")
         role = str(auth.get("role", "guest")).lower()
@@ -1683,9 +1723,11 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             "display_name": dname,
         }
         if is_host:
-            cf_info = get_cloudflare_info()
-            payload["tunnel_url"] = cf_info.get("public_url", "")
-            payload["tunnel_status"] = cf_info.get("status", "offline")
+            pub_url = _resolve_public_base_url(request, prefer_public=True)
+            is_pub = pub_url.startswith("https://")
+            payload["public_url"] = pub_url if is_pub else ""
+            payload["tunnel_url"] = pub_url if is_pub else ""
+            payload["tunnel_status"] = "online" if is_pub else "local_only"
             payload["allow_guest_trial"] = bool(getattr(app.state, "allow_guest_trial", True))
         return payload
 
@@ -1741,14 +1783,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         created = memory.create_guest_token(label=label, expires_in_days=expires_days)
         if not created or not created.get("token"):
             raise HTTPException(status_code=500, detail="Failed to create guest invite token.")
-        cf_info = get_cloudflare_info()
-        host_header = request.headers.get("host", f"localhost:{cfg.get('port', 8765)}")
-        proto = "https" if (
-            request.headers.get("x-forwarded-proto") == "https"
-            or "trycloudflare" in host_header
-            or "ngrok" in host_header
-        ) else "http"
-        base_url = (cf_info.get("public_url") or f"{proto}://{host_header}").rstrip("/")
+        base_url = _resolve_public_base_url(request, prefer_public=True).rstrip("/")
         invite_url = f"{base_url}/?token={created['token']}"
         return {
             "status": "success",
@@ -1756,7 +1791,6 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             "label": created.get("label", label),
             "expires_at": created.get("expires_at"),
             "invite_url": invite_url,
-            "cloudflare_invite_url": invite_url,
         }
 
     @app.delete("/api/tokens/guests/{token}")
@@ -2004,9 +2038,8 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         creds = _get_google_oauth_credentials()
         cid = creds.get("client_id", "")
         csec = creds.get("client_secret", "")
-        host_header = request.headers.get("host", "localhost:8765")
-        proto = "https" if _is_https_request(request) else "http"
-        redirect_uri = f"{proto}://{host_header.rstrip('/')}/auth/google/callback"
+        base_url = _resolve_public_base_url(request, prefer_public=True)
+        redirect_uri = f"{base_url.rstrip('/')}/auth/google/callback"
         preview = (cid[:14] + "..." + cid[-18:]) if len(cid) > 36 else cid
         return {
             "status": "success",
@@ -2067,9 +2100,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         """Directs user's browser to Google Account Chooser with CSRF state protection."""
         creds = _get_google_oauth_credentials()
         client_id = creds.get("client_id")
-        host_header = request.headers.get("host", "localhost:8765")
-        proto = "https" if _is_https_request(request) else "http"
-        base_url = f"{proto}://{host_header}"
+        base_url = _resolve_public_base_url(request, prefer_public=True)
         redirect_uri = f"{base_url.rstrip('/')}/auth/google/callback"
 
         if not client_id:
@@ -2102,12 +2133,11 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
       const cid = document.getElementById('cid-input').value.trim();
       const csec = document.getElementById('csec-input').value.trim();
       const headers = { 'Content-Type': 'application/json' };
-      const savedTok = localStorage.getItem('libra_token');
-      if (savedTok) headers['Authorization'] = 'Bearer ' + savedTok;
       try {
         const res = await fetch('/api/auth/google-config', {
           method: 'POST',
           headers,
+          credentials: 'same-origin',
           body: JSON.stringify({ client_id: cid, client_secret: csec })
         });
         if (res.ok) {
@@ -2177,9 +2207,8 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         creds = _get_google_oauth_credentials()
         client_id = creds.get("client_id")
         client_secret = creds.get("client_secret", "")
-        host_header = request.headers.get("host", "localhost:8765")
-        proto = "https" if _is_https_request(request) else "http"
-        redirect_uri = f"{proto}://{host_header.rstrip('/')}/auth/google/callback"
+        base_url = _resolve_public_base_url(request, prefer_public=True)
+        redirect_uri = f"{base_url.rstrip('/')}/auth/google/callback"
 
         clean_email = ""
         display_name = ""
@@ -3005,7 +3034,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
                     guest_tok = memory.create_guest_token(label="Guest Friend") if (memory and hasattr(memory, "create_guest_token")) else {"token": "libra_guest_sample"}
 
-                    base_url = (get_cloudflare_info().get("public_url") or f"http://localhost:{cfg.get('port', 8765)}").rstrip("/")
+                    base_url = _resolve_public_base_url(prefer_public=True).rstrip("/")
 
                     invite_url = f"{base_url}/?token={guest_tok.get('token', '')}"
 
@@ -3844,7 +3873,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
             guest_tok = memory.create_guest_token(label="Guest Friend") if (memory and hasattr(memory, "create_guest_token")) else {"token": "libra_guest_sample"}
 
-            base_url = (get_cloudflare_info().get("public_url") or f"http://localhost:{cfg.get('port', 8765)}").rstrip("/")
+            base_url = _resolve_public_base_url(prefer_public=True).rstrip("/")
 
             invite_url = f"{base_url}/?token={guest_tok.get('token', '')}"
 
@@ -5338,423 +5367,117 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 # CLOUDFLARE PUBLIC TUNNEL & BACKGROUND DAEMON THREAD LAUNCHER
 
 # ---------------------------------------------------------------------------
+# PERMANENT PUBLIC URL (TAILSCALE FUNNEL) & SERVER RUNNER
+# ---------------------------------------------------------------------------
 
-_CLOUDFLARE_INFO = {
+_TAILSCALE_FUNNEL_CACHE: Dict[str, Any] = {"url": "", "ts": 0.0}
 
-    "public_url": "",
 
-    "pid": None,
-
-    "status": "offline"
-
-}
-
-def get_cloudflare_info() -> Dict[str, Any]:
-
-    global _CLOUDFLARE_INFO
-
-    cf_state_file = os.path.join(PROJECT_ROOT, "logs", "cloudflare_tunnel.json")
-
-    if os.path.isfile(cf_state_file):
-
-        try:
-
-            with open(cf_state_file, "r", encoding="utf-8") as f:
-
-                saved = json.load(f)
-
-            pid = saved.get("pid")
-
-            url = saved.get("public_url", "")
-
-            if pid and url:
-
-                import psutil
-
-                if psutil.pid_exists(int(pid)):
-
-                    _CLOUDFLARE_INFO.update({"public_url": url, "pid": pid, "status": "online"})
-
-                    return _CLOUDFLARE_INFO
-
-        except Exception:
-
-            pass
-
-    return _CLOUDFLARE_INFO
-
-_NGROK_SESSION = None
-
-def ensure_ngrok_tunnel(port: int = 8765) -> Dict[str, Any]:
-
-    global _NGROK_SESSION, _CLOUDFLARE_INFO
-
-    cfg_file = os.path.join(PROJECT_ROOT, "config.json")
-
-    local_cfg = os.path.join(PROJECT_ROOT, "config.local.json")
-
-    ng_cfg = {}
-
-    try:
-
-        for p in (cfg_file, local_cfg):
-
-            if os.path.isfile(p):
-
-                try:
-
-                    with open(p, "r", encoding="utf-8") as f:
-
-                        cdata = json.load(f)
-
-                    part = cdata.get("ngrok", {})
-
-                    if part.get("authtoken") and not part.get("authtoken", "").startswith("YOUR_"):
-
-                        ng_cfg = part
-
-                except Exception:
-
-                    pass
-
-        if ng_cfg.get("enabled") and ng_cfg.get("authtoken") and ng_cfg.get("domain"):
-
-            import ngrok, asyncio, threading, time
-
-            authtoken = ng_cfg["authtoken"].strip()
-
-            domain = ng_cfg["domain"].strip()
-
-            def _start_ngrok():
-
-                global _NGROK_SESSION
-
-                loop = asyncio.new_event_loop()
-
-                asyncio.set_event_loop(loop)
-
-                async def _run():
-                    global _NGROK_SESSION
-                    while True:
-                        try:
-                            _NGROK_SESSION = await ngrok.SessionBuilder().authtoken(authtoken).connect()
-                            listener = await _NGROK_SESSION.http_endpoint().domain(domain).listen()
-                            listener.forward(f"127.0.0.1:{port}")
-                            url = listener.url()
-                            _CLOUDFLARE_INFO.update({
-                                "public_url": url,
-                                "pid": os.getpid(),
-                                "status": "online",
-                                "provider": "ngrok"
-                            })
-                            logger.info(f"[Ngrok] Permanent tunnel active: {url}")
-
-                            # Keep connection active and monitor health
-                            while True:
-                                await asyncio.sleep(10)
-                        except Exception as err:
-                            _CLOUDFLARE_INFO["status"] = "reconnecting"
-                            err_str = str(err).lower()
-                            wait_s = 2.5 if ("already online" in err_str or "err_ngrok_334" in err_str) else 5.0
-                            logger.info(f"[Ngrok] Session note: {err}. Auto-reconnecting in {wait_s}s...")
-                            try:
-                                if _NGROK_SESSION:
-                                    await _NGROK_SESSION.close()
-                            except Exception:
-                                pass
-                            await asyncio.sleep(wait_s)
-
-                try:
-
-                    loop.run_until_complete(_run())
-
-                except Exception as err:
-
-                    logger.warning(f"[Ngrok Session Error]: {err}")
-
-            th = threading.Thread(target=_start_ngrok, daemon=True, name="NgrokTunnelThread")
-
-            th.start()
-
-            time.sleep(1.8)
-
-            return _CLOUDFLARE_INFO
-
-    except Exception as e:
-
-        logger.warning(f"[Ngrok init exception]: {e}")
-
-    return {}
-
-def ensure_cloudflare_tunnel(port: int = 8765, force_restart: bool = False) -> Dict[str, Any]:
-
+def detect_tailscale_funnel_url(timeout_sec: float = 2.5, force_refresh: bool = False) -> str:
     """
-
-    Ensures a live Cloudflare Quick Tunnel (cloudflared.exe tunnel --url http://127.0.0.1:8765)
-
-    is running alongside Tailscale so friends outside the Tailnet can connect via public HTTPS.
-
+    Detects an active Tailscale Funnel HTTPS URL (e.g. https://libra-beta.note-loggerhead.ts.net)
+    by inspecting `tailscale funnel status`. Fails closed to "" when Tailscale is unavailable.
     """
-
-    global _CLOUDFLARE_INFO
+    now = time.time()
+    if not force_refresh and (now - float(_TAILSCALE_FUNNEL_CACHE.get("ts", 0.0))) < 30.0:
+        return str(_TAILSCALE_FUNNEL_CACHE.get("url") or "")
 
     import subprocess
 
-    import psutil
-
-    if not force_restart:
-
-        existing = get_cloudflare_info()
-
-        if existing.get("public_url") and existing.get("status") == "online":
-
-            return existing
-
-    # Terminate old cloudflared processes if force_restart or stale
-
-    if force_restart:
-
-        for p in psutil.process_iter(["pid", "name"]):
-
-            try:
-
-                if (p.info.get("name") or "").lower().startswith("cloudflared"):
-
-                    p.terminate()
-
-            except Exception:
-
-                pass
-
-    cf_bin = os.path.join(PROJECT_ROOT, "bin", "cloudflared.exe")
-
-    if not os.path.isfile(cf_bin):
-
-        return _CLOUDFLARE_INFO
-
-    os.makedirs(os.path.join(PROJECT_ROOT, "logs"), exist_ok=True)
-
-    cf_log = os.path.join(PROJECT_ROOT, "logs", "cloudflared.log")
-
-    cf_state_file = os.path.join(PROJECT_ROOT, "logs", "cloudflare_tunnel.json")
-
+    found = ""
     try:
-
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-
-        log_f = open(cf_log, "w", encoding="utf-8")
-
-        proc = subprocess.Popen(
-
-            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
-
-            stdout=log_f,
-
-            stderr=subprocess.STDOUT,
-
+        proc = subprocess.run(
+            ["tailscale", "funnel", "status"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
             creationflags=flags,
-
-            close_fds=True
-
         )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode == 0:
+            m = re.search(r"(https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.ts\.net)", out)
+            if m:
+                found = m.group(1).rstrip("/")
+    except Exception:
+        found = ""
 
-        # Poll log file up to 6.5s for https://xxxx.trycloudflare.com
+    _TAILSCALE_FUNNEL_CACHE["url"] = found
+    _TAILSCALE_FUNNEL_CACHE["ts"] = now
+    return found
 
-        found_url = ""
 
-        t0 = time.time()
-
-        while time.time() - t0 < 6.5:
-
-            time.sleep(0.35)
-
-            try:
-
-                with open(cf_log, "r", encoding="utf-8", errors="ignore") as rf:
-
-                    text = rf.read()
-
-                m = re.search(r"(https://[a-zA-Z0-9-]+\.trycloudflare\.com)", text)
-
-                if m:
-
-                    found_url = m.group(1)
-
-                    break
-
-            except Exception:
-
-                pass
-
-        if found_url:
-
-            _CLOUDFLARE_INFO.update({
-
-                "public_url": found_url,
-
-                "pid": proc.pid,
-
-                "status": "online"
-
-            })
-
-            with open(cf_state_file, "w", encoding="utf-8") as sf:
-
-                json.dump(_CLOUDFLARE_INFO, sf, indent=2)
-
-    except Exception as e:
-
-        logger.warning(f"Cloudflare tunnel startup warning: {e}")
-
-    return _CLOUDFLARE_INFO
-
-def activate_public_tunnel(
-    port: int = 8765,
+def get_public_companion_url(
     config_path: str = "config.json",
-    force_cloudflare: bool = False,
-) -> tuple[str, Dict[str, Any]]:
+    port: int = 8765,
+    detect_tailscale: bool = True,
+) -> str:
     """
-    Activates the configured public tunnel (ngrok permanent domain if configured,
-    else Cloudflare Quick Tunnel when enabled via config or `force_cloudflare=True`).
-    Returns `(provider_name, info_dict)`.
+    Returns the configured permanent `web_server.public_url` (e.g. Tailscale Funnel HTTPS URL),
+    falling back to auto-detected `tailscale funnel status` when `detect_tailscale=True`,
+    or "" if running local-only.
     """
     cfg = load_web_config(config_path)
-    ng_info = ensure_ngrok_tunnel(port)
-    if ng_info and ng_info.get("public_url"):
-        return "ngrok", ng_info
-
-    fallback_enabled = force_cloudflare or bool(
-        cfg.get("cloudflare_quick_tunnel_fallback", False)
-        or cfg.get("cloudflare_tunnel", {}).get("fallback_enabled", False)
-    )
-    if fallback_enabled:
-        logger.info("Activating Cloudflare Quick Tunnel for Web Companion...")
-        cf_info = ensure_cloudflare_tunnel(port)
-        if cf_info and cf_info.get("public_url"):
-            return "cloudflare", cf_info
-        return "cloudflare", cf_info or {"status": "offline", "public_url": ""}
-
-    logger.warning(
-        "ngrok tunnel is not active and Cloudflare Quick Tunnel fallback is off by default (opt-in via config). "
-        "Project Libra web server will NOT be exposed publicly."
-    )
-    return "none", {"status": "disabled", "public_url": "", "error": "Quick tunnel fallback disabled"}
-
-
-def stop_public_tunnel() -> Dict[str, Any]:
-    """Terminates any active Cloudflare Quick Tunnel or ngrok session and resets state."""
-    global _NGROK_SESSION, _CLOUDFLARE_INFO
-    try:
-        import psutil
-        for p in psutil.process_iter(["pid", "name"]):
-            try:
-                if (p.info.get("name") or "").lower().startswith("cloudflared"):
-                    p.terminate()
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    if _NGROK_SESSION is not None:
-        try:
-            import asyncio
-            asyncio.run(_NGROK_SESSION.close())
-        except Exception:
-            pass
-        _NGROK_SESSION = None
-
-    _CLOUDFLARE_INFO.update({"public_url": "", "pid": None, "status": "offline"})
-    cf_state_file = os.path.join(PROJECT_ROOT, "logs", "cloudflare_tunnel.json")
-    try:
-        if os.path.isfile(cf_state_file):
-            with open(cf_state_file, "w", encoding="utf-8") as sf:
-                json.dump(_CLOUDFLARE_INFO, sf, indent=2)
-    except Exception:
-        pass
-    return dict(_CLOUDFLARE_INFO)
+    configured = str(cfg.get("public_url") or "").strip().rstrip("/")
+    if configured:
+        return configured
+    if detect_tailscale:
+        detected = detect_tailscale_funnel_url()
+        if detected:
+            return detected
+    return ""
 
 
 def start_web_server_thread(
-
     hub: Optional[Any] = None,
-
     host: Optional[str] = None,
-
     port: Optional[int] = None,
-
-    config_path: str = "config.json"
-
+    config_path: str = "config.json",
 ) -> threading.Thread:
-
     """
-
     Launches Uvicorn serving the FastAPI Remote Web Agent in a background daemon thread.
-
-    Automatically provisions Cloudflare Public Tunnel and connects to PyQt6 GUI.
-
+    Uses configured `web_server.public_url` (or active Tailscale Funnel URL) for public links.
     """
-
     import uvicorn
 
     cfg = load_web_config(config_path)
-
     server_host = host or cfg.get("host", "127.0.0.1")
-
     server_port = port or cfg.get("port", 8765)
 
-    # 1. Activate Public Tunnel (ngrok permanent domain if configured, else Cloudflare)
-    active_tunnel_name, cf_info = activate_public_tunnel(server_port, config_path=config_path)
-
-    # 2. Initialize FastAPI app attached to SupervisorHub
+    public_url = get_public_companion_url(config_path=config_path, port=server_port, detect_tailscale=True)
 
     app = create_app(hub=hub, config_path=config_path)
-    app.state.active_tunnel = active_tunnel_name
+    if public_url:
+        app.state.public_url = public_url
+        app.state.active_tunnel = "tailscale_funnel"
+    else:
+        app.state.active_tunnel = "none"
 
     # Note: log_config=None is required so Uvicorn does not crash when sys.stdout is hooked by StreamTee
-
     u_config = uvicorn.Config(
-
         app=app,
-
         host=server_host,
-
         port=server_port,
-
         log_level="warning",
-
-        log_config=None
-
+        log_config=None,
     )
-
     server = uvicorn.Server(config=u_config)
 
     thread = threading.Thread(target=server.run, daemon=True, name="LibraWebAgentThread")
-
     thread.server = server
     thread.app = app
-
-    thread.cloudflare_info = cf_info
-
+    thread.public_url = public_url
     thread.start()
 
     banner = (
-
         f"\n======================================================\n"
-
         f"  [Project Libra Web Agent Online]\n"
-
         f"  - Local Access:     http://localhost:{server_port}\n"
-
     )
-
-    if cf_info.get("public_url"):
-
-        banner += f"  - Cloudflare URL:   {cf_info['public_url']} (Public Friend Access)\n"
-
+    if public_url:
+        banner += f"  - Public URL:       {public_url} (Tailscale Funnel)\n"
     banner += f"======================================================\n"
-
     print(banner)
-
     return thread
 
 
@@ -5771,20 +5494,21 @@ def __getattr__(name: str):
 
 
 if __name__ == "__main__":
-
     import uvicorn
 
     cfg = load_web_config("config.json")
     server_port = int(cfg.get("port", 8765))
-    active_tunnel_name, cf_info = activate_public_tunnel(server_port, config_path="config.json")
+    public_url = get_public_companion_url(config_path="config.json", port=server_port, detect_tailscale=True)
 
     print(f"[Project Libra] Starting Remote Web Agent standalone on {cfg['host']}:{server_port}...")
-    if cf_info and cf_info.get("public_url"):
-        print(f"[Project Libra] Public Web Companion URL ({active_tunnel_name}): {cf_info['public_url']}")
+    if public_url:
+        print(f"[Project Libra] Public Web Companion URL (Tailscale Funnel): {public_url}")
     else:
-        print("[Project Libra] Public tunnel offline (local only). Enable it in Desktop -> Web Portal or config.local.json.")
+        print("[Project Libra] Local-only mode. Set web_server.public_url in Desktop -> Web Portal or enable Tailscale Funnel.")
 
     app = create_app()
-    app.state.active_tunnel = active_tunnel_name
+    if public_url:
+        app.state.public_url = public_url
+        app.state.active_tunnel = "tailscale_funnel"
 
     uvicorn.run(app, host=cfg["host"], port=server_port, log_config=None)

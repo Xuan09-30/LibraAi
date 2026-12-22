@@ -247,26 +247,28 @@ def test_f13_spotlight_threading_and_portable_bat(qt_app):
     assert "E:\\" not in bat_text
 
 
-def test_f11_web_portal_public_tunnel_toggle(qt_app, tmp_path):
+def test_f11_web_portal_public_url_save_and_clear(qt_app, tmp_path):
     from ui.views.web_portal_view import WebPortalView
     from core.config_manager import load_section
 
-    (tmp_path / "config.json").write_text('{"web_server": {"port": 8765}}', encoding="utf-8")
+    (tmp_path / "config.json").write_text('{"web_server": {"port": 8765, "public_url": ""}}', encoding="utf-8")
     view = WebPortalView(project_root=str(tmp_path), theme="dark")
     emitted = []
-    view.public_tunnel_toggled.connect(lambda val: emitted.append(val))
+    view.public_url_changed.connect(lambda val: emitted.append(val))
     try:
+        assert not hasattr(view, "public_tunnel_cb")
         assert view.tunnel_status_pill.text() == "LOCAL ONLY"
-        view.public_tunnel_cb.setChecked(True)
-        assert emitted == [True]
-        cfg = load_section("web_server", project_root=str(tmp_path))
-        assert cfg.get("cloudflare_quick_tunnel_fallback") is True
 
-        view.set_public_url("https://demo-libra.trycloudflare.com")
+        view.url_display.setText("https://libra-beta.note-loggerhead.ts.net/")
+        view._on_save_public_url()
+        assert emitted == ["https://libra-beta.note-loggerhead.ts.net"]
+        cfg = load_section("web_server", project_root=str(tmp_path))
+        assert cfg.get("public_url") == "https://libra-beta.note-loggerhead.ts.net"
         assert view.tunnel_status_pill.text() == "PUBLIC LIVE"
 
-        view.public_tunnel_cb.setChecked(False)
-        assert emitted == [True, False]
+        view.url_display.setText("")
+        view._on_save_public_url()
+        assert emitted == ["https://libra-beta.note-loggerhead.ts.net", ""]
         assert view.tunnel_status_pill.text() == "LOCAL ONLY"
     finally:
         view.close()

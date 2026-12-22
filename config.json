@@ -2,6 +2,7 @@
     "web_server": {
         "host": "127.0.0.1",
         "port": 8765,
+        "public_url": "",
         "admin_email": "REDACTED",
         "access_token": "YOUR_WEB_ACCESS_TOKEN"
     },
@@ -19,11 +20,6 @@
         "client_id": "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
         "client_secret": "YOUR_GOOGLE_CLIENT_SECRET",
         "project_id": "libra-project"
-    },
-    "ngrok": {
-        "enabled": false,
-        "authtoken": "YOUR_NGROK_AUTHTOKEN",
-        "domain": ""
     },
     "github": {
         "enabled": true,
