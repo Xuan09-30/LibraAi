@@ -1554,8 +1554,9 @@
       const resp = await apiFetch('/api/gaming/status');
       if (!resp.ok) return;
       const g = await resp.json();
+      const isActive = Boolean(g.gaming_shield_active ?? g.gaming_lite_mode ?? g.active);
       const el = $('nav-gaming-state');
-      if (el) el.textContent = g.active ? 'Active' : (g.override_mode || 'Auto');
+      if (el) el.textContent = isActive ? 'Active' : (g.override_mode || 'Auto');
     } catch (_) {}
   }
 
@@ -1569,11 +1570,13 @@
       const resp = await apiFetch('/api/gaming/status');
       if (!resp.ok) throw new Error('Gaming status unavailable');
       const g = await resp.json();
+      const isActive = Boolean(g.gaming_shield_active ?? g.gaming_lite_mode ?? g.active);
+      const activeGame = g.active_game || (Array.isArray(g.active_games) && g.active_games.length ? g.active_games.join(', ') : '') || g.detected_game || 'No game running';
       const mode = g.override_mode || 'auto';
 
       body.innerHTML =
         `<div class="metric-grid">` +
-          `<div class="metric-cell"><div class="metric-label">Shield State</div><div class="metric-value">${g.active ? 'Gaming Lite' : 'Normal'}</div><div class="metric-sub">${escapeHtml(g.detected_game || 'No game running')}</div></div>` +
+          `<div class="metric-cell"><div class="metric-label">Shield State</div><div class="metric-value">${isActive ? 'Gaming Lite' : 'Normal'}</div><div class="metric-sub">${escapeHtml(activeGame)}</div></div>` +
           `<div class="metric-cell"><div class="metric-label">Override Mode</div><div class="metric-value">${escapeHtml(mode.toUpperCase())}</div><div class="metric-sub">Automatic VRAM governor</div></div>` +
         `</div>` +
         `<div class="setting-section">` +

@@ -11,8 +11,10 @@ Lets the Owner manage the optional friend-facing website from their Main PC Desk
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
+import tempfile
 from typing import Any, Callable, Dict, List, Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -55,6 +57,7 @@ class WebPortalView(QWidget):
         self.project_root = project_root or os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         self.theme = theme
         self._public_url = "http://127.0.0.1:8765"
+        self._session_raw_tokens: Dict[str, str] = {}
 
         self._init_ui()
         self.apply_theme(theme)
@@ -366,13 +369,24 @@ class WebPortalView(QWidget):
             rl.addLayout(info_col, stretch=1)
 
             raw_token = str(tok.get("token") or "")
-            if raw_token:
+            is_hashed = raw_token.startswith("sha256:")
+            copyable_token = (
+                self._session_raw_tokens.get(raw_token, "")
+                if is_hashed
+                else raw_token
+            )
+            if copyable_token and not tok.get("revoked"):
                 copy_btn = QPushButton("Copy URL")
-                copy_btn.clicked.connect(lambda _checked=False, t=raw_token: self._copy_invite_token(t))
+                copy_btn.clicked.connect(lambda _checked=False, t=copyable_token: self._copy_invite_token(t))
                 rl.addWidget(copy_btn)
+            elif is_hashed and not tok.get("revoked"):
+                hashed_lbl = QLabel("Hashed (copy on create)")
+                hashed_lbl.setProperty("role", "muted")
+                rl.addWidget(hashed_lbl)
 
             tid = tok.get("id") or raw_token
-            revoke_btn = QPushButton("Revoke")
+            revoke_btn = QPushButton("Revoked" if tok.get("revoked") else "Revoke")
+            revoke_btn.setEnabled(not bool(tok.get("revoked")))
             revoke_btn.setProperty("danger", True)
             revoke_btn.clicked.connect(lambda _checked=False, tok_id=tid: self._revoke_invite(tok_id))
             rl.addWidget(revoke_btn)
@@ -388,6 +402,9 @@ class WebPortalView(QWidget):
         rec = mem.create_guest_token(label=label, expires_in_days=days)
         self.invite_label_input.clear()
         if rec and rec.get("token"):
+            tok_hash = str(rec.get("token_hash") or "")
+            if tok_hash:
+                self._session_raw_tokens[tok_hash] = str(rec["token"])
             self._copy_invite_token(rec["token"])
             self._show_notice(f"Created & copied invite link for '{label}' ({days}d).")
         self._refresh_invites()
@@ -412,10 +429,39 @@ class WebPortalView(QWidget):
     def _bugs_file_path(self) -> str:
         return os.path.join(self.project_root, "logs", "bug_reports.json")
 
+    def _bugs_history_path(self) -> str:
+        return os.path.join(self.project_root, "logs", "bug_history.json")
+
+    @staticmethod
+    def _atomic_write_json(path: str, payload: Any) -> None:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".bugs_", suffix=".json", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _format_bug_headline(rep: Dict[str, Any]) -> str:
+        raw = str(rep.get("description") or rep.get("title") or rep.get("summary") or "Feedback report").strip()
+        first_line = raw.splitlines()[0].strip() if raw else "Feedback report"
+        return first_line if len(first_line) <= 90 else (first_line[:87] + "...")
+
     def _refresh_bugs(self):
         self._clear_layout(self.bugs_list_layout)
         path = self._bugs_file_path()
+        hist_path = self._bugs_history_path()
         reports: List[Dict[str, Any]] = []
+        resolved_history: List[Dict[str, Any]] = []
         if os.path.isfile(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -424,20 +470,32 @@ class WebPortalView(QWidget):
                     reports = data
             except Exception:
                 reports = []
+        if os.path.isfile(hist_path):
+            try:
+                with open(hist_path, "r", encoding="utf-8") as f:
+                    hdata = json.load(f)
+                if isinstance(hdata, list):
+                    resolved_history = hdata
+            except Exception:
+                resolved_history = []
 
         open_count = sum(1 for r in reports if str(r.get("status", "open")).lower() != "resolved")
-        self.bugs_count_label.setText(f"{open_count} open · {len(reports)} total")
+        total_count = len(reports) + len(resolved_history)
+        self.bugs_count_label.setText(f"{open_count} open · {total_count} total")
 
         p = get_palette(self.theme)
         if not reports:
-            lbl = QLabel("No feedback or bug reports submitted yet.")
+            lbl = QLabel("No active feedback or bug reports submitted yet.")
             lbl.setProperty("role", "muted")
             self.bugs_list_layout.addWidget(lbl)
             return
 
-        for rep in reversed(reports[-15:]):
+        # `web/server.py` prepends newest reports at index 0
+        for rep in reports[:15]:
             status = str(rep.get("status") or "open").lower()
-            sev = str(rep.get("severity") or "medium").upper()
+            cat_or_sev = str(rep.get("category") or rep.get("severity") or "General").upper()
+            reporter = str(rep.get("reporter") or rep.get("reporter_email") or "guest")
+            created_at = str(rep.get("created_at") or "")[:16]
             row = QFrame()
             row.setObjectName("BugRow")
             row.setStyleSheet(
@@ -450,9 +508,12 @@ class WebPortalView(QWidget):
 
             col = QVBoxLayout()
             col.setSpacing(2)
-            t = QLabel(str(rep.get("title") or rep.get("summary") or "Feedback report"))
+            t = QLabel(self._format_bug_headline(rep))
             t.setStyleSheet(f"color: {p['text_primary']}; font-weight: 600; font-size: 13px;")
-            meta = QLabel(f"{sev} · {status.upper()} · {rep.get('reporter_email') or 'guest'}")
+            meta_parts = [cat_or_sev, status.upper(), reporter]
+            if created_at:
+                meta_parts.append(created_at)
+            meta = QLabel(" · ".join(meta_parts))
             meta.setProperty("role", "muted")
             col.addWidget(t)
             col.addWidget(meta)
@@ -467,17 +528,37 @@ class WebPortalView(QWidget):
 
     def _resolve_bug(self, bug_id: Any):
         path = self._bugs_file_path()
+        hist_path = self._bugs_history_path()
         if not os.path.isfile(path):
             return
         try:
             with open(path, "r", encoding="utf-8") as f:
                 reports = json.load(f)
-            if isinstance(reports, list):
-                for r in reports:
-                    if r.get("id") == bug_id:
-                        r["status"] = "resolved"
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(reports, f, indent=2)
+            if not isinstance(reports, list):
+                return
+            remaining: List[Dict[str, Any]] = []
+            newly_resolved: List[Dict[str, Any]] = []
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for r in reports:
+                if r.get("id") == bug_id:
+                    updated = dict(r)
+                    updated["status"] = "resolved"
+                    updated["resolved_at"] = now_str
+                    newly_resolved.append(updated)
+                else:
+                    remaining.append(r)
+            if newly_resolved:
+                history: List[Dict[str, Any]] = []
+                if os.path.isfile(hist_path):
+                    try:
+                        with open(hist_path, "r", encoding="utf-8") as hf:
+                            loaded_h = json.load(hf)
+                        if isinstance(loaded_h, list):
+                            history = loaded_h
+                    except Exception:
+                        history = []
+                self._atomic_write_json(path, remaining)
+                self._atomic_write_json(hist_path, newly_resolved + history)
         except Exception:
             pass
         self._refresh_bugs()

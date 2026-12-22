@@ -5605,6 +5605,7 @@ def start_web_server_thread(
     thread = threading.Thread(target=server.run, daemon=True, name="LibraWebAgentThread")
 
     thread.server = server
+    thread.app = app
 
     thread.cloudflare_info = cf_info
 

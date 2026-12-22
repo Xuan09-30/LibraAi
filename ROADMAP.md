@@ -62,10 +62,10 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
 * \[x\] **Day 4 (Done) — Port `pstack` into Antigravity + Fix `Alt+Space`**
   1. \[x\] Port core `pstack` planning, TDD, and review rules into `AGENTS.md` (consolidated from redundant `.antigravity/rules.md`).
   2. \[x\] Fixed `ui/spotlight_bar.py`: reliable `Alt+Space` global hotkey + `AttachThreadInput` / `SetForegroundWindow` / `WM_CANCELMODE` focus & toggle handling, removed all UI-thread `time.sleep` calls (replaced with `QTimer.singleShot` / non-blocking Qt delay), fixed `HDESK` handle leak (`CloseDesktop` in `finally`), and stripped raw `<think>...</think>` (including multiline/unclosed) tags before UI render and paste (46/46 pytest passed).
-* \[ \] **Day 5 — Fix the 7 Desktop↔Web Breaks**
-  1. Unify Google OAuth config keys (`google_oauth.*`).
-  2. Fix Gaming Shield `set_manual_override` in `ui/gui.py` and Web modal keys in `web/static/app.js`.
-  3. Fix guest invite URL hash (`list_guest_tokens()`), Bug Tracker schema mismatch, `guest_trial_toggled` signal, and Ubuntu Live danger button styling.
+* \[x\] **Day 5 (Done) — Fix the 7 Desktop↔Web Breaks**
+  1. \[x\] Unified Google OAuth config keys (`google_oauth.*` + OS keyring) in `ui/views/settings_view.py` with legacy `web_server.google_client_id` read fallback.
+  2. \[x\] Fixed Gaming Shield `set_manual_override` -> `set_override_mode` in `ui/gui.py` and Web Gaming modal/badge keys (`gaming_shield_active`, `gaming_lite_mode`, `active_game`) in `web/static/app.js`.
+  3. \[x\] Fixed guest invite URL hash (`list_guest_tokens()` session raw-token cache + hashed-token guard), Bug Tracker schema alignment (`description`/`category`/`reporter` + `bug_history.json` archiving), live `guest_trial_toggled` signal wiring (`ui/gui.py` + `web/server.py`), and Ubuntu Live danger button `setProperty("danger", True)` styling (70/70 pytest passed).
 * \[ \] **Day 6 — Tier 0 Security Part 1 (Ubuntu + Multi-Tenant Web)**
   1. Lock `POST /apps/launch` to a strict GUI allowlist + enforce global emergency-stop lock (S1–S2) and Tailscale/loopback bind check (S3).
   2. Fix `startswith("chenxuanchuah")` host escalation and remove `"REDACTED"` literals in `core/memory.py` (S4).

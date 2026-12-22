@@ -1861,6 +1861,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         self.settings_view.open_ubuntu_live_requested.connect(lambda: self.switch_view("ubuntu_live"))
         self.settings_view.gaming_override_changed.connect(self._on_gaming_override_changed)
         self.web_portal_view.public_tunnel_toggled.connect(self._on_public_tunnel_toggled)
+        self.web_portal_view.guest_trial_toggled.connect(self._on_guest_trial_toggled)
         self.tunnel_url_signal.connect(self.web_portal_view._on_tunnel_result)
         self.remote_controller.status_updated.connect(self._on_ubuntu_status_for_rail)
         self.remote_controller.approval_requested.connect(self._on_ubuntu_approval_for_chat)
@@ -1978,9 +1979,30 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         try:
             from core.vram_governor import get_vram_governor
 
+            clean_mode = str(mode or "auto").strip().lower()
             gov = get_vram_governor()
-            if gov and hasattr(gov, "set_manual_override"):
-                gov.set_manual_override(mode)
+            if gov:
+                if hasattr(gov, "set_override_mode"):
+                    gov.set_override_mode(clean_mode)
+                elif hasattr(gov, "set_manual_override"):
+                    gov.set_manual_override(clean_mode)
+            llm = getattr(self.worker, "llm", None) if self.worker is not None else None
+            model_mgr = getattr(llm, "model_mgr", None) if llm is not None else None
+            if model_mgr and hasattr(model_mgr, "set_game_mode"):
+                model_mgr.set_game_mode(clean_mode == "on")
+        except Exception:
+            pass
+
+    def _on_guest_trial_toggled(self, enabled: bool):
+        try:
+            wt = getattr(self.worker, "web_thread", None) if self.worker is not None else None
+            web_app = getattr(wt, "app", None) if wt is not None else None
+            if web_app is None and wt is not None:
+                srv = getattr(wt, "server", None)
+                cfg = getattr(srv, "config", None) if srv is not None else None
+                web_app = getattr(cfg, "app", None) if cfg is not None else None
+            if web_app is not None and hasattr(web_app, "state"):
+                web_app.state.allow_guest_trial = bool(enabled)
         except Exception:
             pass
 

@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.config_manager import load_section, save_local_config_section, set_secret
+from core.config_manager import get_secret, load_section, save_local_config_section, set_secret
 from ui.tokens import get_palette
 
 
@@ -256,11 +256,28 @@ class SettingsView(QWidget):
             self.theme_combo.blockSignals(False)
 
     def load_values(self):
-        # Web / Google OAuth config
+        # Unified Google OAuth config (`google_oauth.*` + OS keyring, with legacy `web_server` read fallback)
+        oauth_cfg = load_section("google_oauth", project_root=self.project_root)
         web_cfg = load_section("web_server", project_root=self.project_root)
-        cid = str(web_cfg.get("google_client_id") or "").strip()
+        kr_cid = str(get_secret("libra_google_oauth", "client_id") or "").strip()
+        kr_csec = str(get_secret("libra_google_oauth", "client_secret") or "").strip()
+
+        def _non_placeholder(val: Any) -> str:
+            s = str(val or "").strip()
+            if not s or s.upper().startswith(("YOUR_", "REDACTED", "REPLACE_")):
+                return ""
+            return s
+
+        cid = (
+            _non_placeholder(kr_cid)
+            or _non_placeholder(oauth_cfg.get("client_id"))
+            or _non_placeholder(web_cfg.get("google_client_id"))
+        )
         has_sec = bool(
-            str(web_cfg.get("google_client_secret") or "").strip()
+            _non_placeholder(kr_csec)
+            or _non_placeholder(oauth_cfg.get("client_secret"))
+            or oauth_cfg.get("secret_in_keyring")
+            or _non_placeholder(web_cfg.get("google_client_secret"))
             or web_cfg.get("google_secret_in_keyring")
         )
         self.google_client_id_input.setText(cid)
@@ -345,15 +362,19 @@ class SettingsView(QWidget):
         if not cid:
             self.oauth_status_lbl.setText("Enter your Google OAuth Client ID first.")
             return
-        updates: Dict[str, Any] = {"google_client_id": cid}
+        use_keyring = self.google_keyring_cb.isChecked()
+        if use_keyring:
+            set_secret("libra_google_oauth", "client_id", cid)
+        updates: Dict[str, Any] = {
+            "enabled": True,
+            "client_id": cid,
+        }
         if csec:
-            stored_kr = False
-            if self.google_keyring_cb.isChecked():
-                stored_kr = set_secret("libra_google_oauth", "client_secret", csec)
-            updates["google_client_secret"] = "" if stored_kr else csec
-            updates["google_secret_in_keyring"] = stored_kr
+            stored_kr = set_secret("libra_google_oauth", "client_secret", csec) if use_keyring else False
+            updates["client_secret"] = "" if stored_kr else csec
+            updates["secret_in_keyring"] = stored_kr
         try:
-            save_local_config_section("web_server", updates, merge=True, project_root=self.project_root)
+            save_local_config_section("google_oauth", updates, merge=True, project_root=self.project_root)
             self.google_client_secret_input.clear()
             self.oauth_state_badge.setText("Configured ✓")
             self.oauth_status_lbl.setText("Google Sign-In saved permanently.")

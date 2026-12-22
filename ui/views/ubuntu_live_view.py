@@ -391,6 +391,7 @@ class UbuntuLiveView(QWidget):
 
         self.stop_task_btn = QPushButton("Stop")
         self.stop_task_btn.setObjectName("danger")
+        self.stop_task_btn.setProperty("danger", True)
         self.stop_task_btn.setToolTip("Stop all active Ubuntu tasks and release all held inputs")
         self.stop_task_btn.clicked.connect(self._on_stop_task)
         ctrl_row.addWidget(self.stop_task_btn)
@@ -433,6 +434,7 @@ class UbuntuLiveView(QWidget):
 
         self.reject_btn = QPushButton("Reject")
         self.reject_btn.setObjectName("danger")
+        self.reject_btn.setProperty("danger", True)
         self.reject_btn.clicked.connect(lambda: self._on_resolve_approval(False))
         ap_row.addWidget(self.reject_btn)
 

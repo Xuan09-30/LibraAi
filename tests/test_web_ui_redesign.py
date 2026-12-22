@@ -131,6 +131,10 @@ def web_env(monkeypatch, tmp_path):
         encoding="utf-8",
     )
 
+    fake_keyring = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
     app = srv.create_app(hub=dummy_hub, config_path=str(cfg_file))
     client = TestClient(app)
     return {
