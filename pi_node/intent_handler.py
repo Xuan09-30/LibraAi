@@ -1,0 +1,295 @@
+"""
+Project Libra — Raspberry Pi 4 Local Voice Intent Handler (Phase 2, Day 9).
+
+Handles post-wake voice utterances locally on the Pi 4 without blocking the
+Day 8 `PiWakeWordService` audio loop:
+  - Matches "open my desktop" / "wake my PC" / "turn on my computer" intents
+  - Dispatches Wake-on-LAN magic packets to the Main PC's 2.5GbE MAC
+  - Confirms aloud via the Pi 4 speaker
+  - Leaves non-WoL utterances cleanly marked `handled=False` for Day 10
+    (PC handoff) and Day 11 (offline fallback)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Optional
+
+import numpy as np
+
+from core.config_manager import load_section
+from pi_node.wol import WolResult, send_wol_packet, speak_local
+
+logger = logging.getLogger("libra.pi_intent")
+
+DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
+    "pc_mac": "",
+    "wol_broadcast": "255.255.255.255",
+    "wol_port": 9,
+    "wol_repeat_count": 3,
+    "utterance_max_sec": 4.5,
+    "utterance_silence_sec": 0.9,
+    "tts_command": "espeak-ng",
+    "output_device_index": None,
+}
+
+# Strict local Wake-on-LAN intent patterns (must refer to waking/opening/turning on the PC/desktop)
+_WOL_INTENT_RE = re.compile(
+    r"\b(?:open|wake(?:\s+up)?|turn\s+on|power\s+on|boot(?:\s+up)?|start(?:\s+up)?)\s+"
+    r"(?:my\s+|the\s+)?(?:desktop|pc|computer|workstation|main\s+pc)\b",
+    re.IGNORECASE,
+)
+
+# Negative guard so "close/shut down my desktop" or "open chrome on my desktop" never triggers WoL
+_WOL_EXCLUDE_RE = re.compile(
+    r"\b(?:close|shut\s*down|turn\s+off|sleep|lock|restart|reboot)\b"
+    r"|(?<!turn\s)(?<!power\s)\bon\s+(?:my\s+|the\s+)?(?:desktop|pc|computer)\b",
+    re.IGNORECASE,
+)
+
+
+def match_wol_intent(transcript: str) -> bool:
+    """Returns True iff `transcript` expresses a Wake-on-LAN / 'open my desktop' command."""
+    clean = str(transcript or "").strip()
+    if not clean:
+        return False
+    if _WOL_EXCLUDE_RE.search(clean):
+        return False
+    return bool(_WOL_INTENT_RE.search(clean))
+
+
+@dataclass(frozen=True)
+class IntentResult:
+    intent: str
+    handled: bool
+    ok: bool
+    transcript: str = ""
+    spoken_text: str = ""
+    wol_result: Optional[WolResult] = None
+    error: str = ""
+
+
+class PiLocalIntentHandler:
+    """
+    Lightweight Pi 4 local intent dispatcher plugged into `PiWakeWordService.on_wake`.
+    Runs post-wake capture/intent execution on a non-blocking daemon thread guarded
+    by a lock so overlapping wake triggers never collide.
+    """
+
+    def __init__(
+        self,
+        *,
+        project_root: str,
+        config_path: str = "config.json",
+        transcriber: Optional[Callable[[bytes], str]] = None,
+        audio_capturer: Optional[Callable[[], bytes]] = None,
+        wol_sender: Optional[Callable[..., WolResult]] = None,
+        speaker: Optional[Callable[..., bool]] = None,
+        on_result: Optional[Callable[[IntentResult], None]] = None,
+    ):
+        self.project_root = project_root
+        self.config_path = config_path
+        self._transcriber = transcriber
+        self._audio_capturer = audio_capturer
+        self._wol_sender = wol_sender or send_wol_packet
+        self._speaker = speaker or speak_local
+        self._on_result = on_result
+        self._busy_lock = threading.Lock()
+        self.last_result: Optional[IntentResult] = None
+
+    def load_config(self) -> Dict[str, Any]:
+        cfg = load_section(
+            "pi_node",
+            defaults=DEFAULT_PI_NODE_CONFIG,
+            project_root=self.project_root,
+            config_path=self.config_path,
+        )
+        env_mac = os.environ.get("LIBRA_PC_MAC", "").strip()
+        if env_mac:
+            cfg["pc_mac"] = env_mac
+        env_bcast = os.environ.get("LIBRA_WOL_BROADCAST", "").strip()
+        if env_bcast:
+            cfg["wol_broadcast"] = env_bcast
+        return cfg
+
+    def trigger_wake_desktop(self, *, transcript: str = "open my desktop") -> IntentResult:
+        """Sends the WoL magic packet to the configured PC MAC and confirms aloud via speaker."""
+        cfg = self.load_config()
+        mac = str(cfg.get("pc_mac") or "").strip()
+        broadcast = str(cfg.get("wol_broadcast") or "255.255.255.255").strip()
+        port = int(cfg.get("wol_port", 9) or 9)
+        repeat_count = int(cfg.get("wol_repeat_count", 3) or 3)
+        tts_cmd = str(cfg.get("tts_command") or "espeak-ng").strip()
+        out_dev = cfg.get("output_device_index")
+
+        wol_res = self._wol_sender(
+            mac,
+            broadcast=broadcast,
+            port=port,
+            repeat_count=repeat_count,
+        )
+
+        if wol_res.ok:
+            spoken = "Waking your desktop now."
+            self._speak_safe(spoken, tts_command=tts_cmd, output_device_index=out_dev)
+            result = IntentResult(
+                intent="wake_desktop",
+                handled=True,
+                ok=True,
+                transcript=transcript,
+                spoken_text=spoken,
+                wol_result=wol_res,
+            )
+        else:
+            spoken = "I couldn't wake your desktop. Please check the MAC address configuration."
+            self._speak_safe(spoken, tts_command=tts_cmd, output_device_index=out_dev)
+            result = IntentResult(
+                intent="wake_desktop",
+                handled=True,
+                ok=False,
+                transcript=transcript,
+                spoken_text=spoken,
+                wol_result=wol_res,
+                error=wol_res.error,
+            )
+
+        self.last_result = result
+        return result
+
+    def handle_transcript(self, transcript: str) -> IntentResult:
+        """Evaluates a transcribed utterance against local Pi 4 intents."""
+        clean = str(transcript or "").strip()
+        if match_wol_intent(clean):
+            return self.trigger_wake_desktop(transcript=clean)
+
+        result = IntentResult(
+            intent="unhandled",
+            handled=False,
+            ok=True,
+            transcript=clean,
+        )
+        self.last_result = result
+        return result
+
+    def capture_utterance_pcm(
+        self,
+        *,
+        sample_rate: int = 16000,
+        chunk_size: int = 1280,
+        max_sec: Optional[float] = None,
+        silence_sec: Optional[float] = None,
+        input_device_index: Optional[int] = None,
+    ) -> bytes:
+        """Captures a short bounded 16kHz mono utterance with RMS silence cutoff and `finally` cleanup."""
+        cfg = self.load_config()
+        max_s = float(max_sec if max_sec is not None else cfg.get("utterance_max_sec", 4.5))
+        sil_s = float(silence_sec if silence_sec is not None else cfg.get("utterance_silence_sec", 0.9))
+
+        import pyaudio
+
+        pa = pyaudio.PyAudio()
+        stream = None
+        chunks = []
+        try:
+            kwargs: Dict[str, Any] = {
+                "format": pyaudio.paInt16,
+                "channels": 1,
+                "rate": sample_rate,
+                "input": True,
+                "frames_per_buffer": chunk_size,
+            }
+            if input_device_index is not None:
+                kwargs["input_device_index"] = int(input_device_index)
+            stream = pa.open(**kwargs)
+            chunk_dur = chunk_size / float(sample_rate)
+            max_chunks = max(1, int(round(max_s / chunk_dur)))
+            sil_chunks_limit = max(1, int(round(sil_s / chunk_dur)))
+            heard_speech = False
+            silent_chunks = 0
+
+            for _ in range(max_chunks):
+                data = stream.read(chunk_size, exception_on_overflow=False)
+                chunks.append(data)
+                arr = np.frombuffer(data, dtype=np.int16)
+                rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) if arr.size else 0.0
+                if rms >= 350.0:
+                    heard_speech = True
+                    silent_chunks = 0
+                elif heard_speech:
+                    silent_chunks += 1
+                    if silent_chunks >= sil_chunks_limit:
+                        break
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+
+        return b"".join(chunks)
+
+    def handle_wake_event(self, evt: Any) -> bool:
+        """
+        Non-blocking `PiWakeWordService.on_wake(WakeEvent)` callback.
+        Spawns a background daemon worker if idle; returns False if already busy.
+        """
+        if not self._busy_lock.acquire(blocking=False):
+            logger.info("[PiIntent] Ignoring overlapping wake event while busy.")
+            return False
+
+        def _worker():
+            try:
+                if callable(self._transcriber):
+                    pcm = (
+                        self._audio_capturer()
+                        if callable(self._audio_capturer)
+                        else self.capture_utterance_pcm()
+                    )
+                    transcript = str(self._transcriber(pcm) or "").strip()
+                    res = self.handle_transcript(transcript)
+                else:
+                    # Without a transcriber attached yet, log cleanly (Day 10 attaches STT/forwarding)
+                    res = IntentResult(
+                        intent="wake_acknowledged",
+                        handled=False,
+                        ok=True,
+                        transcript="",
+                    )
+                    self.last_result = res
+                if callable(self._on_result):
+                    try:
+                        self._on_result(res)
+                    except Exception as cb_err:
+                        logger.warning(f"[PiIntent] on_result callback error: {cb_err}")
+            except Exception as exc:
+                logger.warning(f"[PiIntent] Post-wake worker error: {exc}")
+                self.last_result = IntentResult(
+                    intent="error",
+                    handled=False,
+                    ok=False,
+                    error=str(exc),
+                )
+            finally:
+                self._busy_lock.release()
+
+        threading.Thread(target=_worker, daemon=True, name="PiIntentWorker").start()
+        return True
+
+    def _speak_safe(self, text: str, *, tts_command: str, output_device_index: Optional[int]) -> None:
+        try:
+            self._speaker(
+                text,
+                tts_command=tts_command,
+                output_device_index=output_device_index,
+            )
+        except Exception as exc:
+            logger.warning(f"[PiIntent] Speaker confirmation error: {exc}")

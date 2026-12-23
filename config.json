@@ -109,5 +109,15 @@
         "voice_lock_enabled": true,
         "custom_verifier_threshold": 0.30,
         "detection_threshold": 0.50
+    },
+    "pi_node": {
+        "pc_mac": "",
+        "wol_broadcast": "255.255.255.255",
+        "wol_port": 9,
+        "wol_repeat_count": 3,
+        "utterance_max_sec": 4.5,
+        "utterance_silence_sec": 0.9,
+        "tts_command": "espeak-ng",
+        "output_device_index": null
     }
 }

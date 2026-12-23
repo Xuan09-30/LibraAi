@@ -215,13 +215,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--threshold", type=float, default=None)
     parser.add_argument("--cooldown", type=float, default=2.5)
     parser.add_argument("--self-test", action="store_true", help="Verify model + voice-lock load and exit")
+    parser.add_argument("--test-wol", action="store_true", help="Send a Wake-on-LAN packet to configured pc_mac and confirm aloud")
     args = parser.parse_args(argv)
 
-    def _log_wake(evt: WakeEvent):
+    from pi_node.intent_handler import PiLocalIntentHandler
+
+    intent_handler = PiLocalIntentHandler(
+        project_root=PROJECT_ROOT,
+        config_path=args.config,
+    )
+
+    if args.test_wol:
+        wol_intent_res = intent_handler.trigger_wake_desktop()
+        if wol_intent_res.ok:
+            logger.info(f"[TestWoL OK] {wol_intent_res.spoken_text} ({wol_intent_res.wol_result})")
+            return 0
+        logger.error(f"[TestWoL FAILED] {wol_intent_res.error}")
+        return 1
+
+    def _on_wake(evt: WakeEvent):
         logger.info(
             f"[WAKE] model={evt.model_name} score={evt.score:.3f} "
             f"voice_lock={evt.voice_lock_active} preroll_samples={evt.preroll_samples}"
         )
+        intent_handler.handle_wake_event(evt)
 
     svc = PiWakeWordService(
         project_root=PROJECT_ROOT,
@@ -229,7 +246,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         input_device_index=args.input_device,
         detection_threshold=args.threshold,
         cooldown_sec=args.cooldown,
-        on_wake=_log_wake,
+        on_wake=_on_wake,
     )
 
     if args.self_test:
