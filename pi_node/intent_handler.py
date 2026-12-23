@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 
 from core.config_manager import load_section
+from pi_node.pc_handoff import PiPCHandoffClient, ReadinessResult, VoiceForwardResult
 from pi_node.wol import WolResult, send_wol_packet, speak_local
 
 logger = logging.getLogger("libra.pi_intent")
@@ -70,14 +71,18 @@ class IntentResult:
     transcript: str = ""
     spoken_text: str = ""
     wol_result: Optional[WolResult] = None
+    voice_result: Optional[VoiceForwardResult] = None
     error: str = ""
 
 
 class PiLocalIntentHandler:
     """
     Lightweight Pi 4 local intent dispatcher plugged into `PiWakeWordService.on_wake`.
-    Runs post-wake capture/intent execution on a non-blocking daemon thread guarded
-    by a lock so overlapping wake triggers never collide.
+    - Handles Wake-on-LAN ("open my desktop") locally and spawns a non-blocking
+      `/api/health` readiness poller announcing "Desktop is ready." when the PC wakes.
+    - Forwards non-WoL utterances to the Main PC's `/api/voice` over Tailscale while awake.
+    - Leaves offline non-WoL utterances cleanly marked `intent="pc_offline", handled=False`
+      for Day 11 Offline Fallback.
     """
 
     def __init__(
@@ -89,7 +94,10 @@ class PiLocalIntentHandler:
         audio_capturer: Optional[Callable[[], bytes]] = None,
         wol_sender: Optional[Callable[..., WolResult]] = None,
         speaker: Optional[Callable[..., bool]] = None,
+        pc_handoff: Optional[PiPCHandoffClient] = None,
+        enable_wake_readiness_poll: bool = True,
         on_result: Optional[Callable[[IntentResult], None]] = None,
+        on_pc_ready: Optional[Callable[[ReadinessResult], None]] = None,
     ):
         self.project_root = project_root
         self.config_path = config_path
@@ -97,8 +105,17 @@ class PiLocalIntentHandler:
         self._audio_capturer = audio_capturer
         self._wol_sender = wol_sender or send_wol_packet
         self._speaker = speaker or speak_local
+        self.pc_handoff = pc_handoff or PiPCHandoffClient(
+            project_root=project_root,
+            config_path=config_path,
+        )
+        self.enable_wake_readiness_poll = bool(enable_wake_readiness_poll)
         self._on_result = on_result
+        self._on_pc_ready = on_pc_ready
         self._busy_lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._poll_stop_event = threading.Event()
+        self._session_id: Optional[str] = None
         self.last_result: Optional[IntentResult] = None
 
     def load_config(self) -> Dict[str, Any]:
@@ -136,6 +153,8 @@ class PiLocalIntentHandler:
         if wol_res.ok:
             spoken = "Waking your desktop now."
             self._speak_safe(spoken, tts_command=tts_cmd, output_device_index=out_dev)
+            if self.enable_wake_readiness_poll and self.pc_handoff is not None and self.pc_handoff.is_configured():
+                self.start_pc_readiness_poll(tts_command=tts_cmd, output_device_index=out_dev)
             result = IntentResult(
                 intent="wake_desktop",
                 handled=True,
@@ -237,6 +256,106 @@ class PiLocalIntentHandler:
 
         return b"".join(chunks)
 
+    def start_pc_readiness_poll(
+        self,
+        *,
+        tts_command: str = "espeak-ng",
+        output_device_index: Optional[int] = None,
+    ) -> bool:
+        """
+        Spawns a non-blocking daemon thread polling `/api/health` over Tailscale
+        after WoL. Announces 'Desktop is ready.' aloud as soon as the PC comes online.
+        """
+        if self.pc_handoff is None or not self.pc_handoff.is_configured():
+            return False
+        if not self._poll_lock.acquire(blocking=False):
+            return False
+
+        self._poll_stop_event.clear()
+
+        def _poll_worker():
+            try:
+                def _announce_ready(ready_res: ReadinessResult):
+                    self._speak_safe(
+                        "Desktop is ready.",
+                        tts_command=tts_command,
+                        output_device_index=output_device_index,
+                    )
+                    if callable(self._on_pc_ready):
+                        self._on_pc_ready(ready_res)
+
+                self.pc_handoff.wait_for_pc_ready(
+                    stop_event=self._poll_stop_event,
+                    on_ready=_announce_ready,
+                )
+            except Exception as exc:
+                logger.warning(f"[PiIntent] Readiness poll error: {exc}")
+            finally:
+                self._poll_lock.release()
+
+        threading.Thread(target=_poll_worker, daemon=True, name="PiPCReadinessPoller").start()
+        return True
+
+    def stop_readiness_poll(self) -> None:
+        self._poll_stop_event.set()
+
+    def forward_pcm_to_pc(self, pcm_bytes: bytes) -> IntentResult:
+        """
+        Checks PC health over Tailscale and forwards `pcm_bytes` to `POST /api/voice`
+        when the PC is awake. Returns `intent='pc_offline', handled=False` when asleep.
+        """
+        cfg = self.load_config()
+        tts_cmd = str(cfg.get("tts_command") or "espeak-ng").strip()
+        out_dev = cfg.get("output_device_index")
+
+        if self.pc_handoff is None or not self.pc_handoff.is_configured():
+            res = IntentResult(
+                intent="pc_offline",
+                handled=False,
+                ok=False,
+                error="pc_base_url is not configured.",
+            )
+            self.last_result = res
+            return res
+
+        health = self.pc_handoff.check_pc_health()
+        if not health.online:
+            res = IntentResult(
+                intent="pc_offline",
+                handled=False,
+                ok=False,
+                error=health.error or "pc_offline",
+            )
+            self.last_result = res
+            return res
+
+        fwd = self.pc_handoff.forward_voice_pcm(pcm_bytes, session_id=self._session_id)
+        if fwd.ok:
+            if fwd.session_id:
+                self._session_id = fwd.session_id
+            reply = fwd.reply_text or "Done."
+            self._speak_safe(reply, tts_command=tts_cmd, output_device_index=out_dev)
+            res = IntentResult(
+                intent="pc_voice_handoff",
+                handled=True,
+                ok=True,
+                transcript=fwd.transcribed_text,
+                spoken_text=reply,
+                voice_result=fwd,
+            )
+            self.last_result = res
+            return res
+
+        res = IntentResult(
+            intent="pc_offline" if fwd.pc_offline else "pc_voice_error",
+            handled=not fwd.pc_offline,
+            ok=False,
+            voice_result=fwd,
+            error=fwd.error,
+        )
+        self.last_result = res
+        return res
+
     def handle_wake_event(self, evt: Any) -> bool:
         """
         Non-blocking `PiWakeWordService.on_wake(WakeEvent)` callback.
@@ -248,16 +367,19 @@ class PiLocalIntentHandler:
 
         def _worker():
             try:
+                pcm = (
+                    self._audio_capturer()
+                    if callable(self._audio_capturer)
+                    else self.capture_utterance_pcm()
+                )
                 if callable(self._transcriber):
-                    pcm = (
-                        self._audio_capturer()
-                        if callable(self._audio_capturer)
-                        else self.capture_utterance_pcm()
-                    )
                     transcript = str(self._transcriber(pcm) or "").strip()
                     res = self.handle_transcript(transcript)
+                    if not res.handled and pcm and self.pc_handoff is not None and self.pc_handoff.is_configured():
+                        res = self.forward_pcm_to_pc(pcm)
+                elif pcm and self.pc_handoff is not None and self.pc_handoff.is_configured():
+                    res = self.forward_pcm_to_pc(pcm)
                 else:
-                    # Without a transcriber attached yet, log cleanly (Day 10 attaches STT/forwarding)
                     res = IntentResult(
                         intent="wake_acknowledged",
                         handled=False,

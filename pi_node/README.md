@@ -14,20 +14,23 @@ python scripts/train_voice_verifier.py --record-positive 6 --record-negative 6
 ```
 Deploy `assets/wakewords/Hey_Libra_verifier.pkl` to both your **Main PC** and **Pi 4** (`assets/wakewords/Hey_Libra_verifier.pkl`). Both nodes load it automatically via `core/wakeword_loader.py`.
 
-## 3. Configure Wake-on-LAN ("Open My Desktop")
-Add your Main PC's 2.5GbE MAC address in `config.local.json` (gitignored):
+## 3. Configure Wake-on-LAN & PC Handoff (Tailscale)
+Add your Main PC's 2.5GbE MAC, Tailscale URL, and access token in `config.local.json` (gitignored):
 ```json
 {
   "pi_node": {
     "pc_mac": "AA:BB:CC:DD:EE:FF",
     "wol_broadcast": "255.255.255.255",
-    "wol_port": 9
+    "wol_port": 9,
+    "pc_base_url": "http://100.x.y.z:8765",
+    "pc_access_token": "YOUR_HOST_ACCESS_TOKEN"
   }
 }
 ```
-Test Wake-on-LAN + spoken confirmation directly on Pi 4:
+Test Wake-on-LAN and Main PC Tailscale health directly on Pi 4:
 ```bash
 python -m pi_node.wakeword_service --test-wol
+python -m pi_node.wakeword_service --check-pc
 ```
 
 ## 4. Install & Enable `systemd` Service on Pi 4

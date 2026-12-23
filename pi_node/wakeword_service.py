@@ -216,6 +216,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--cooldown", type=float, default=2.5)
     parser.add_argument("--self-test", action="store_true", help="Verify model + voice-lock load and exit")
     parser.add_argument("--test-wol", action="store_true", help="Send a Wake-on-LAN packet to configured pc_mac and confirm aloud")
+    parser.add_argument("--check-pc", action="store_true", help="Check Main PC /api/health over Tailscale and exit")
     args = parser.parse_args(argv)
 
     from pi_node.intent_handler import PiLocalIntentHandler
@@ -224,6 +225,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         project_root=PROJECT_ROOT,
         config_path=args.config,
     )
+
+    if args.check_pc:
+        h = intent_handler.pc_handoff.check_pc_health()
+        if h.online:
+            logger.info(f"[CheckPC OK] Desktop online (version={h.version}, latency={h.latency_ms}ms)")
+            return 0
+        logger.warning(f"[CheckPC OFFLINE] {h.error}")
+        return 1
 
     if args.test_wol:
         wol_intent_res = intent_handler.trigger_wake_desktop()
