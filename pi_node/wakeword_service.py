@@ -217,6 +217,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="Verify model + voice-lock load and exit")
     parser.add_argument("--test-wol", action="store_true", help="Send a Wake-on-LAN packet to configured pc_mac and confirm aloud")
     parser.add_argument("--check-pc", action="store_true", help="Check Main PC /api/health over Tailscale and exit")
+    parser.add_argument("--test-offline", default="", help="Test Pi 4 offline fallback Q&A with a sample question and exit")
     args = parser.parse_args(argv)
 
     from pi_node.intent_handler import PiLocalIntentHandler
@@ -225,6 +226,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         project_root=PROJECT_ROOT,
         config_path=args.config,
     )
+
+    if args.test_offline:
+        fb_res = intent_handler.offline_fallback.answer_text(args.test_offline)
+        logger.info(f"[TestOffline ok={fb_res.ok} quota={fb_res.quota_exhausted}] {fb_res.reply_text}")
+        return 0 if fb_res.ok else 1
 
     if args.check_pc:
         h = intent_handler.pc_handoff.check_pc_health()

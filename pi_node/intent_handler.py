@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 
 from core.config_manager import load_section
+from pi_node.offline_fallback import OfflineFallbackResult, PiOfflineFallback
 from pi_node.pc_handoff import PiPCHandoffClient, ReadinessResult, VoiceForwardResult
 from pi_node.wol import WolResult, send_wol_packet, speak_local
 
@@ -72,6 +73,7 @@ class IntentResult:
     spoken_text: str = ""
     wol_result: Optional[WolResult] = None
     voice_result: Optional[VoiceForwardResult] = None
+    fallback_result: Optional[OfflineFallbackResult] = None
     error: str = ""
 
 
@@ -95,6 +97,7 @@ class PiLocalIntentHandler:
         wol_sender: Optional[Callable[..., WolResult]] = None,
         speaker: Optional[Callable[..., bool]] = None,
         pc_handoff: Optional[PiPCHandoffClient] = None,
+        offline_fallback: Optional[PiOfflineFallback] = None,
         enable_wake_readiness_poll: bool = True,
         on_result: Optional[Callable[[IntentResult], None]] = None,
         on_pc_ready: Optional[Callable[[ReadinessResult], None]] = None,
@@ -106,6 +109,10 @@ class PiLocalIntentHandler:
         self._wol_sender = wol_sender or send_wol_packet
         self._speaker = speaker or speak_local
         self.pc_handoff = pc_handoff or PiPCHandoffClient(
+            project_root=project_root,
+            config_path=config_path,
+        )
+        self.offline_fallback = offline_fallback or PiOfflineFallback(
             project_root=project_root,
             config_path=config_path,
         )
@@ -299,20 +306,60 @@ class PiLocalIntentHandler:
     def stop_readiness_poll(self) -> None:
         self._poll_stop_event.set()
 
-    def forward_pcm_to_pc(self, pcm_bytes: bytes) -> IntentResult:
+    def _run_offline_fallback(
+        self,
+        *,
+        pcm_bytes: bytes = b"",
+        transcript: str = "",
+        tts_command: str = "espeak-ng",
+        output_device_index: Optional[int] = None,
+    ) -> Optional[IntentResult]:
+        """Invokes Day 11 PiOfflineFallback when PC is asleep and offline fallback is enabled."""
+        if self.offline_fallback is None or not self.offline_fallback.is_enabled():
+            return None
+        fb_res = (
+            self.offline_fallback.answer_text(transcript)
+            if transcript.strip()
+            else self.offline_fallback.answer_pcm(pcm_bytes)
+        )
+        if fb_res.reply_text:
+            self._speak_safe(fb_res.reply_text, tts_command=tts_command, output_device_index=output_device_index)
+        res = IntentResult(
+            intent="pc_offline_fallback",
+            handled=True,
+            ok=fb_res.ok,
+            transcript=transcript,
+            spoken_text=fb_res.reply_text,
+            fallback_result=fb_res,
+            error=fb_res.error,
+        )
+        self.last_result = res
+        return res
+
+    def forward_pcm_to_pc(self, pcm_bytes: bytes, *, transcript: str = "") -> IntentResult:
         """
         Checks PC health over Tailscale and forwards `pcm_bytes` to `POST /api/voice`
-        when the PC is awake. Returns `intent='pc_offline', handled=False` when asleep.
+        when the PC is awake. When the PC is asleep, delegates to Day 11 PiOfflineFallback
+        if enabled, otherwise returns `intent='pc_offline', handled=False`.
         """
         cfg = self.load_config()
         tts_cmd = str(cfg.get("tts_command") or "espeak-ng").strip()
         out_dev = cfg.get("output_device_index")
 
         if self.pc_handoff is None or not self.pc_handoff.is_configured():
+            fb = self._run_offline_fallback(
+                pcm_bytes=pcm_bytes,
+                transcript=transcript,
+                tts_command=tts_cmd,
+                output_device_index=out_dev,
+            )
+            if fb is not None:
+                return fb
             res = IntentResult(
                 intent="pc_offline",
                 handled=False,
                 ok=False,
+                transcript=transcript,
                 error="pc_base_url is not configured.",
             )
             self.last_result = res
@@ -320,10 +367,19 @@ class PiLocalIntentHandler:
 
         health = self.pc_handoff.check_pc_health()
         if not health.online:
+            fb = self._run_offline_fallback(
+                pcm_bytes=pcm_bytes,
+                transcript=transcript,
+                tts_command=tts_cmd,
+                output_device_index=out_dev,
+            )
+            if fb is not None:
+                return fb
             res = IntentResult(
                 intent="pc_offline",
                 handled=False,
                 ok=False,
+                transcript=transcript,
                 error=health.error or "pc_offline",
             )
             self.last_result = res
@@ -339,17 +395,28 @@ class PiLocalIntentHandler:
                 intent="pc_voice_handoff",
                 handled=True,
                 ok=True,
-                transcript=fwd.transcribed_text,
+                transcript=fwd.transcribed_text or transcript,
                 spoken_text=reply,
                 voice_result=fwd,
             )
             self.last_result = res
             return res
 
+        if fwd.pc_offline:
+            fb = self._run_offline_fallback(
+                pcm_bytes=pcm_bytes,
+                transcript=transcript,
+                tts_command=tts_cmd,
+                output_device_index=out_dev,
+            )
+            if fb is not None:
+                return fb
+
         res = IntentResult(
             intent="pc_offline" if fwd.pc_offline else "pc_voice_error",
             handled=not fwd.pc_offline,
             ok=False,
+            transcript=transcript,
             voice_result=fwd,
             error=fwd.error,
         )
@@ -375,9 +442,15 @@ class PiLocalIntentHandler:
                 if callable(self._transcriber):
                     transcript = str(self._transcriber(pcm) or "").strip()
                     res = self.handle_transcript(transcript)
-                    if not res.handled and pcm and self.pc_handoff is not None and self.pc_handoff.is_configured():
-                        res = self.forward_pcm_to_pc(pcm)
-                elif pcm and self.pc_handoff is not None and self.pc_handoff.is_configured():
+                    if not res.handled and (
+                        (pcm and self.pc_handoff is not None and self.pc_handoff.is_configured())
+                        or (self.offline_fallback is not None and self.offline_fallback.is_enabled())
+                    ):
+                        res = self.forward_pcm_to_pc(pcm, transcript=transcript)
+                elif pcm and (
+                    (self.pc_handoff is not None and self.pc_handoff.is_configured())
+                    or (self.offline_fallback is not None and self.offline_fallback.is_enabled())
+                ):
                     res = self.forward_pcm_to_pc(pcm)
                 else:
                     res = IntentResult(
