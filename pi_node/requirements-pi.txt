@@ -1,0 +1,7 @@
+openwakeword>=0.6.0
+onnxruntime>=1.17.0
+numpy>=1.24.0
+scipy>=1.11.0
+scikit-learn>=1.3.0
+pyaudio>=0.2.14
+requests>=2.31.0

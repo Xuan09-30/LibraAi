@@ -101,5 +101,13 @@
         "timeout_sec": 25.0,
         "keyring_service": "ProjectLibra",
         "keyring_key": "gemini_api_key"
+    },
+    "wakeword": {
+        "model_path": "assets/wakewords/Hey_Libra.onnx",
+        "stop_model_path": "assets/wakewords/stop.onnx",
+        "verifier_model_path": "assets/wakewords/Hey_Libra_verifier.pkl",
+        "voice_lock_enabled": true,
+        "custom_verifier_threshold": 0.30,
+        "detection_threshold": 0.50
     }
 }

@@ -1,0 +1,18 @@
+[Unit]
+Description=Project Libra — Raspberry Pi 4 OpenWakeWord + Voice Lock Service
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/LibraAi
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/pi/LibraAi/venv/bin/python -m pi_node.wakeword_service --config /home/pi/LibraAi/config.json
+Restart=on-failure
+RestartSec=3
+Nice=-5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

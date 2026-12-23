@@ -444,20 +444,15 @@ class VoiceAssistantWorker(QThread):
         # F13 Bug #1 fix: Initialize WakeWordBooster early so all paths have it
         ww_booster = WakeWordBooster(default_threshold=0.58, vad_assisted_threshold=0.46, gaming_threshold=0.78)
 
-        # Optional Voice Subsystem #1: Wake-word engine
+        # Optional Voice Subsystem #1: Wake-word engine (+ speaker voice lock if trained)
         oww_model = None
         try:
-            from openwakeword.model import Model
-            wakewords_dir = os.path.join(project_root, "assets", "wakewords")
-            libra_model = os.path.join(wakewords_dir, "Hey_Libra.onnx")
-            stop_model = os.path.join(wakewords_dir, "stop.onnx")
-            active_models = []
-            if os.path.exists(libra_model):
-                active_models.append(libra_model)
-            if os.path.exists(stop_model):
-                active_models.append(stop_model)
-            oww_model = Model(wakeword_models=active_models)
-            self.telemetry_update.emit("WAKEWORD", "HEY LIBRA + STOP [ONLINE]")
+            from core.wakeword_loader import load_openwakeword_model
+            ww_res = load_openwakeword_model(project_root=project_root, include_stop=True)
+            oww_model = ww_res.model
+            if ww_res.error:
+                print(f"[Worker Init Warning] WakeWord note: {ww_res.error}")
+            self.telemetry_update.emit("WAKEWORD", ww_res.status_label)
         except Exception as oww_err:
             print(f"[Worker Init Warning] WakeWord offline (degrading to Text Mode): {oww_err}")
             self.telemetry_update.emit("WAKEWORD", "OFFLINE [TEXT MODE]")

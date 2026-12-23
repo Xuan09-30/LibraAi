@@ -80,7 +80,7 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
 
 *Goal: Speak to your Pi 4 to wake your PC via WoL, forward voice commands to Libra, and add on-demand PC webcam vision.*
 
-* \[ \] **Day 8 — Pi 4 Audio, Wake-Word Service & Voice Lock:** Verify mic/speaker levels on Pi 4, run `openWakeWord` (`Hey_Libra.onnx`) as a systemd service, and train `openWakeWord`'s `custom_verifier_model` on your voice clips (deploy to both Pi 4 and main PC so speakers/friends don't trigger Libra).
+* \[x\] **Day 8 (Done) — Pi 4 Audio, Wake-Word Service & Voice Lock:** Added Pi 4 mic/speaker level checker (`pi_node/audio_check.py`), headless `openWakeWord` systemd service (`pi_node/wakeword_service.py`, `pi_node/libra-wakeword.service`, `pi_node/requirements-pi.txt`), shared `Hey_Libra.onnx` + `Hey_Libra_verifier.pkl` speaker voice-lock loader (`core/wakeword_loader.py` wired into both `ui/gui.py` and `pi_node/wakeword_service.py`), and interactive/atomic `custom_verifier_model` training CLI (`scripts/train_voice_verifier.py`; 104/104 pytest passed).
 * \[ \] **Day 9 — Voice → Wake-on-LAN ("Open My Desktop"):** Add a lightweight local intent handler on Pi 4 so saying *"open my desktop"* sends the WoL magic packet to your PC's 2.5GbE MAC and confirms aloud via speaker.
 * \[ \] **Day 10 — Pi 4 → PC Handoff & Readiness Poll:** Poll Libra's `/api/health` over Tailscale after WoL, announce *"Desktop is ready,"* and forward voice utterances to Libra's `/api/voice` endpoint while the PC is awake.
 * \[ \] **Day 11 — Pi 4 Offline Fallback (PC Asleep):** When the PC is off, let the Pi 4 handle quick voice questions (weather, reminders, quick Q&A) via Gemini Flash with a clean offline message if credits are exhausted.
