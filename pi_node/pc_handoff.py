@@ -64,6 +64,7 @@ class ReadinessResult:
 class VoiceForwardResult:
     ok: bool
     status_code: int = 0
+    status: str = ""
     transcribed_text: str = ""
     reply_text: str = ""
     action: str = ""
@@ -326,6 +327,7 @@ class PiPCHandoffClient:
             return VoiceForwardResult(
                 ok=True,
                 status_code=200,
+                status=str(payload.get("status") or "success").strip(),
                 transcribed_text=str(payload.get("transcribed_text") or "").strip(),
                 reply_text=str(payload.get("reply_text") or payload.get("voice_response") or "").strip(),
                 action=str(payload.get("action") or ""),

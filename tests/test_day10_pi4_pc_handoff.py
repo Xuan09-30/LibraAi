@@ -368,7 +368,7 @@ def test_pi_plays_pc_kokoro_wav_via_aplay_and_falls_back_on_error(tmp_path, monk
     aplay_calls: List[Dict[str, Any]] = []
 
     def fake_subprocess_run(cmd, **kw):
-        aplay_calls.append({"cmd": cmd, "input": kw.get("input"), "check": kw.get("check")})
+        aplay_calls.append({"cmd": cmd, "input": kw.get("input"), "check": kw.get("check"), "timeout": kw.get("timeout")})
         return types.SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(ih_mod.subprocess, "run", fake_subprocess_run)
@@ -389,12 +389,27 @@ def test_pi_plays_pc_kokoro_wav_via_aplay_and_falls_back_on_error(tmp_path, monk
     assert aplay_calls[0]["cmd"] == ["aplay", "-q", "-"]
     assert aplay_calls[0]["input"] == kokoro_wav
     assert aplay_calls[0]["check"] is True
+    assert aplay_calls[0]["timeout"] >= 60.0  # Dynamic timeout (>= 60s, never hardcoded 30s)
     assert spoken_fallback == []  # Kokoro played, so espeak-ng fallback was NOT used
     assert any("Open Spotify" in r.message and "PC Kokoro (aplay)" in r.message for r in caplog.records)
 
-    # If aplay fails, falls back cleanly to local espeak-ng speaker and logs it
+    # Dynamic timeout for a 75-second WAV -> 75 + 15 = 90s
+    long_wav = pcm_to_wav_bytes(b"\x00\x00" * (16000 * 75), sample_rate=16000)
+    assert PiLocalIntentHandler._estimate_wav_timeout_sec(long_wav) == pytest.approx(90.0)
+    assert PiLocalIntentHandler._estimate_wav_timeout_sec(b"not-a-wav") == pytest.approx(180.0)
+
+    # If aplay raises TimeoutExpired, do NOT fall back to espeak-ng!
+    def timeout_run(*_a, **_kw):
+        raise subprocess.TimeoutExpired(["aplay", "-q", "-"], timeout=90.0)
+
+    monkeypatch.setattr(ih_mod.subprocess, "run", timeout_run)
+    res_to = handler.forward_pcm_to_pc(pcm)
+    assert res_to.ok is True
+    assert spoken_fallback == []  # Must stay silent instead of double-speaking with espeak-ng
+
+    # If aplay fails to start (e.g. FileNotFoundError / CalledProcessError), fall back to espeak-ng
     def failing_run(*_a, **_kw):
-        raise subprocess.CalledProcessError(1, ["aplay", "-q", "-"])
+        raise FileNotFoundError("aplay not found")
 
     monkeypatch.setattr(ih_mod.subprocess, "run", failing_run)
     caplog.clear()
@@ -460,30 +475,96 @@ def test_web_server_api_voice_trusts_pi_node_but_sandboxes_public_funnel(tmp_pat
     pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
     wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=16000)
 
-    # 1. Direct Bearer token + X-Libra-Client: pi_node -> trusted local_desktop scope!
-    r_pi = client.post(
-        "/api/voice",
-        headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
-        files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
-    )
-    assert r_pi.status_code == 200
-    assert r_pi.json()["client_scope"] == "local_desktop"
-    assert r_pi.json()["audio_base64"] == "UklGRg=="
-    assert recorded_scopes[-1] == "local_desktop"
+    from core.wake_arbitrator import mark_local_idle, mark_local_wake, reset_arbitration_state
+    reset_arbitration_state()
+    try:
+        # 1. Valid Host Bearer token + X-Libra-Client: pi_node -> trusted local_desktop scope
+        #    (works both directly and when routed via Tailscale Funnel)
+        r_pi = client.post(
+            "/api/voice",
+            headers={
+                "Authorization": f"Bearer {host_token}",
+                "X-Libra-Client": "pi_node",
+                "X-Forwarded-For": "100.87.162.10",
+                "X-Forwarded-Host": "libra-beta.note-loggerhead.ts.net",
+            },
+            files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+        )
+        assert r_pi.status_code == 200
+        assert r_pi.json()["client_scope"] == "local_desktop"
+        assert r_pi.json()["audio_base64"] == "UklGRg=="
+        assert recorded_scopes[-1] == "local_desktop"
 
-    # 2. Public Funnel proxied request (X-Forwarded-For / X-Forwarded-Host) stays strictly sandboxed in remote_host
-    #    EVEN if X-Libra-Client: pi_node is spoofed!
-    r_funnel = client.post(
-        "/api/voice",
-        headers={
-            "Authorization": f"Bearer {host_token}",
-            "X-Libra-Client": "pi_node",
-            "X-Forwarded-For": "203.0.113.42",
-            "X-Forwarded-Host": "libra-beta.note-loggerhead.ts.net",
-        },
-        files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+        # 2. Public Funnel browser request WITHOUT X-Libra-Client: pi_node stays strictly sandboxed in remote_host
+        r_funnel = client.post(
+            "/api/voice",
+            headers={
+                "Authorization": f"Bearer {host_token}",
+                "X-Forwarded-For": "203.0.113.42",
+                "X-Forwarded-Host": "libra-beta.note-loggerhead.ts.net",
+            },
+            files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+        )
+        assert r_funnel.status_code == 200
+        assert r_funnel.json()["client_scope"] == "remote_host"
+        assert recorded_scopes[-1] == "remote_host"
+
+        # 3. Wake-word collision arbitration: while Windows PC mic is active or within 5s of wake,
+        #    Pi 4 request immediately returns ignored_duplicate without invoking process_command!
+        prev_count = len(recorded_scopes)
+        mark_local_wake(active=True)
+        r_dup = client.post(
+            "/api/voice",
+            headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
+            files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.json() == {"status": "ignored_duplicate", "reply_text": "", "audio_base64": ""}
+        assert len(recorded_scopes) == prev_count
+
+        # Still suppressed within 5s after mark_local_idle()
+        mark_local_idle()
+        r_dup2 = client.post(
+            "/api/voice",
+            headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
+            files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+        )
+        assert r_dup2.status_code == 200
+        assert r_dup2.json()["status"] == "ignored_duplicate"
+        assert len(recorded_scopes) == prev_count
+    finally:
+        reset_arbitration_state()
+
+
+def test_pi_intent_handler_silently_ignores_duplicate_wake(tmp_path):
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"pi_node": {"pc_base_url": "http://100.64.0.10:8765", "pc_access_token": "tok123"}}),
+        encoding="utf-8",
     )
-    assert r_funnel.status_code == 200
-    assert r_funnel.json()["client_scope"] == "remote_host"
-    assert recorded_scopes[-1] == "remote_host"
+
+    class FakeHTTPDuplicate:
+        def get(self, url, timeout=3.0):
+            return _FakeResponse(200, {"status": "ok"})
+
+        def post(self, url, **kw):
+            return _FakeResponse(200, {"status": "ignored_duplicate", "reply_text": "", "audio_base64": ""})
+
+    spoken: List[str] = []
+    kokoro_played: List[bytes] = []
+    handler = PiLocalIntentHandler(
+        project_root=str(tmp_path),
+        speaker=lambda text, **_kw: spoken.append(text) or True,
+        kokoro_player=lambda wav: kokoro_played.append(wav) or True,
+        pc_handoff=PiPCHandoffClient(project_root=str(tmp_path), http_client=FakeHTTPDuplicate()),
+    )
+    pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+    res = handler.forward_pcm_to_pc(pcm)
+    assert res.ok is True
+    assert res.handled is True
+    assert res.intent == "ignored_duplicate"
+    assert spoken == []
+    assert kokoro_played == []
 

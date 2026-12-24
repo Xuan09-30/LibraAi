@@ -728,6 +728,8 @@ class VoiceAssistantWorker(QThread):
                         pass
 
             def playback_worker():
+                from core.wake_arbitrator import mark_local_idle, mark_local_wake
+                mark_local_wake(active=True)
                 pa_out = pyaudio.PyAudio()
                 try:
                     out_stream = pa_out.open(
@@ -782,6 +784,10 @@ class VoiceAssistantWorker(QThread):
                     print(f"[Playback Error]: {ex}")
                 finally:
                     pa_out.terminate()
+                    try:
+                        mark_local_idle()
+                    except Exception:
+                        pass
                     playback_finished.set()
 
             consumer_thread = threading.Thread(target=playback_worker, daemon=True)
@@ -1151,6 +1157,11 @@ class VoiceAssistantWorker(QThread):
                                                 chime_gain = 0.15 if is_game_active else 0.35
                                                 scaled_chime = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=chime_gain)
                                                 play_chime_async(scaled_chime)
+                                            try:
+                                                from core.wake_arbitrator import mark_local_wake
+                                                mark_local_wake(active=True)
+                                            except Exception:
+                                                pass
                                             triggered = True
                                             followup_turn_count = 0
                                             break
@@ -1251,6 +1262,11 @@ class VoiceAssistantWorker(QThread):
                                 break
 
                         if user_text is None:
+                            try:
+                                from core.wake_arbitrator import mark_local_idle
+                                mark_local_idle()
+                            except Exception:
+                                pass
                             if full_audio is None or len(full_audio) < 16000 * 0.3:
                                 if self._awaiting_barge_in_outcome and barge_in_ctrl is not None:
                                     self._awaiting_barge_in_outcome = False

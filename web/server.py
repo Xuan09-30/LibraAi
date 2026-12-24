@@ -4333,13 +4333,16 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         req_audio_scope = (client_scope or request.query_params.get("client_scope", "")).strip().lower()
 
         # Trusted Pi 4 edge node detection:
-        # Requires valid Host Bearer master_token AND non-proxied direct request
-        # with either `X-Libra-Client: pi_node` or peer IP in Tailscale CGNAT (100.64.0.0/10).
-        # Untrusted public Funnel / reverse-proxied requests stay strictly sandboxed in `remote_host`.
+        # 1. Valid Host Bearer access_token + `X-Libra-Client: pi_node` (works over both
+        #    direct Tailscale IP and Tailscale Funnel, since untrusted public visitors
+        #    never possess the Host Bearer access_token).
+        # 2. OR direct non-proxied Tailscale CGNAT peer IP (100.64.0.0/10) with valid Host Bearer token.
+        # Untrusted public Funnel / browser requests without Host Bearer + pi_node stay
+        # strictly sandboxed in `remote_host` (or `remote_web` for guests).
         auth_hdr = (request.headers.get("authorization") or "").strip()
-        has_bearer_master = (
+        has_host_bearer = (
             role_audio == "host"
-            and auth.get("method") == "master_token"
+            and auth.get("method") in ("master_token", "user_token")
             and auth_hdr.lower().startswith("bearer ")
         )
         is_public_proxied = bool(
@@ -4356,8 +4359,19 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             except ValueError:
                 is_tailscale_peer = False
         is_trusted_pi_node = bool(
-            has_bearer_master and (not is_public_proxied) and (is_pi_header or is_tailscale_peer)
+            has_host_bearer and (is_pi_header or (is_tailscale_peer and not is_public_proxied))
         )
+
+        # Wake-word collision arbitration: if Windows desktop mic is active or woke within 5s,
+        # tell the Pi 4 to silently ignore this duplicate turn so only the PC responds.
+        if is_pi_header:
+            from core.wake_arbitrator import should_suppress_remote_pi
+            if should_suppress_remote_pi(cooldown_sec=5.0):
+                return JSONResponse({
+                    "status": "ignored_duplicate",
+                    "reply_text": "",
+                    "audio_base64": "",
+                })
 
         if role_audio != "host" and req_audio_scope and req_audio_scope != "remote_web":
             raise HTTPException(

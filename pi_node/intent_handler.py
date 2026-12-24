@@ -13,11 +13,13 @@ Day 8 `PiWakeWordService` audio loop:
 from __future__ import annotations
 
 import base64
+import io
 import logging
 import os
 import re
 import subprocess
 import threading
+import wave
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
@@ -391,15 +393,32 @@ class PiLocalIntentHandler:
 
         fwd = self.pc_handoff.forward_voice_pcm(pcm_bytes, session_id=self._session_id)
         if fwd.ok:
+            if fwd.status == "ignored_duplicate":
+                logger.info("[PiIntent] Ignored duplicate wake (Windows PC is actively handling this turn).")
+                res = IntentResult(
+                    intent="ignored_duplicate",
+                    handled=True,
+                    ok=True,
+                    transcript="",
+                    spoken_text="",
+                    voice_result=fwd,
+                )
+                self.last_result = res
+                return res
             if fwd.session_id:
                 self._session_id = fwd.session_id
             reply = fwd.reply_text or "Done."
-            played_kokoro = self._play_kokoro_audio_b64(fwd.audio_base64)
-            if not played_kokoro:
+            playback_mode = self._play_kokoro_audio_b64(fwd.audio_base64)
+            if playback_mode == "fallback_local":
                 self._speak_safe(reply, tts_command=tts_cmd, output_device_index=out_dev)
+                playback_label = "local espeak-ng"
+            elif playback_mode == "kokoro_timeout":
+                playback_label = "PC Kokoro (aplay timeout; no espeak-ng fallback)"
+            else:
+                playback_label = "PC Kokoro (aplay)"
             logger.info(
                 f"[PiIntent] PC voice handoff | transcribed={fwd.transcribed_text!r} | "
-                f"playback={'PC Kokoro (aplay)' if played_kokoro else 'local espeak-ng'}"
+                f"playback={playback_label}"
             )
             res = IntentResult(
                 intent="pc_voice_handoff",
@@ -490,29 +509,59 @@ class PiLocalIntentHandler:
         return True
 
     @staticmethod
-    def _play_wav_via_aplay(wav_bytes: bytes) -> bool:
-        """Plays decoded Kokoro WAV bytes directly through ALSA via `aplay -q -`."""
+    def _estimate_wav_timeout_sec(wav_bytes: bytes, *, buffer_sec: float = 15.0, fallback_sec: float = 180.0) -> float:
+        """Calculates a dynamic aplay timeout from WAV duration + buffer (min 60s, fallback 180s)."""
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                rate = wf.getframerate()
+                frames = wf.getnframes()
+                if rate > 0 and frames > 0:
+                    duration = frames / float(rate)
+                    return max(60.0, round(duration + float(buffer_sec), 2))
+        except Exception:
+            pass
+        return float(fallback_sec)
+
+    @classmethod
+    def _play_wav_via_aplay(cls, wav_bytes: bytes) -> bool:
+        """Plays decoded Kokoro WAV bytes directly through ALSA via `aplay -q -` with dynamic timeout."""
+        dyn_timeout = cls._estimate_wav_timeout_sec(wav_bytes, buffer_sec=15.0, fallback_sec=180.0)
         subprocess.run(
             ["aplay", "-q", "-"],
             input=wav_bytes,
             check=True,
-            timeout=30.0,
+            timeout=dyn_timeout,
         )
         return True
 
-    def _play_kokoro_audio_b64(self, audio_b64: str) -> bool:
-        """Decodes base64 WAV audio from PC `/api/voice` and plays it via ALSA; returns False on any failure."""
+    def _play_kokoro_audio_b64(self, audio_b64: str) -> str:
+        """
+        Decodes base64 WAV audio from PC `/api/voice` and plays it via ALSA.
+        Returns:
+          - `"kokoro_ok"` if Kokoro played cleanly
+          - `"kokoro_timeout"` if `aplay` timed out (caller must NOT fall back to espeak-ng)
+          - `"fallback_local"` if `audio_base64` is missing/invalid or `aplay` failed to start
+        """
         clean = str(audio_b64 or "").strip()
         if not clean:
-            return False
+            return "fallback_local"
         try:
             wav_bytes = base64.b64decode(clean, validate=True)
             if not wav_bytes:
-                return False
-            return bool(self._kokoro_player(wav_bytes))
+                return "fallback_local"
+        except Exception as dec_err:
+            logger.warning(f"[PiIntent] Invalid Kokoro base64 audio (falling back to local TTS): {dec_err}")
+            return "fallback_local"
+
+        try:
+            ok = bool(self._kokoro_player(wav_bytes))
+            return "kokoro_ok" if ok else "fallback_local"
+        except subprocess.TimeoutExpired as to_err:
+            logger.warning(f"[PiIntent] Kokoro aplay timed out ({to_err}); skipping espeak-ng fallback.")
+            return "kokoro_timeout"
         except Exception as exc:
-            logger.warning(f"[PiIntent] Kokoro aplay playback failed (falling back to local TTS): {exc}")
-            return False
+            logger.warning(f"[PiIntent] Kokoro aplay failed to start (falling back to local TTS): {exc}")
+            return "fallback_local"
 
     def _speak_safe(self, text: str, *, tts_command: str, output_device_index: Optional[int]) -> None:
         try:
