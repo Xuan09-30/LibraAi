@@ -4362,6 +4362,35 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             has_host_bearer and (is_pi_header or (is_tailscale_peer and not is_public_proxied))
         )
 
+        # Phase 2B.0: Gaming Shield suppression for Pi 4 requests (prevents Valorant / game audio
+        # or voice comms from interrupting a match with false triggers or robotic TTS fallback).
+        if is_pi_header:
+            merged_pi = _cm_load_merged_config(config_path=config_path).get("pi_node", {})
+            suppress_gaming = bool(
+                merged_pi.get("suppress_during_gaming_shield", True)
+                if isinstance(merged_pi, dict)
+                else True
+            )
+            if suppress_gaming:
+                win_eng = getattr(supervisor.llm, "window_engine", None)
+                vram_gov = getattr(supervisor.llm, "vram_governor", None)
+                running_game = (
+                    win_eng.detect_running_game(dry_run=False)
+                    if win_eng and hasattr(win_eng, "detect_running_game")
+                    else None
+                )
+                lite_mode = (
+                    vram_gov.is_gaming_lite_mode()
+                    if vram_gov and hasattr(vram_gov, "is_gaming_lite_mode")
+                    else False
+                )
+                if bool(running_game or lite_mode):
+                    return JSONResponse({
+                        "status": "ignored_gaming_mode",
+                        "reply_text": "",
+                        "audio_base64": "",
+                    })
+
         # Wake-word collision arbitration: if Windows desktop mic is active or woke within 5s,
         # tell the Pi 4 to silently ignore this duplicate turn so only the PC responds.
         if is_pi_header:
@@ -4505,7 +4534,53 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 "model": raw_tm.get("model", "qwen3:8b"),
                 "fast_path": raw_tm.get("fast_path", False)
             },
-            "audio_base64": audio_b64
+            "audio_base64": audio_b64 or "",
+            "tts_unavailable": not bool(audio_b64),
+        })
+
+    @app.post("/api/system/sleep")
+    async def post_system_sleep(
+        request: Request,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        """
+        Phase 2B.4: Trusted Pi 4-only endpoint to put the Windows Main PC to sleep
+        (used by the 'good night' bedside macro). Strictly requires Host Bearer
+        token + `X-Libra-Client: pi_node` (rejects public Funnel browser callers).
+        """
+        role_sys = str(auth.get("role", "guest")).lower()
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        is_pi_hdr = (request.headers.get("x-libra-client") or "").strip().lower() == "pi_node"
+        has_host_bearer = (
+            role_sys == "host"
+            and auth.get("method") in ("master_token", "user_token")
+            and auth_hdr.lower().startswith("bearer ")
+        )
+        if not (has_host_bearer and is_pi_hdr):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: /api/system/sleep is restricted to trusted pi_node Host Bearer requests.",
+            )
+
+        dry_run_sleep = (
+            request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes")
+            or os.environ.get("LIBRA_TEST_MODE") == "1"
+            or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        )
+        if not dry_run_sleep and sys.platform == "win32":
+            def _delayed_sleep():
+                try:
+                    time.sleep(1.5)
+                    import ctypes
+                    # SetSuspendState(bHibernate=False, bForce=False, bWakeupEventsDisabled=False)
+                    ctypes.windll.powrprof.SetSuspendState(False, False, False)
+                except Exception as slp_err:
+                    logger.warning(f"[SystemSleep] SetSuspendState failed: {slp_err}")
+            threading.Thread(target=_delayed_sleep, daemon=True, name="LibraSystemSleepThread").start()
+
+        return JSONResponse({
+            "status": "sleeping" if not dry_run_sleep else "dry_run_sleep",
+            "message": "Good night. Putting your desktop to sleep now.",
         })
 
     # -----------------------------------------------------------------------

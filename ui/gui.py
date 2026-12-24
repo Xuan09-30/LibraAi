@@ -441,8 +441,18 @@ class VoiceAssistantWorker(QThread):
         from core.orchestrator import SupervisorHub
         from core.wakeword_booster import WakeWordBooster
 
-        # F13 Bug #1 fix: Initialize WakeWordBooster early so all paths have it
-        ww_booster = WakeWordBooster(default_threshold=0.58, vad_assisted_threshold=0.46, gaming_threshold=0.78)
+        # Phase 2B.1: Raise desktop default threshold (0.68) from config so bedside speech
+        # does not falsely claim mark_local_wake() on the PC while Pi 4 stays at 0.50.
+        ww_cfg = load_section("wakeword", defaults={"desktop_detection_threshold": 0.68}, project_root=project_root)
+        try:
+            desktop_ww_thresh = max(0.05, min(0.99, float(ww_cfg.get("desktop_detection_threshold", 0.68))))
+        except (TypeError, ValueError):
+            desktop_ww_thresh = 0.68
+        ww_booster = WakeWordBooster(
+            default_threshold=desktop_ww_thresh,
+            vad_assisted_threshold=max(0.35, round(desktop_ww_thresh - 0.12, 2)),
+            gaming_threshold=0.78,
+        )
 
         # Optional Voice Subsystem #1: Wake-word engine (+ speaker voice lock if trained)
         oww_model = None

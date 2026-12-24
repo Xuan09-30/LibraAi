@@ -86,6 +86,8 @@ class PiWakeWordService:
         }
 
     def load_model(self) -> WakeWordLoadResult:
+        from core.config_manager import load_section
+
         res = load_openwakeword_model(
             project_root=self.project_root,
             config_path=self.config_path,
@@ -93,14 +95,27 @@ class PiWakeWordService:
             model_cls=self._model_cls,
         )
         self._load_result = res
+        pi_cfg = load_section(
+            "pi_node",
+            defaults={"wakeword_threshold": res.detection_threshold},
+            project_root=self.project_root,
+            config_path=self.config_path,
+        )
         eff_thresh = (
             float(self._threshold_override)
             if self._threshold_override is not None
-            else float(res.detection_threshold)
+            else float(pi_cfg.get("wakeword_threshold") or res.detection_threshold)
         )
         self.booster.default_threshold = eff_thresh
         self.stats["voice_lock_active"] = bool(res.voice_lock_active)
         self.stats["status_label"] = res.status_label
+        if res.model is not None and not res.voice_lock_active:
+            logger.info(
+                "[PiWakeWord] Voice Lock is inactive (voice_lock=False). "
+                "To lock wake-word detection to your voice and prevent speaker/friend triggers, run: "
+                "python scripts/train_voice_verifier.py --record-positive 6 --record-negative 6 "
+                "and copy assets/wakewords/Hey_Libra_verifier.pkl to this Pi 4."
+            )
         return res
 
     def process_pcm_chunk(self, pcm_bytes: bytes, *, now_ts: Optional[float] = None) -> Optional[WakeEvent]:

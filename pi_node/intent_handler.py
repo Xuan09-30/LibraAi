@@ -27,8 +27,8 @@ import numpy as np
 
 from core.config_manager import load_section
 from pi_node.offline_fallback import OfflineFallbackResult, PiOfflineFallback
-from pi_node.pc_handoff import PiPCHandoffClient, ReadinessResult, VoiceForwardResult
-from pi_node.wol import WolResult, send_wol_packet, speak_local
+from pi_node.pc_handoff import PiPCHandoffClient, ReadinessResult, VoiceForwardResult, fetch_fast_weather, pcm_to_wav_bytes
+from pi_node.wol import WolResult, send_wol_packet, set_alsa_volume, speak_local
 
 logger = logging.getLogger("libra.pi_intent")
 
@@ -37,6 +37,18 @@ DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
     "wol_broadcast": "255.255.255.255",
     "wol_port": 9,
     "wol_repeat_count": 3,
+    "pc_health_timeout_sec": 0.5,
+    "wake_queue_timeout_sec": 60.0,
+    "wake_queue_poll_interval_sec": 2.0,
+    "ubuntu_subbrain_url": "",
+    "ubuntu_subbrain_token": "",
+    "ubuntu_health_timeout_sec": 1.0,
+    "piper_model": "en_US-amy-medium",
+    "piper_http_url": "",
+    "good_night_volume_pct": 25,
+    "good_morning_app": "",
+    "alsa_mixer_control": "Master",
+    "default_city": "Kuala Lumpur",
     "utterance_max_sec": 4.5,
     "utterance_silence_sec": 0.9,
     "tts_command": "espeak-ng",
@@ -56,6 +68,68 @@ _WOL_EXCLUDE_RE = re.compile(
     r"|(?<!turn\s)(?<!power\s)\bon\s+(?:my\s+|the\s+)?(?:desktop|pc|computer)\b",
     re.IGNORECASE,
 )
+
+# Phase 2B.2: Desktop-control command detector for Wake-and-Queue when PC is asleep
+_DESKTOP_CMD_RE = re.compile(
+    r"\b(?:open|launch|start|close|quit|play)\s+"
+    r"(?:spotify|notepad|chrome|firefox|discord|steam|valorant|vscode|vs\s*code|code|calculator|explorer|obs|blender|word|excel|terminal|browser)\b",
+    re.IGNORECASE,
+)
+
+# Phase 2B.4: Bedside Macros
+_GOOD_NIGHT_RE = re.compile(r"\b(?:good\s*night|going\s+to\s+sleep|bedtime\s+mode)\b", re.IGNORECASE)
+_GOOD_MORNING_RE = re.compile(r"\b(?:good\s*morning|morning\s+libra)\b", re.IGNORECASE)
+
+# Phase 2B.0: Known Whisper noise hallucinations on low-confidence wake triggers (score < 0.65)
+_NOISE_HALLUCINATIONS = frozenset({
+    "thank you",
+    "thanks",
+    "thank you for watching",
+    "thanks for watching",
+    "you",
+    "bye",
+    "goodbye",
+    "you're welcome",
+    "mbc",
+    "subtitles by",
+    "silence",
+    "hmm",
+    "huh",
+    "uh",
+    "um",
+})
+
+
+def is_noise_transcript(transcript: str, wake_score: float = 1.0) -> bool:
+    """
+    Phase 2B.0 noise-transcript guard:
+    If Whisper returns empty text, punctuation-only, single-character artifacts,
+    or known hallucination phrases from a low-confidence wake (`score < 0.65`),
+    returns True so the Pi 4 stays silent instead of speaking an error.
+    """
+    raw = str(transcript or "").strip()
+    alpha_clean = re.sub(r"[^a-zA-Z0-9\s']", "", raw).strip().lower()
+    if not alpha_clean or len(alpha_clean) <= 1:
+        return True
+    if float(wake_score) < 0.65 and alpha_clean in _NOISE_HALLUCINATIONS:
+        return True
+    return False
+
+
+def match_desktop_control_intent(transcript: str) -> bool:
+    """Returns True if `transcript` is a desktop app/control command (not plain WoL)."""
+    clean = str(transcript or "").strip()
+    if not clean or match_wol_intent(clean):
+        return False
+    return bool(_DESKTOP_CMD_RE.search(clean))
+
+
+def match_good_night_macro(transcript: str) -> bool:
+    return bool(_GOOD_NIGHT_RE.search(str(transcript or "").strip()))
+
+
+def match_good_morning_macro(transcript: str) -> bool:
+    return bool(_GOOD_MORNING_RE.search(str(transcript or "").strip()))
 
 
 def match_wol_intent(transcript: str) -> bool:
@@ -101,6 +175,9 @@ class PiLocalIntentHandler:
         wol_sender: Optional[Callable[..., WolResult]] = None,
         speaker: Optional[Callable[..., bool]] = None,
         kokoro_player: Optional[Callable[[bytes], bool]] = None,
+        volume_setter: Optional[Callable[..., bool]] = None,
+        weather_fetcher: Optional[Callable[..., str]] = None,
+        subbrain_http: Optional[Any] = None,
         pc_handoff: Optional[PiPCHandoffClient] = None,
         offline_fallback: Optional[PiOfflineFallback] = None,
         enable_wake_readiness_poll: bool = True,
@@ -114,6 +191,9 @@ class PiLocalIntentHandler:
         self._wol_sender = wol_sender or send_wol_packet
         self._speaker = speaker or speak_local
         self._kokoro_player = kokoro_player or self._play_wav_via_aplay
+        self._volume_setter = volume_setter or set_alsa_volume
+        self._weather_fetcher = weather_fetcher or fetch_fast_weather
+        self._subbrain_http = subbrain_http
         self.pc_handoff = pc_handoff or PiPCHandoffClient(
             project_root=project_root,
             config_path=config_path,
@@ -193,8 +273,12 @@ class PiLocalIntentHandler:
         return result
 
     def handle_transcript(self, transcript: str) -> IntentResult:
-        """Evaluates a transcribed utterance against local Pi 4 intents."""
+        """Evaluates a transcribed utterance against local Pi 4 intents & bedside macros."""
         clean = str(transcript or "").strip()
+        if match_good_night_macro(clean):
+            return self.trigger_good_night_macro(transcript=clean)
+        if match_good_morning_macro(clean):
+            return self.trigger_good_morning_macro(transcript=clean)
         if match_wol_intent(clean):
             return self.trigger_wake_desktop(transcript=clean)
 
@@ -206,6 +290,247 @@ class PiLocalIntentHandler:
         )
         self.last_result = result
         return result
+
+    def trigger_good_night_macro(self, *, transcript: str = "good night") -> IntentResult:
+        """Phase 2B.4: Sleeps the Windows PC via trusted /api/system/sleep and lowers Pi ALSA volume."""
+        cfg = self.load_config()
+        vol_pct = int(cfg.get("good_night_volume_pct", 25) or 25)
+        mixer_ctl = str(cfg.get("alsa_mixer_control") or "Master").strip()
+        sleep_res = self.pc_handoff.sleep_pc() if (self.pc_handoff and self.pc_handoff.is_configured()) else {"ok": False}
+        self._volume_setter(vol_pct, control=mixer_ctl)
+        if sleep_res.get("ok"):
+            spoken = "Good night. Putting your desktop to sleep and lowering speaker volume."
+        else:
+            spoken = "Good night. Lowering speaker volume."
+        self._speak_safe_cfg(spoken, cfg)
+        res = IntentResult(
+            intent="macro_good_night",
+            handled=True,
+            ok=True,
+            transcript=transcript,
+            spoken_text=spoken,
+        )
+        self.last_result = res
+        return res
+
+    def trigger_good_morning_macro(self, *, transcript: str = "good morning") -> IntentResult:
+        """Phase 2B.4: Wakes Windows PC via WoL, speaks fast Open-Meteo weather, and optionally queues morning app."""
+        cfg = self.load_config()
+        city = str(cfg.get("default_city") or "Kuala Lumpur").strip()
+        mac = str(cfg.get("pc_mac") or "").strip()
+        wol_res = None
+        if mac:
+            wol_res = self._wol_sender(
+                mac,
+                broadcast=str(cfg.get("wol_broadcast") or "255.255.255.255").strip(),
+                port=int(cfg.get("wol_port", 9) or 9),
+                repeat_count=int(cfg.get("wol_repeat_count", 3) or 3),
+            )
+        weather_line = self._weather_fetcher(city=city)
+        spoken = f"Good morning! Waking your desktop now. {weather_line}" if (wol_res and wol_res.ok) else f"Good morning! {weather_line}"
+        self._speak_safe_cfg(spoken, cfg)
+
+        if wol_res and wol_res.ok and self.enable_wake_readiness_poll and self.pc_handoff and self.pc_handoff.is_configured():
+            self.start_pc_readiness_poll(
+                tts_command=str(cfg.get("tts_command") or "espeak-ng").strip(),
+                output_device_index=cfg.get("output_device_index"),
+            )
+
+        res = IntentResult(
+            intent="macro_good_morning",
+            handled=True,
+            ok=True,
+            transcript=transcript,
+            spoken_text=spoken,
+            wol_result=wol_res,
+        )
+        self.last_result = res
+        return res
+
+    def start_wake_and_queue(
+        self,
+        pcm_bytes: bytes,
+        *,
+        transcript: str = "",
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> IntentResult:
+        """
+        Phase 2B.2 Wake-and-Queue:
+        Announces PC wake, sends WoL magic packet, polls /api/health every 2s (up to 60s),
+        and automatically replays the saved WAV utterance to /api/voice once the PC is online.
+        Deduplicated via `_poll_lock` so overlapping wakes never spawn duplicate poll threads.
+        """
+        cfg = cfg or self.load_config()
+        mac = str(cfg.get("pc_mac") or "").strip()
+        broadcast = str(cfg.get("wol_broadcast") or "255.255.255.255").strip()
+        port = int(cfg.get("wol_port", 9) or 9)
+        repeat_count = int(cfg.get("wol_repeat_count", 3) or 3)
+        timeout_sec = float(cfg.get("wake_queue_timeout_sec", 60.0) or 60.0)
+        interval_sec = float(cfg.get("wake_queue_poll_interval_sec", 2.0) or 2.0)
+
+        if not self._poll_lock.acquire(blocking=False):
+            logger.info("[PiIntent] Wake-and-Queue already in progress; ignoring duplicate WoL poll.")
+            res = IntentResult(
+                intent="wake_and_queue_deduped",
+                handled=True,
+                ok=True,
+                transcript=transcript,
+            )
+            self.last_result = res
+            return res
+
+        spoken = "Your PC is off—waking it up now, and I'll run that as soon as it's online."
+        self._speak_safe_cfg(spoken, cfg)
+        wol_res = self._wol_sender(mac, broadcast=broadcast, port=port, repeat_count=repeat_count)
+        if not wol_res.ok:
+            self._poll_lock.release()
+            err_spoken = "I couldn't wake your desktop. Please check the MAC address configuration."
+            self._speak_safe_cfg(err_spoken, cfg)
+            res = IntentResult(
+                intent="wake_and_queue",
+                handled=True,
+                ok=False,
+                transcript=transcript,
+                spoken_text=err_spoken,
+                wol_result=wol_res,
+                error=wol_res.error,
+            )
+            self.last_result = res
+            return res
+
+        self._poll_stop_event.clear()
+        saved_pcm = bytes(pcm_bytes)
+
+        def _wake_queue_worker():
+            try:
+                ready = self.pc_handoff.wait_for_pc_ready(
+                    max_wait_sec=timeout_sec,
+                    poll_interval_sec=interval_sec,
+                    stop_event=self._poll_stop_event,
+                )
+                if ready.ready:
+                    if callable(self._on_pc_ready):
+                        try:
+                            self._on_pc_ready(ready)
+                        except Exception:
+                            pass
+                    fwd = self.pc_handoff.forward_voice_pcm(saved_pcm, session_id=self._session_id)
+                    if fwd.ok and fwd.status not in ("ignored_duplicate", "ignored_gaming_mode"):
+                        if fwd.session_id:
+                            self._session_id = fwd.session_id
+                        reply = fwd.reply_text or "Done."
+                        mode = self._play_kokoro_audio_b64(fwd.audio_base64)
+                        if mode == "fallback_local":
+                            self._speak_safe_cfg(reply, cfg)
+                        logger.info(f"[PiIntent] Wake-and-Queue replayed command -> {fwd.transcribed_text!r}")
+                else:
+                    logger.warning(f"[PiIntent] Wake-and-Queue did not reach PC: {ready.error}")
+            except Exception as exc:
+                logger.warning(f"[PiIntent] Wake-and-Queue worker error: {exc}")
+            finally:
+                self._poll_lock.release()
+
+        threading.Thread(target=_wake_queue_worker, daemon=True, name="PiWakeQueueWorker").start()
+        res = IntentResult(
+            intent="wake_and_queue",
+            handled=True,
+            ok=True,
+            transcript=transcript,
+            spoken_text=spoken,
+            wol_result=wol_res,
+        )
+        self.last_result = res
+        return res
+
+    def _try_ubuntu_subbrain(
+        self,
+        pcm_bytes: bytes,
+        *,
+        transcript: str = "",
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> Optional[IntentResult]:
+        """
+        Phase 2B.3 Tier-2 Fallback: Probes Ubuntu Sub-Brain (`chenserver`, 1.0s health timeout)
+        and forwards audio/transcript to `POST /subbrain/voice`.
+        If Sub-Brain returns `requires_desktop=True`, triggers Wake-and-Queue automatically.
+        """
+        cfg = cfg or self.load_config()
+        sub_url = (
+            os.environ.get("LIBRA_UBUNTU_SUBBRAIN_URL", "").strip()
+            or str(cfg.get("ubuntu_subbrain_url") or "").strip()
+        ).rstrip("/")
+        if not sub_url:
+            return None
+
+        sub_tok = (
+            os.environ.get("LIBRA_UBUNTU_SUBBRAIN_TOKEN", "").strip()
+            or str(cfg.get("ubuntu_subbrain_token") or "").strip()
+        )
+        h_timeout = float(cfg.get("ubuntu_health_timeout_sec", 1.0) or 1.0)
+        headers: Dict[str, str] = {}
+        if sub_tok:
+            headers["Authorization"] = f"Bearer {sub_tok}"
+
+        import requests
+
+        sess = self._subbrain_http if self._subbrain_http is not None else requests.Session()
+        owned = self._subbrain_http is None
+        try:
+            h_resp = sess.get(f"{sub_url}/subbrain/health", timeout=h_timeout)
+            if int(h_resp.status_code) != 200:
+                return None
+
+            files = None
+            data: Dict[str, str] = {}
+            if transcript.strip():
+                data["transcript"] = transcript.strip()
+            if pcm_bytes:
+                wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate=16000, channels=1)
+                files = {"audio": ("utterance.wav", wav_bytes, "audio/wav")}
+
+            v_resp = sess.post(
+                f"{sub_url}/subbrain/voice",
+                headers=headers,
+                files=files,
+                data=data,
+                timeout=15.0,
+            )
+            if int(v_resp.status_code) != 200:
+                return None
+            payload = v_resp.json() if hasattr(v_resp, "json") else {}
+            if not isinstance(payload, dict):
+                return None
+
+            sub_transcript = str(payload.get("transcribed_text") or transcript or "").strip()
+            if payload.get("requires_desktop") or payload.get("intent_class") == "REQUIRES_DESKTOP":
+                return self.start_wake_and_queue(pcm_bytes, transcript=sub_transcript, cfg=cfg)
+
+            reply = str(payload.get("reply_text") or "").strip()
+            audio_b64 = str(payload.get("audio_base64") or "").strip()
+            if not reply and not audio_b64:
+                return None
+
+            mode = self._play_kokoro_audio_b64(audio_b64) if audio_b64 else "fallback_local"
+            if mode == "fallback_local" and reply:
+                self._speak_safe_cfg(reply, cfg)
+            res = IntentResult(
+                intent="ubuntu_subbrain",
+                handled=True,
+                ok=True,
+                transcript=sub_transcript,
+                spoken_text=reply,
+            )
+            self.last_result = res
+            return res
+        except Exception as exc:
+            logger.warning(f"[PiIntent] Ubuntu Sub-Brain unreachable: {exc}")
+            return None
+        finally:
+            if owned and hasattr(sess, "close"):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     def capture_utterance_pcm(
         self,
@@ -342,61 +667,59 @@ class PiLocalIntentHandler:
         self.last_result = res
         return res
 
-    def forward_pcm_to_pc(self, pcm_bytes: bytes, *, transcript: str = "") -> IntentResult:
+    def forward_pcm_to_pc(self, pcm_bytes: bytes, *, transcript: str = "", wake_score: float = 1.0) -> IntentResult:
         """
-        Checks PC health over Tailscale and forwards `pcm_bytes` to `POST /api/voice`
-        when the PC is awake. When the PC is asleep, delegates to Day 11 PiOfflineFallback
-        if enabled, otherwise returns `intent='pc_offline', handled=False`.
+        3-Tier Phase 2B Routing:
+          1. Windows Main PC (`GET /api/health` 0.5s -> `POST /api/voice`)
+          2. Wake-and-Queue if PC is offline & command requires desktop
+          3. Ubuntu Sub-Brain (`chenserver`, `1.0s` health -> `POST /subbrain/voice`)
+          4. Existing Day 11 `PiOfflineFallback` (Gemini Flash) if enabled
         """
         cfg = self.load_config()
         tts_cmd = str(cfg.get("tts_command") or "espeak-ng").strip()
         out_dev = cfg.get("output_device_index")
+        pc_health_timeout = float(cfg.get("pc_health_timeout_sec", 0.5) or 0.5)
+
+        def _handle_pc_offline_chain(offline_err: str) -> IntentResult:
+            # Tier 1b: Desktop command detected locally while PC is asleep -> Wake-and-Queue!
+            if transcript and match_desktop_control_intent(transcript) and self.pc_handoff and self.pc_handoff.is_configured():
+                return self.start_wake_and_queue(pcm_bytes, transcript=transcript, cfg=cfg)
+            # Tier 2: Ubuntu Sub-Brain (chenserver)
+            sub_res = self._try_ubuntu_subbrain(pcm_bytes, transcript=transcript, cfg=cfg)
+            if sub_res is not None:
+                return sub_res
+            # Tier 3: Existing Day 11 Offline Fallback
+            fb = self._run_offline_fallback(
+                pcm_bytes=pcm_bytes,
+                transcript=transcript,
+                tts_command=tts_cmd,
+                output_device_index=out_dev,
+            )
+            if fb is not None:
+                return fb
+            res = IntentResult(
+                intent="pc_offline",
+                handled=False,
+                ok=False,
+                transcript=transcript,
+                error=offline_err,
+            )
+            self.last_result = res
+            return res
 
         if self.pc_handoff is None or not self.pc_handoff.is_configured():
-            fb = self._run_offline_fallback(
-                pcm_bytes=pcm_bytes,
-                transcript=transcript,
-                tts_command=tts_cmd,
-                output_device_index=out_dev,
-            )
-            if fb is not None:
-                return fb
-            res = IntentResult(
-                intent="pc_offline",
-                handled=False,
-                ok=False,
-                transcript=transcript,
-                error="pc_base_url is not configured.",
-            )
-            self.last_result = res
-            return res
+            return _handle_pc_offline_chain("pc_base_url is not configured.")
 
-        health = self.pc_handoff.check_pc_health()
+        health = self.pc_handoff.check_pc_health(timeout_sec=pc_health_timeout)
         if not health.online:
-            fb = self._run_offline_fallback(
-                pcm_bytes=pcm_bytes,
-                transcript=transcript,
-                tts_command=tts_cmd,
-                output_device_index=out_dev,
-            )
-            if fb is not None:
-                return fb
-            res = IntentResult(
-                intent="pc_offline",
-                handled=False,
-                ok=False,
-                transcript=transcript,
-                error=health.error or "pc_offline",
-            )
-            self.last_result = res
-            return res
+            return _handle_pc_offline_chain(health.error or "pc_offline")
 
         fwd = self.pc_handoff.forward_voice_pcm(pcm_bytes, session_id=self._session_id)
         if fwd.ok:
-            if fwd.status == "ignored_duplicate":
-                logger.info("[PiIntent] Ignored duplicate wake (Windows PC is actively handling this turn).")
+            if fwd.status in ("ignored_duplicate", "ignored_gaming_mode"):
+                logger.info(f"[PiIntent] Silently ignored Pi wake ({fwd.status}).")
                 res = IntentResult(
-                    intent="ignored_duplicate",
+                    intent=fwd.status,
                     handled=True,
                     ok=True,
                     transcript="",
@@ -405,15 +728,34 @@ class PiLocalIntentHandler:
                 )
                 self.last_result = res
                 return res
+
+            # Phase 2B.0: Noise-transcript guard for low-confidence wakes (score < 0.65)
+            eff_transcript = fwd.transcribed_text or transcript
+            if fwd.status in ("empty_audio", "unrecognized") or is_noise_transcript(eff_transcript, wake_score=wake_score):
+                logger.info(
+                    f"[PiIntent] Suppressed low-confidence/noise transcript "
+                    f"(status={fwd.status!r}, transcript={eff_transcript!r}, wake_score={wake_score:.2f})."
+                )
+                res = IntentResult(
+                    intent="ignored_noise",
+                    handled=True,
+                    ok=True,
+                    transcript=eff_transcript,
+                    spoken_text="",
+                    voice_result=fwd,
+                )
+                self.last_result = res
+                return res
+
             if fwd.session_id:
                 self._session_id = fwd.session_id
             reply = fwd.reply_text or "Done."
             playback_mode = self._play_kokoro_audio_b64(fwd.audio_base64)
             if playback_mode == "fallback_local":
-                self._speak_safe(reply, tts_command=tts_cmd, output_device_index=out_dev)
-                playback_label = "local espeak-ng"
+                self._speak_safe_cfg(reply, cfg)
+                playback_label = "local Piper/TTS"
             elif playback_mode == "kokoro_timeout":
-                playback_label = "PC Kokoro (aplay timeout; no espeak-ng fallback)"
+                playback_label = "PC Kokoro (aplay timeout; no local fallback)"
             else:
                 playback_label = "PC Kokoro (aplay)"
             logger.info(
@@ -424,7 +766,7 @@ class PiLocalIntentHandler:
                 intent="pc_voice_handoff",
                 handled=True,
                 ok=True,
-                transcript=fwd.transcribed_text or transcript,
+                transcript=eff_transcript,
                 spoken_text=reply,
                 voice_result=fwd,
             )
@@ -432,18 +774,11 @@ class PiLocalIntentHandler:
             return res
 
         if fwd.pc_offline:
-            fb = self._run_offline_fallback(
-                pcm_bytes=pcm_bytes,
-                transcript=transcript,
-                tts_command=tts_cmd,
-                output_device_index=out_dev,
-            )
-            if fb is not None:
-                return fb
+            return _handle_pc_offline_chain(fwd.error or "pc_offline")
 
         res = IntentResult(
-            intent="pc_offline" if fwd.pc_offline else "pc_voice_error",
-            handled=not fwd.pc_offline,
+            intent="pc_voice_error",
+            handled=True,
             ok=False,
             transcript=transcript,
             voice_result=fwd,
@@ -461,6 +796,8 @@ class PiLocalIntentHandler:
             logger.info("[PiIntent] Ignoring overlapping wake event while busy.")
             return False
 
+        wake_score = float(getattr(evt, "score", 1.0) or 1.0)
+
         def _worker():
             try:
                 pcm = (
@@ -470,17 +807,28 @@ class PiLocalIntentHandler:
                 )
                 if callable(self._transcriber):
                     transcript = str(self._transcriber(pcm) or "").strip()
-                    res = self.handle_transcript(transcript)
-                    if not res.handled and (
-                        (pcm and self.pc_handoff is not None and self.pc_handoff.is_configured())
-                        or (self.offline_fallback is not None and self.offline_fallback.is_enabled())
-                    ):
-                        res = self.forward_pcm_to_pc(pcm, transcript=transcript)
+                    if is_noise_transcript(transcript, wake_score=wake_score):
+                        res = IntentResult(
+                            intent="ignored_noise",
+                            handled=True,
+                            ok=True,
+                            transcript=transcript,
+                        )
+                        self.last_result = res
+                    else:
+                        res = self.handle_transcript(transcript)
+                        if not res.handled and (
+                            (pcm and self.pc_handoff is not None and self.pc_handoff.is_configured())
+                            or (self.offline_fallback is not None and self.offline_fallback.is_enabled())
+                            or bool(self.load_config().get("ubuntu_subbrain_url"))
+                        ):
+                            res = self.forward_pcm_to_pc(pcm, transcript=transcript, wake_score=wake_score)
                 elif pcm and (
                     (self.pc_handoff is not None and self.pc_handoff.is_configured())
                     or (self.offline_fallback is not None and self.offline_fallback.is_enabled())
+                    or bool(self.load_config().get("ubuntu_subbrain_url"))
                 ):
-                    res = self.forward_pcm_to_pc(pcm)
+                    res = self.forward_pcm_to_pc(pcm, wake_score=wake_score)
                 else:
                     res = IntentResult(
                         intent="wake_acknowledged",
@@ -563,12 +911,37 @@ class PiLocalIntentHandler:
             logger.warning(f"[PiIntent] Kokoro aplay failed to start (falling back to local TTS): {exc}")
             return "fallback_local"
 
-    def _speak_safe(self, text: str, *, tts_command: str, output_device_index: Optional[int]) -> None:
+    def _speak_safe_cfg(self, text: str, cfg: Dict[str, Any]) -> None:
+        self._speak_safe(
+            text,
+            tts_command=str(cfg.get("tts_command") or "espeak-ng").strip(),
+            output_device_index=cfg.get("output_device_index"),
+            piper_model=str(cfg.get("piper_model") or "en_US-amy-medium").strip(),
+            piper_http_url=str(cfg.get("piper_http_url") or "").strip(),
+        )
+
+    def _speak_safe(
+        self,
+        text: str,
+        *,
+        tts_command: str,
+        output_device_index: Optional[int],
+        piper_model: str = "en_US-amy-medium",
+        piper_http_url: str = "",
+    ) -> None:
         try:
             self._speaker(
                 text,
                 tts_command=tts_command,
+                piper_model=piper_model,
+                piper_http_url=piper_http_url,
                 output_device_index=output_device_index,
             )
+        except TypeError:
+            # Backward compatibility for simple test speaker lambdas accepting (text, **_kw)
+            try:
+                self._speaker(text, tts_command=tts_command, output_device_index=output_device_index)
+            except Exception as exc:
+                logger.warning(f"[PiIntent] Speaker confirmation error: {exc}")
         except Exception as exc:
             logger.warning(f"[PiIntent] Speaker confirmation error: {exc}")

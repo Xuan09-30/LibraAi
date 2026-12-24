@@ -22,6 +22,7 @@ DEFAULT_WAKEWORD_CONFIG: Dict[str, Any] = {
     "voice_lock_enabled": True,
     "custom_verifier_threshold": 0.30,
     "detection_threshold": 0.50,
+    "desktop_detection_threshold": 0.68,
 }
 
 
@@ -33,6 +34,7 @@ class WakeWordAssets:
     voice_lock_enabled: bool
     custom_verifier_threshold: float
     detection_threshold: float
+    desktop_detection_threshold: float = 0.68
 
 
 @dataclass
@@ -44,6 +46,7 @@ class WakeWordLoadResult:
     custom_verifier_threshold: float
     detection_threshold: float
     status_label: str
+    desktop_detection_threshold: float = 0.68
     error: str = ""
 
 
@@ -93,6 +96,10 @@ def resolve_wakeword_assets(
         detect_thresh = max(0.05, min(0.99, float(cfg.get("detection_threshold", 0.50))))
     except (TypeError, ValueError):
         detect_thresh = 0.50
+    try:
+        desktop_thresh = max(0.05, min(0.99, float(cfg.get("desktop_detection_threshold", 0.68))))
+    except (TypeError, ValueError):
+        desktop_thresh = 0.68
 
     return WakeWordAssets(
         wakeword_models=active,
@@ -101,6 +108,7 @@ def resolve_wakeword_assets(
         voice_lock_enabled=voice_lock_enabled,
         custom_verifier_threshold=verifier_thresh,
         detection_threshold=detect_thresh,
+        desktop_detection_threshold=desktop_thresh,
     )
 
 
@@ -156,6 +164,7 @@ def load_openwakeword_model(
                 verifier_path=assets.verifier_path,
                 custom_verifier_threshold=assets.custom_verifier_threshold,
                 detection_threshold=assets.detection_threshold,
+                desktop_detection_threshold=assets.desktop_detection_threshold,
                 status_label=f"{base_label} + VOICE LOCK [ONLINE]",
             )
         except Exception as ver_err:
@@ -193,6 +202,7 @@ def load_openwakeword_model(
             verifier_path="",
             custom_verifier_threshold=assets.custom_verifier_threshold,
             detection_threshold=assets.detection_threshold,
+            desktop_detection_threshold=assets.desktop_detection_threshold,
             status_label=f"{base_label} [ONLINE]",
         )
     except Exception as exc:

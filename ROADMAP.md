@@ -1,6 +1,6 @@
 # Project Libra — Continuous Master Roadmap
 
-> **Last Updated:** 2026-12-21 **Target Pace:** \~2 hours / day (flexible—finish early and roll straight into the next day/milestone) **Hardware:** Windows 11 Pro (RTX 5060 Ti 16GB VRAM, 31.8GB RAM) · Ubuntu Server (`chenserver`, Tailscale `100.87.162.69`) · Raspberry Pi 4 (Mic + Speaker) · Main PC Webcam **Cloud Budget:** \$80 USD Google Cloud / Gemini credits (claimed in rolling \$10 / RM120 cycles) **Coding Harness:** Antigravity (`AGENTS.md` with curated `pstack` workflow rules)
+> **Last Updated:** 2026-12-24 **Target Pace:** \~2 hours / day (flexible—finish early and roll straight into the next day/milestone) **Hardware:** Windows 11 Pro (RTX 5060 Ti 16GB VRAM, 31.8GB RAM) · Ubuntu Server (`chenserver`, Tailscale `100.87.162.69`) · Raspberry Pi 4 (Lenovo Erazer K30 USB Mic + S2816 USB Speaker) · Main PC Webcam **Cloud Budget:** \$80 USD Google Cloud / Gemini credits (claimed in rolling \$10 / RM120 cycles) **Coding Harness:** Antigravity (`AGENTS.md` with curated `pstack` workflow rules)
 
 ---
 
@@ -39,7 +39,7 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
 
 ## 3. Scope Decisions (Prioritize vs. Freeze vs. Skip)
 
-* **Prioritize:** Local-first Ubuntu stability, Gemini Observer/Coach loop, Multi-user Web + Tailscale Tier 0 security, `Alt+Space` Spotlight fix, Pi 4 Voice/WoL node, Main PC Camera tool, `chenserver` Cockpit + Nginx Proxy Manager, Netflix-style ML Jellyfin automation.
+* **Prioritize:** Local-first Ubuntu stability, Gemini Observer/Coach loop, Multi-user Web + Tailscale Tier 0 security, `Alt+Space` Spotlight fix, Pi 4 Voice/WoL node & 3-Tier Room-Scale Voice Architecture (Pi 4 → Ubuntu Sub-Brain → Windows Main Brain), Main PC Camera tool, `chenserver` Cockpit + Nginx Proxy Manager, Netflix-style ML Jellyfin automation.
 * **Freeze (Do NOT touch or build on unless unblocked):** `core/mcp_client.py`, `core/idle_daemon.py`, `core/workspaces.py`, `tools/computer_use_agent.py`, `ui/floating_widget.py`, and `SkillForge` raw `exec()` (disabled until Phase 4 Docker sandboxing).
 * **Skipped / Dropped:** Proxmox, AWS Amplify, `gemma4:26b-a4b`, `Magnitude`, `Strata`, `omp` (Oh My Pi — Antigravity is already the harness), `karpathy/nanochat`.
 
@@ -84,9 +84,34 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
 * \[x\] **Day 9 (Done) — Voice → Wake-on-LAN ("Open My Desktop"):** Added UDP Wake-on-LAN magic packet sender & local speaker confirmation (`pi_node/wol.py`), lightweight non-blocking local intent handler (`pi_node/intent_handler.py`) wired into `pi_node/wakeword_service.py`'s `on_wake(WakeEvent)` hook (+ `--test-wol` CLI check), and `pi_node` config defaults in `config.json` (130/130 pytest passed).
 * \[x\] **Day 10 (Done) — Pi 4 → PC Handoff & Readiness Poll:** Added Tailscale PC handoff client (`pi_node/pc_handoff.py`) with `/api/health` readiness polling, in-memory WAV packaging, and `/api/voice` utterance forwarding; wired non-blocking post-WoL readiness announcement (*"Desktop is ready."*) and awake-PC voice forwarding into `pi_node/intent_handler.py` (+ `--check-pc` CLI flag in `pi_node/wakeword_service.py`; 136/136 pytest passed).
 * \[x\] **Day 11 (Done) — Pi 4 Offline Fallback (PC Asleep):** Added opt-in Gemini Flash offline fallback (`pi_node/offline_fallback.py`, supporting Vertex AI & AI Studio plus direct WAV audio + text Q&A, with clean quota-exhausted/offline spoken notices) wired into `pi_node/intent_handler.py` strictly when the PC is asleep (`pc_offline`), updated `pi_node/requirements-pi.txt` & `pi_node/README.md` for one-shot Days 8–11 Pi 4 deployment, and added `--test-offline` CLI check (140/140 pytest passed).
+* \[x\] **Day 11b (Done) — Pi 4 Hardware Audio, Kokoro Dynamic Timeout, `pi_node` Scope & Wake Arbitration (`5a0e6dd`):**
+  1. \[x\] Locked `/etc/asound.conf` to Lenovo Erazer K30 (`dsnoop` capture) + `S2816` USB speaker playback.
+  2. \[x\] Replaced hardcoded 30s `aplay` timeout in `pi_node/intent_handler.py` with dynamic WAV-duration timeout (`max(60.0, dur + 15.0)`) and disabled `espeak-ng` fallback on `TimeoutExpired`.
+  3. \[x\] Unblocked trusted `X-Libra-Client: pi_node` + Host Bearer token requests in `web/server.py` (`client_scope = "local_desktop"`) so desktop tools (e.g., `Open Notepad`) work through Tailscale Funnel while keeping public web requests sandboxed.
+  4. \[x\] Added `core/wake_arbitrator.py` wired into `ui/gui.py` and `web/server.py` so desk-distance wake words suppress duplicate Pi 4 replies (`ignored_duplicate`, 5s cooldown; 88/88 pytest passed).
 * \[ \] **Day 12 — Main PC Camera Tool (Local-First):** Add an opt-in `camera_snapshot` tool (`opencv-python`) in Libra that captures a frame on demand and runs **local `qwen2.5vl:7b`** first (escalating to Gemini Coach only if the user asks for deeper visual analysis).
 * \[ \] **Day 13 — Weekly Gemini Coach Audit Script:** Build a small script that feeds the week's failed `ubuntu_agent_audit.jsonl` traces to Gemini to generate suggested prompt/skill improvements for your local models.
 * \[ \] **Day 14 — End-to-End Integration + Credit Check:** Test Pi 4 → WoL → Libra → Camera flow; claim your next \$10 credit if your RM120 hold has cleared.
+
+---
+
+### Phase 2B (Room-Scale JARVIS Upgrade): 3-Tier Voice Brain & Bedside Automation
+
+*Goal: Evolve Pi 4 + Ubuntu (`chenserver`) + Windows PC into a seamless 3-tier room-scale assistant that works from bed whether your Windows PC is awake, asleep, or shut down.*
+
+* \[x\] **Milestone 2B.1 (Done) — Polish Bedside-Awake Routing (PC Awake, Far from Desk Mic) & Gaming Shield Guard:**
+  1. \[x\] Verified `POST /api/voice` with `X-Libra-Client: pi_node` returns `audio_base64` only (never plays on Windows PC speakers), added `pi_node.suppress_during_gaming_shield` (`ignored_gaming_mode` + `tts_unavailable` flag), and added low-confidence Whisper noise-transcript suppression (`score < 0.65`).
+  2. \[x\] Made desk vs. bed wake thresholds independently configurable (`wakeword.desktop_detection_threshold = 0.68` in `ui/gui.py`, `pi_node.wakeword_threshold = 0.50` in `pi_node/wakeword_service.py`).
+* \[ \] **Milestone 2B.2 — "Wake-and-Queue" for Offline/Asleep PC Commands:**
+  1. \[ \] Enable BIOS Wake-on-PCI-E/PME and disable Windows Fast Startup so WoL wakes from full cold shutdown as well as Sleep (manual BIOS/Windows hardware step).
+  2. \[x\] Implemented deduped Wake-and-Queue in `pi_node/intent_handler.py` & `pi_node/pc_handoff.py`: announces wake, sends WoL, polls `/api/health` (2s interval, 60s timeout), and automatically replays the saved WAV utterance to `/api/voice` with Kokoro playback once online.
+* \[x\] **Milestone 2B.3 (Done) — Ubuntu Sub-Brain (`chenserver`) + Piper TTS + Fast-Path Weather:**
+  1. \[x\] Added Piper TTS priority chain (`piper_http_url` → local `piper` CLI → `espeak-ng` last resort) in `pi_node/wol.py` & `pi_node/requirements-pi.txt`, plus Tailscale-bound `remote_node/sub_brain.py` (`GET /subbrain/health`, `POST /subbrain/voice`) and 3-tier routing (Windows PC `0.5s` → Ubuntu Sub-Brain `1.0s` → Offline Fallback).
+  2. \[x\] Added `SIMPLE_QA` / `REQUIRES_DESKTOP` / `NEEDS_MAIN_BRAIN` complexity classification in `remote_node/sub_brain.py`.
+  3. \[x\] Added fast-path Open-Meteo weather/time shortcut (`fetch_fast_weather` in `pi_node/pc_handoff.py`, wired into `remote_node/sub_brain.py` and `"good morning"` macro).
+* \[ \] **Milestone 2B.4 — Bedside Macros & Speaker Voice Lock:**
+  1. \[x\] Added **"good night"** (calls trusted `pi_node`-only `POST /api/system/sleep` on Windows + lowers Pi ALSA volume to 25%) and **"good morning"** (sends WoL + speaks fast Open-Meteo KL weather forecast) macros in `pi_node/intent_handler.py` & `web/server.py` (96/96 pytest passed).
+  2. \[ \] Train and deploy `Hey_Libra_verifier.pkl` (`voice_lock=True`) via `scripts/train_voice_verifier.py` on live voice clips (manual recording step; loader & startup guidance ready in `pi_node/wakeword_service.py`).
 
 ---
 
@@ -124,7 +149,8 @@ Keep only the models that have a distinct role in Libra's VRAM budget, and delet
 
 ### Discovered Issues
 
-* **2026-12-21 — [RESOLVED] Ollama Server `OLLAMA_MODELS` Misconfigured (`C:\Users\chenx`):** `%LOCALAPPDATA%\Ollama\db.sqlite` had `settings.models = 'C:\Users\chenx'`, causing `ollama list` and `GET /api/tags` to return empty and creating empty `C:\Users\chenx\blobs` & `C:\Users\chenx\manifests`. Updated `settings.models` to `C:\Users\chenx\.ollama\models`, removed the empty stray folders, and verified all remaining models load at 100% GPU.
+* **2026-12-21 — \[RESOLVED\] Ollama Server `OLLAMA_MODELS` Misconfigured (`C:\Users\chenx`):** `%LOCALAPPDATA%\Ollama\db.sqlite` had `settings.models = 'C:\Users\chenx'`, causing `ollama list` and `GET /api/tags` to return empty and creating empty `C:\Users\chenx\blobs` & `C:\Users\chenx\manifests`. Updated `settings.models` to `C:\Users\chenx\.ollama\models`, removed the empty stray folders, and verified all remaining models load at 100% GPU.
+* **2026-12-24 — \[RESOLVED\] Pi 4 Kokoro 30s Cutoff, `pi_node` Sandbox Block & Dual-Mic Collisions (`5a0e6dd`):** Fixed hardcoded 30s `aplay` timeout in `pi_node/intent_handler.py` (now dynamic from WAV duration with no `espeak-ng` fallback on timeout), whitelisted `X-Libra-Client: pi_node` + Host Bearer token in `web/server.py` for local desktop tool execution, and added `core/wake_arbitrator.py` to suppress duplicate Pi replies when the Windows desk mic triggers.
 
 ### Future Phases / Ideas
 

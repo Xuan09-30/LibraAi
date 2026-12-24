@@ -1,0 +1,337 @@
+"""
+Project Libra — Ubuntu Sub-Brain Voice Fallback Service (Phase 2B.3).
+
+Designed to run on `chenserver` (100.87.162.69, Tailscale/loopback bound) when
+the Windows Main PC is asleep/off:
+  - `GET /subbrain/health` — fast health probe (<1s)
+  - `POST /subbrain/voice` — transcribes WAV via faster-whisper (`tiny`/`base`),
+    classifies intent into:
+      * `SIMPLE_QA`        (Fast-Path Open-Meteo weather/time <2s, or small local Ollama e.g. `qwen3:1.7b`)
+      * `REQUIRES_DESKTOP` (returns `requires_desktop=True` so Pi 4 triggers Wake-and-Queue)
+      * `NEEDS_MAIN_BRAIN` (replies "My main brain is asleep right now—want me to wake your PC?")
+    and synthesizes reply audio via local Piper TTS when available.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hmac
+import ipaddress
+import io
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+import wave
+from typing import Any, Callable, Dict, Optional
+
+import numpy as np
+import requests
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
+
+from pi_node.pc_handoff import fetch_fast_weather
+
+logger = logging.getLogger("libra.sub_brain")
+
+DEFAULT_SUBBRAIN_PORT = 8795
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+DEFAULT_OLLAMA_MODEL = "qwen3:1.7b"
+DEFAULT_CITY = "Kuala Lumpur"
+
+_THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+
+_WEATHER_RE = re.compile(
+    r"\b(?:weather|rain|raining|umbrella|forecast|temperature|hot|humid|storm|sunny|cloudy)\b",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(
+    r"\b(?:what\s+time\s+is\s+it|current\s+time|tell\s+me\s+the\s+time|what(?:'s|\s+is)\s+the\s+date|what\s+day\s+is\s+it)\b",
+    re.IGNORECASE,
+)
+_DESKTOP_CONTROL_RE = re.compile(
+    r"\b(?:open|launch|start|close|quit|kill|minimize|maximize|switch\s+to|focus)\s+"
+    r"(?:spotify|notepad|chrome|firefox|discord|steam|valorant|vscode|vs\s*code|code|calculator|explorer|obs|blender|word|excel|terminal|browser)\b"
+    r"|\b(?:type|click|press|take\s+a?\s*screenshot|play\s+.+\s+on\s+(?:my\s+)?(?:pc|desktop|computer|spotify))\b",
+    re.IGNORECASE,
+)
+_MAIN_BRAIN_RE = re.compile(
+    r"\b(?:deep\s+research|refactor|debug\s+my\s+code|analyze\s+(?:this|my)\s+(?:pdf|document|repo|codebase)|"
+    r"write\s+a\s+(?:full|complete)\s+(?:app|script|program)|search\s+my\s+(?:files|vault|notes))\b",
+    re.IGNORECASE,
+)
+
+
+def is_allowed_subbrain_bind_host(host: str) -> bool:
+    """S3-aligned bind guard: allows only loopback or Tailscale CGNAT (100.64.0.0/10)."""
+    clean = str(host or "").strip().lower()
+    if clean in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        return ip.is_loopback or (ip in ipaddress.ip_network("100.64.0.0/10"))
+    except ValueError:
+        return False
+
+
+def classify_subbrain_intent(transcript: str) -> str:
+    """
+    Classifies a voice transcript into one of:
+      - `REQUIRES_DESKTOP` (needs Windows PC -> triggers Pi 4 Wake-and-Queue)
+      - `NEEDS_MAIN_BRAIN` (heavy task -> offer to wake Main PC)
+      - `SIMPLE_QA`        (fast-path weather/time or small local Ollama)
+    """
+    clean = str(transcript or "").strip()
+    if not clean:
+        return "SIMPLE_QA"
+    if _DESKTOP_CONTROL_RE.search(clean):
+        return "REQUIRES_DESKTOP"
+    if _MAIN_BRAIN_RE.search(clean):
+        return "NEEDS_MAIN_BRAIN"
+    return "SIMPLE_QA"
+
+
+def _strip_think_tags(text: str) -> str:
+    return _THINK_TAG_RE.sub("", str(text or "")).strip()
+
+
+def _wav_bytes_to_float32_16k(wav_bytes: bytes) -> np.ndarray:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            raw = wf.readframes(wf.getnframes())
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if wf.getnchannels() > 1:
+                arr = arr.reshape(-1, wf.getnchannels()).mean(axis=1)
+            return arr
+    except Exception:
+        return np.array([], dtype=np.float32)
+
+
+def synthesize_piper_wav_b64(text: str, *, piper_model: str = "en_US-amy-medium", timeout_sec: float = 12.0) -> str:
+    """Synthesizes WAV audio via local Piper CLI and returns base64 string (or '' if unavailable)."""
+    clean = str(text or "").strip()
+    piper_bin = shutil.which("piper")
+    if not (clean and piper_bin and piper_model):
+        return ""
+    try:
+        proc = subprocess.run(
+            [piper_bin, "--model", str(piper_model), "--output_file", "-"],
+            input=clean.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout_sec,
+            check=True,
+        )
+        if proc.stdout:
+            return base64.b64encode(proc.stdout).decode("ascii")
+    except Exception as exc:
+        logger.warning(f"[SubBrain] Piper synthesis skipped: {exc}")
+    return ""
+
+
+def _answer_fast_path(
+    transcript: str,
+    *,
+    default_city: str = DEFAULT_CITY,
+    weather_fn: Optional[Callable[[str], str]] = None,
+) -> Optional[str]:
+    """Handles weather and time/date queries in <2s without web search or LLM latency."""
+    if _WEATHER_RE.search(transcript):
+        fn = weather_fn or (lambda city: fetch_fast_weather(city=city, timeout_sec=2.5))
+        return fn(default_city)
+    if _TIME_RE.search(transcript):
+        now = datetime.datetime.now()
+        return f"It is currently {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d')}."
+    return None
+
+
+def _query_local_ollama(
+    transcript: str,
+    *,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    model: str = DEFAULT_OLLAMA_MODEL,
+    default_city: str = DEFAULT_CITY,
+    timeout_sec: float = 12.0,
+) -> str:
+    payload = {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "options": {"num_predict": 120, "temperature": 0.4},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    f"You are Libra's lightweight Ubuntu sub-brain (location: {default_city}). "
+                    "Answer in 1 to 2 crisp, natural spoken sentences with no markdown."
+                ),
+            },
+            {"role": "user", "content": transcript},
+        ],
+    }
+    resp = requests.post(ollama_url, json=payload, timeout=timeout_sec)
+    resp.raise_for_status()
+    data = resp.json()
+    content = (data.get("message") or {}).get("content") or ""
+    cleaned = _strip_think_tags(content)
+    return cleaned or "I'm not sure about that right now."
+
+
+def create_subbrain_app(
+    *,
+    token: str = "",
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    default_city: str = DEFAULT_CITY,
+    piper_model: str = "en_US-amy-medium",
+    transcriber: Optional[Callable[[np.ndarray], str]] = None,
+    llm_fn: Optional[Callable[[str], str]] = None,
+    weather_fn: Optional[Callable[[str], str]] = None,
+    tts_fn: Optional[Callable[[str], str]] = None,
+) -> FastAPI:
+    app = FastAPI(title="Project Libra Ubuntu Sub-Brain", docs_url=None, redoc_url=None)
+    expected_token = str(token or os.environ.get("SUBBRAIN_TOKEN", "")).strip()
+
+    def _require_optional_auth(authorization: Optional[str] = Header(None)) -> None:
+        if not expected_token:
+            return
+        provided = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            provided = authorization[7:].strip()
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            raise HTTPException(status_code=401, detail="Unauthorized sub-brain request.")
+
+    def _default_transcribe(audio_np: np.ndarray) -> str:
+        if audio_np.size == 0:
+            return ""
+        try:
+            from faster_whisper import WhisperModel
+
+            mdl_name = os.environ.get("SUBBRAIN_WHISPER_MODEL", "tiny")
+            model = getattr(app.state, "_whisper_model", None)
+            if model is None:
+                model = WhisperModel(mdl_name, device="cpu", compute_type="int8")
+                app.state._whisper_model = model
+            segments, _ = model.transcribe(audio_np, beam_size=1)
+            return " ".join(seg.text.strip() for seg in segments).strip()
+        except Exception as exc:
+            logger.warning(f"[SubBrain] Whisper transcription failed: {exc}")
+            return ""
+
+    stt_callable = transcriber or _default_transcribe
+    llm_callable = llm_fn or (
+        lambda q: _query_local_ollama(q, ollama_url=ollama_url, model=ollama_model, default_city=default_city)
+    )
+    tts_callable = tts_fn or (lambda txt: synthesize_piper_wav_b64(txt, piper_model=piper_model))
+
+    @app.get("/subbrain/health")
+    async def get_subbrain_health():
+        return {
+            "status": "ok",
+            "service": "libra_subbrain",
+            "model": ollama_model,
+            "default_city": default_city,
+            "timestamp": time.time(),
+        }
+
+    @app.post("/subbrain/voice", dependencies=[Depends(_require_optional_auth)])
+    async def post_subbrain_voice(
+        audio: Optional[UploadFile] = File(None),
+        transcript: Optional[str] = Form(None),
+    ):
+        t0 = time.perf_counter()
+        text = str(transcript or "").strip()
+        if not text and audio is not None:
+            try:
+                raw_bytes = await audio.read()
+                if raw_bytes:
+                    audio_np = _wav_bytes_to_float32_16k(raw_bytes)
+                    text = str(stt_callable(audio_np) or "").strip()
+            finally:
+                try:
+                    await audio.close()
+                except Exception:
+                    pass
+
+        if not text:
+            return JSONResponse({
+                "status": "unrecognized",
+                "intent_class": "SIMPLE_QA",
+                "requires_desktop": False,
+                "transcribed_text": "",
+                "reply_text": "",
+                "audio_base64": "",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            })
+
+        intent_class = classify_subbrain_intent(text)
+        if intent_class == "REQUIRES_DESKTOP":
+            return JSONResponse({
+                "status": "requires_desktop",
+                "intent_class": "REQUIRES_DESKTOP",
+                "requires_desktop": True,
+                "transcribed_text": text,
+                "reply_text": "",
+                "audio_base64": "",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            })
+
+        if intent_class == "NEEDS_MAIN_BRAIN":
+            reply = "My main brain is asleep right now—want me to wake your PC?"
+            audio_b64 = tts_callable(reply)
+            return JSONResponse({
+                "status": "needs_main_brain",
+                "intent_class": "NEEDS_MAIN_BRAIN",
+                "requires_desktop": False,
+                "transcribed_text": text,
+                "reply_text": reply,
+                "audio_base64": audio_b64,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            })
+
+        # SIMPLE_QA: Fast-path weather/time first (<2s), else small local Ollama
+        fast_reply = _answer_fast_path(text, default_city=default_city, weather_fn=weather_fn)
+        fast_path = fast_reply is not None
+        if fast_reply is not None:
+            reply = fast_reply
+        else:
+            try:
+                reply = str(llm_callable(text) or "").strip() or "I couldn't find a quick answer for that."
+            except Exception as exc:
+                logger.warning(f"[SubBrain] Local Ollama error: {exc}")
+                reply = "My main brain is asleep and my local sub-brain is busy right now."
+
+        audio_b64 = tts_callable(reply)
+        return JSONResponse({
+            "status": "success",
+            "intent_class": "SIMPLE_QA",
+            "requires_desktop": False,
+            "fast_path": fast_path,
+            "transcribed_text": text,
+            "reply_text": reply,
+            "audio_base64": audio_b64,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        })
+
+    return app
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    bind_host = os.environ.get("SUBBRAIN_HOST", "127.0.0.1").strip()
+    bind_port = int(os.environ.get("SUBBRAIN_PORT", str(DEFAULT_SUBBRAIN_PORT)))
+    if not is_allowed_subbrain_bind_host(bind_host) and os.environ.get("SUBBRAIN_ALLOW_UNSAFE_BIND") != "1":
+        raise SystemExit(
+            f"Refusing to bind Ubuntu Sub-Brain on non-Tailscale/non-loopback host {bind_host!r}. "
+            "Use 127.0.0.1 or your Tailscale 100.x.y.z IP."
+        )
+    app = create_subbrain_app(
+        ollama_url=os.environ.get("SUBBRAIN_OLLAMA_URL", DEFAULT_OLLAMA_URL),
+        ollama_model=os.environ.get("SUBBRAIN_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
+        default_city=os.environ.get("SUBBRAIN_DEFAULT_CITY", DEFAULT_CITY),
+        piper_model=os.environ.get("SUBBRAIN_PIPER_MODEL", "en_US-amy-medium"),
+    )
+    uvicorn.run(app, host=bind_host, port=bind_port)

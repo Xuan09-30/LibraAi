@@ -70,6 +70,7 @@ class VoiceForwardResult:
     action: str = ""
     session_id: str = ""
     audio_base64: str = ""
+    tts_unavailable: bool = False
     pc_offline: bool = False
     error: str = ""
 
@@ -84,9 +85,9 @@ class PiPCHandoffClient:
         config_path: str = "config.json",
         pc_base_url: Optional[str] = None,
         pc_access_token: Optional[str] = None,
-        health_timeout_sec: float = 3.0,
-        wake_poll_timeout_sec: float = 90.0,
-        wake_poll_interval_sec: float = 3.0,
+        health_timeout_sec: float = 0.5,
+        wake_poll_timeout_sec: float = 60.0,
+        wake_poll_interval_sec: float = 2.0,
         voice_timeout_sec: float = 45.0,
         http_client: Optional[Any] = None,
     ):
@@ -333,6 +334,7 @@ class PiPCHandoffClient:
                 action=str(payload.get("action") or ""),
                 session_id=str(payload.get("session_id") or session_id or ""),
                 audio_base64=str(payload.get("audio_base64") or "").strip(),
+                tts_unavailable=bool(payload.get("tts_unavailable", False)),
             )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as net_err:
             return VoiceForwardResult(
@@ -348,3 +350,91 @@ class PiPCHandoffClient:
                     sess.close()
                 except Exception:
                     pass
+
+    def sleep_pc(self, *, timeout_sec: float = 5.0) -> Dict[str, Any]:
+        """Calls trusted Pi 4-only `POST /api/system/sleep` on the Windows Main PC."""
+        cfg = self._resolve_config()
+        base_url = cfg["pc_base_url"]
+        token = cfg["pc_access_token"]
+        if not base_url:
+            return {"ok": False, "error": "pc_base_url is not configured."}
+
+        headers: Dict[str, str] = {"X-Libra-Client": "pi_node"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        sess, owned = self._get_session()
+        try:
+            resp = sess.post(f"{base_url}/api/system/sleep", headers=headers, timeout=float(timeout_sec))
+            if int(resp.status_code) == 200:
+                data = resp.json() if hasattr(resp, "json") else {}
+                return {"ok": True, "status": data.get("status", "sleeping"), "message": data.get("message", "")}
+            return {"ok": False, "status_code": int(resp.status_code), "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if owned and hasattr(sess, "close"):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+
+def fetch_fast_weather(
+    city: str = "Kuala Lumpur",
+    *,
+    latitude: float = 3.1390,
+    longitude: float = 101.6869,
+    timeout_sec: float = 3.0,
+    http_client: Optional[Any] = None,
+) -> str:
+    """
+    Fast-path Open-Meteo weather summary (<2s, no web search) for Kuala Lumpur or configured city.
+    Returns a crisp 1-2 sentence spoken summary including temperature and next-6h rain probability.
+    """
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={latitude}&longitude={longitude}"
+        "&current=temperature_2m,weather_code"
+        "&hourly=precipitation_probability"
+        "&forecast_days=1&timezone=auto"
+    )
+    sess = http_client if http_client is not None else requests.Session()
+    owned = http_client is None
+    try:
+        resp = sess.get(url, timeout=float(timeout_sec))
+        if int(resp.status_code) != 200:
+            return f"I couldn't fetch the latest weather for {city} right now."
+        data = resp.json() if hasattr(resp, "json") else {}
+        cur = data.get("current", {}) if isinstance(data, dict) else {}
+        temp = cur.get("temperature_2m")
+        wcode = int(cur.get("weather_code", 0) or 0)
+        hourly_probs = (data.get("hourly") or {}).get("precipitation_probability") or []
+        rain_max = max((int(p or 0) for p in hourly_probs[:6]), default=0)
+
+        cond = "clear"
+        if wcode in (1, 2, 3):
+            cond = "partly cloudy"
+        elif wcode in (45, 48):
+            cond = "foggy"
+        elif 51 <= wcode <= 67 or 80 <= wcode <= 82:
+            cond = "rainy"
+        elif wcode >= 95:
+            cond = "stormy"
+
+        temp_str = f"{round(float(temp))} degrees Celsius" if temp is not None else "mild"
+        if rain_max >= 50:
+            rain_str = f"There is a {rain_max} percent chance of rain in the next few hours."
+        elif rain_max >= 20:
+            rain_str = f"Rain chance is around {rain_max} percent."
+        else:
+            rain_str = "Rain looks unlikely in the next few hours."
+        return f"In {city}, it is currently {temp_str} and {cond}. {rain_str}"
+    except Exception:
+        return f"I couldn't reach the weather service for {city} right now."
+    finally:
+        if owned and hasattr(sess, "close"):
+            try:
+                sess.close()
+            except Exception:
+                pass

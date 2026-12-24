@@ -418,7 +418,7 @@ def test_pi_plays_pc_kokoro_wav_via_aplay_and_falls_back_on_error(tmp_path, monk
 
     assert res2.ok is True
     assert spoken_fallback == ["Opening Spotify now."]
-    assert any("local espeak-ng" in r.message for r in caplog.records)
+    assert any("local Piper/TTS" in r.message for r in caplog.records)
 
 
 def test_web_server_api_voice_trusts_pi_node_but_sandboxes_public_funnel(tmp_path, monkeypatch):
