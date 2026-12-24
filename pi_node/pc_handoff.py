@@ -68,6 +68,7 @@ class VoiceForwardResult:
     reply_text: str = ""
     action: str = ""
     session_id: str = ""
+    audio_base64: str = ""
     pc_offline: bool = False
     error: str = ""
 
@@ -284,7 +285,7 @@ class PiPCHandoffClient:
 
         wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate=sample_rate, channels=1)
         url = f"{base_url}/api/voice"
-        headers: Dict[str, str] = {}
+        headers: Dict[str, str] = {"X-Libra-Client": "pi_node"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
@@ -329,6 +330,7 @@ class PiPCHandoffClient:
                 reply_text=str(payload.get("reply_text") or payload.get("voice_response") or "").strip(),
                 action=str(payload.get("action") or ""),
                 session_id=str(payload.get("session_id") or session_id or ""),
+                audio_base64=str(payload.get("audio_base64") or "").strip(),
             )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as net_err:
             return VoiceForwardResult(

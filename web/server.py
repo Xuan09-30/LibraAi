@@ -5,6 +5,7 @@ import sys
 import html
 import hmac
 import hashlib
+import ipaddress
 import json
 import time
 import secrets
@@ -4330,17 +4331,48 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         role_audio = str(auth.get("role", "guest")).lower()
         user_email = str(auth.get("email") or "").strip().lower()
         req_audio_scope = (client_scope or request.query_params.get("client_scope", "")).strip().lower()
+
+        # Trusted Pi 4 edge node detection:
+        # Requires valid Host Bearer master_token AND non-proxied direct request
+        # with either `X-Libra-Client: pi_node` or peer IP in Tailscale CGNAT (100.64.0.0/10).
+        # Untrusted public Funnel / reverse-proxied requests stay strictly sandboxed in `remote_host`.
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        has_bearer_master = (
+            role_audio == "host"
+            and auth.get("method") == "master_token"
+            and auth_hdr.lower().startswith("bearer ")
+        )
+        is_public_proxied = bool(
+            request.headers.get("x-forwarded-for")
+            or request.headers.get("x-forwarded-host")
+            or request.headers.get("cf-connecting-ip")
+        )
+        is_pi_header = (request.headers.get("x-libra-client") or "").strip().lower() == "pi_node"
+        peer_ip_raw = request.client.host if getattr(request, "client", None) else ""
+        is_tailscale_peer = False
+        if peer_ip_raw:
+            try:
+                is_tailscale_peer = ipaddress.ip_address(peer_ip_raw) in ipaddress.ip_network("100.64.0.0/10")
+            except ValueError:
+                is_tailscale_peer = False
+        is_trusted_pi_node = bool(
+            has_bearer_master and (not is_public_proxied) and (is_pi_header or is_tailscale_peer)
+        )
+
         if role_audio != "host" and req_audio_scope and req_audio_scope != "remote_web":
             raise HTTPException(
                 status_code=403,
                 detail="Forbidden: client_scope is derived server-side; remote users cannot request privileged scope."
             )
-        if req_audio_scope == "local_desktop" and auth.get("method") != "localhost_direct":
+        if req_audio_scope == "local_desktop" and auth.get("method") != "localhost_direct" and not is_trusted_pi_node:
             raise HTTPException(
                 status_code=403,
                 detail="Forbidden: 'local_desktop' scope cannot be set from a remote request body."
             )
-        scope = "remote_host" if role_audio == "host" else "remote_web"
+        if is_trusted_pi_node:
+            scope = "local_desktop"
+        else:
+            scope = "remote_host" if role_audio == "host" else "remote_web"
 
         client_ip = _resolve_client_ip(request)
         _enforce_rate_limit(f"voice_ip:{client_ip}")

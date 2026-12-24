@@ -12,9 +12,11 @@ Day 8 `PiWakeWordService` audio loop:
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
+import subprocess
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
@@ -96,6 +98,7 @@ class PiLocalIntentHandler:
         audio_capturer: Optional[Callable[[], bytes]] = None,
         wol_sender: Optional[Callable[..., WolResult]] = None,
         speaker: Optional[Callable[..., bool]] = None,
+        kokoro_player: Optional[Callable[[bytes], bool]] = None,
         pc_handoff: Optional[PiPCHandoffClient] = None,
         offline_fallback: Optional[PiOfflineFallback] = None,
         enable_wake_readiness_poll: bool = True,
@@ -108,6 +111,7 @@ class PiLocalIntentHandler:
         self._audio_capturer = audio_capturer
         self._wol_sender = wol_sender or send_wol_packet
         self._speaker = speaker or speak_local
+        self._kokoro_player = kokoro_player or self._play_wav_via_aplay
         self.pc_handoff = pc_handoff or PiPCHandoffClient(
             project_root=project_root,
             config_path=config_path,
@@ -390,7 +394,13 @@ class PiLocalIntentHandler:
             if fwd.session_id:
                 self._session_id = fwd.session_id
             reply = fwd.reply_text or "Done."
-            self._speak_safe(reply, tts_command=tts_cmd, output_device_index=out_dev)
+            played_kokoro = self._play_kokoro_audio_b64(fwd.audio_base64)
+            if not played_kokoro:
+                self._speak_safe(reply, tts_command=tts_cmd, output_device_index=out_dev)
+            logger.info(
+                f"[PiIntent] PC voice handoff | transcribed={fwd.transcribed_text!r} | "
+                f"playback={'PC Kokoro (aplay)' if played_kokoro else 'local espeak-ng'}"
+            )
             res = IntentResult(
                 intent="pc_voice_handoff",
                 handled=True,
@@ -478,6 +488,31 @@ class PiLocalIntentHandler:
 
         threading.Thread(target=_worker, daemon=True, name="PiIntentWorker").start()
         return True
+
+    @staticmethod
+    def _play_wav_via_aplay(wav_bytes: bytes) -> bool:
+        """Plays decoded Kokoro WAV bytes directly through ALSA via `aplay -q -`."""
+        subprocess.run(
+            ["aplay", "-q", "-"],
+            input=wav_bytes,
+            check=True,
+            timeout=30.0,
+        )
+        return True
+
+    def _play_kokoro_audio_b64(self, audio_b64: str) -> bool:
+        """Decodes base64 WAV audio from PC `/api/voice` and plays it via ALSA; returns False on any failure."""
+        clean = str(audio_b64 or "").strip()
+        if not clean:
+            return False
+        try:
+            wav_bytes = base64.b64decode(clean, validate=True)
+            if not wav_bytes:
+                return False
+            return bool(self._kokoro_player(wav_bytes))
+        except Exception as exc:
+            logger.warning(f"[PiIntent] Kokoro aplay playback failed (falling back to local TTS): {exc}")
+            return False
 
     def _speak_safe(self, text: str, *, tts_command: str, output_device_index: Optional[int]) -> None:
         try:

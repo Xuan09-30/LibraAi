@@ -323,3 +323,167 @@ def test_non_wol_utterance_forwards_to_awake_pc_or_reports_offline(tmp_path):
     assert got2[0].intent == "pc_offline"
     assert got2[0].handled is False
     assert got2[0].ok is False
+
+
+# ---------------------------------------------------------------------------
+# 5. PC Kokoro Audio Playback via aplay + Trusted Pi 4 Scope on /api/voice
+# ---------------------------------------------------------------------------
+
+
+def test_pi_plays_pc_kokoro_wav_via_aplay_and_falls_back_on_error(tmp_path, monkeypatch, caplog):
+    import base64
+    import logging
+    import subprocess
+    import types
+    import pi_node.intent_handler as ih_mod
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient, pcm_to_wav_bytes
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"pi_node": {"pc_base_url": "http://100.64.0.10:8765", "pc_access_token": "tok123"}}),
+        encoding="utf-8",
+    )
+    pcm = (np.ones(1600, dtype=np.int16) * 500).tobytes()
+    kokoro_wav = pcm_to_wav_bytes(pcm, sample_rate=24000)
+    kokoro_b64 = base64.b64encode(kokoro_wav).decode("ascii")
+
+    sent_headers: Dict[str, Any] = {}
+
+    class FakeHTTPWithKokoro:
+        def get(self, url, timeout=3.0):
+            return _FakeResponse(200, {"status": "ok", "version": "12.0.0"})
+
+        def post(self, url, headers=None, **kw):
+            sent_headers.update(headers or {})
+            return _FakeResponse(
+                200,
+                {
+                    "status": "success",
+                    "transcribed_text": "Open Spotify",
+                    "reply_text": "Opening Spotify now.",
+                    "audio_base64": kokoro_b64,
+                },
+            )
+
+    aplay_calls: List[Dict[str, Any]] = []
+
+    def fake_subprocess_run(cmd, **kw):
+        aplay_calls.append({"cmd": cmd, "input": kw.get("input"), "check": kw.get("check")})
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ih_mod.subprocess, "run", fake_subprocess_run)
+
+    spoken_fallback: List[str] = []
+    handler = PiLocalIntentHandler(
+        project_root=str(tmp_path),
+        speaker=lambda text, **_kw: spoken_fallback.append(text) or True,
+        pc_handoff=PiPCHandoffClient(project_root=str(tmp_path), http_client=FakeHTTPWithKokoro()),
+    )
+
+    with caplog.at_level(logging.INFO, logger="libra.pi_intent"):
+        res = handler.forward_pcm_to_pc(pcm)
+
+    assert res.ok is True
+    assert sent_headers.get("X-Libra-Client") == "pi_node"
+    assert len(aplay_calls) == 1
+    assert aplay_calls[0]["cmd"] == ["aplay", "-q", "-"]
+    assert aplay_calls[0]["input"] == kokoro_wav
+    assert aplay_calls[0]["check"] is True
+    assert spoken_fallback == []  # Kokoro played, so espeak-ng fallback was NOT used
+    assert any("Open Spotify" in r.message and "PC Kokoro (aplay)" in r.message for r in caplog.records)
+
+    # If aplay fails, falls back cleanly to local espeak-ng speaker and logs it
+    def failing_run(*_a, **_kw):
+        raise subprocess.CalledProcessError(1, ["aplay", "-q", "-"])
+
+    monkeypatch.setattr(ih_mod.subprocess, "run", failing_run)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="libra.pi_intent"):
+        res2 = handler.forward_pcm_to_pc(pcm)
+
+    assert res2.ok is True
+    assert spoken_fallback == ["Opening Spotify now."]
+    assert any("local espeak-ng" in r.message for r in caplog.records)
+
+
+def test_web_server_api_voice_trusts_pi_node_but_sandboxes_public_funnel(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    import web.server as srv
+    from core.memory import SemanticMemory
+    from pi_node.pc_handoff import pcm_to_wav_bytes
+
+    fake_keyring = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
+    host_token = "pi4-trusted-host-token-2026"
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "web_server": {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "admin_email": "host@libra.local",
+                "access_token": host_token,
+            },
+            "google_oauth": {"enabled": False},
+        }),
+        encoding="utf-8",
+    )
+
+    recorded_scopes: List[str] = []
+
+    class FakeSTT:
+        def transcribe(self, _audio_np):
+            return "open notepad"
+
+    mem = SemanticMemory(db_path=str(tmp_path / "voice_trust.db"))
+    fake_llm = SimpleNamespace(
+        memory=mem,
+        stt=FakeSTT(),
+        dispatcher=None,
+        model_manager=None,
+        document_rag=None,
+        vram_governor=None,
+    )
+
+    def fake_process_command(text, *, client_scope="remote_web", dry_run=False, session_id=None):
+        recorded_scopes.append(client_scope)
+        return {"status": "success", "action": "launch_app", "voice_response": "Opening Notepad."}
+
+    fake_hub = SimpleNamespace(llm=fake_llm, process_command=fake_process_command)
+    app = srv.create_app(hub=fake_hub, config_path=str(cfg_file))
+    monkeypatch.setattr(srv, "synthesize_sentence_wav_b64", lambda _sup, _txt: "UklGRg==")
+
+    client = TestClient(app)
+    pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+    wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=16000)
+
+    # 1. Direct Bearer token + X-Libra-Client: pi_node -> trusted local_desktop scope!
+    r_pi = client.post(
+        "/api/voice",
+        headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
+        files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+    )
+    assert r_pi.status_code == 200
+    assert r_pi.json()["client_scope"] == "local_desktop"
+    assert r_pi.json()["audio_base64"] == "UklGRg=="
+    assert recorded_scopes[-1] == "local_desktop"
+
+    # 2. Public Funnel proxied request (X-Forwarded-For / X-Forwarded-Host) stays strictly sandboxed in remote_host
+    #    EVEN if X-Libra-Client: pi_node is spoofed!
+    r_funnel = client.post(
+        "/api/voice",
+        headers={
+            "Authorization": f"Bearer {host_token}",
+            "X-Libra-Client": "pi_node",
+            "X-Forwarded-For": "203.0.113.42",
+            "X-Forwarded-Host": "libra-beta.note-loggerhead.ts.net",
+        },
+        files={"audio": ("utterance.wav", wav_bytes, "audio/wav")},
+    )
+    assert r_funnel.status_code == 200
+    assert r_funnel.json()["client_scope"] == "remote_host"
+    assert recorded_scopes[-1] == "remote_host"
+
