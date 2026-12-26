@@ -1265,10 +1265,17 @@ class VoiceAssistantWorker(QThread):
                                                                     self.input_stream.start_stream()
                                                                 except Exception:
                                                                     pass
+                                                            if self.input_stream is not None and hasattr(self.input_stream, "get_read_available"):
+                                                                try:
+                                                                    avail = self.input_stream.get_read_available()
+                                                                    if avail > 0:
+                                                                        self.input_stream.read(avail, exception_on_overflow=False)
+                                                                except Exception:
+                                                                    pass
                                                             ww_booster.clear_preroll()
                                                             oww_model.reset()
                                                 except Exception as ack_err:
-                                                    logger.debug(f"[WakeAck] Windows ack playback skipped: {ack_err}")
+                                                    print(f"[WakeAck] Windows ack playback skipped: {ack_err}")
                                             if not ack_played and self.raw_chime_pcm:
                                                 chime_gain = 0.15 if is_game_active else 0.35
                                                 scaled_chime = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=chime_gain)

@@ -421,3 +421,110 @@ def test_offline_fallback_good_morning_and_wol_when_subbrain_unreachable(tmp_pat
     assert wol_calls == ["AA:BB:CC:DD:EE:FF"]
     assert vols == [75]
     assert any("Kuala Lumpur" in s for s in spoken)
+
+
+def test_ensure_wake_ack_wav_uses_kokoro_synthesize_stream(tmp_path):
+    """KokoroTTS exposes `synthesize_stream` (not `synthesize_wav_bytes`); ensure_wake_ack_wav must use it."""
+    from core.wake_ack import ensure_wake_ack_wav
+
+    # Distinctive 0.5s 24kHz PCM payload (12000 samples != 8640 chime fallback samples)
+    spoken_pcm = (np.ones(12000, dtype=np.int16) * 1234).tobytes()
+
+    class FakeKokoroTTS:
+        sample_rate = 24000
+
+        def synthesize_stream(self, text: str):
+            assert text == "Yes?"
+            yield spoken_pcm[:12000]
+            yield spoken_pcm[12000:]
+
+    out_wav = tmp_path / "kokoro_ack.wav"
+    created = ensure_wake_ack_wav(str(out_wav), tts_engine=FakeKokoroTTS(), allow_piper=False, overwrite=True)
+    with wave.open(created, "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() == 12000
+        assert wf.readframes(wf.getnframes()) == spoken_pcm
+
+
+def test_pi_handle_wake_event_plays_ack_before_capturing_utterance(tmp_path):
+    """On Pi 4, wake_ack must finish playing strictly BEFORE command audio capture starts."""
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "wakeword": {"ack_enabled": True, "ack_sound_path": str(tmp_path / "wake_ack.wav")},
+            "pi_node": {"pc_base_url": "http://100.64.0.10:8765", "ack_enabled": True},
+        }),
+        encoding="utf-8",
+    )
+
+    class OfflineHTTP:
+        def get(self, url, timeout=None):
+            raise ConnectionError("PC asleep")
+
+    order: List[str] = []
+    done = threading.Event()
+    handoff = PiPCHandoffClient(project_root=str(tmp_path), config_path="config.json", http_client=OfflineHTTP())
+    handler = PiLocalIntentHandler(
+        project_root=str(tmp_path),
+        config_path="config.json",
+        pc_handoff=handoff,
+        ack_player=lambda _b: (order.append("ack_played") or True),
+        audio_capturer=lambda: (order.append("audio_captured") or b""),
+        sleep_fn=lambda _s: None,
+        on_result=lambda _r: done.set(),
+    )
+    assert handler.handle_wake_event(SimpleNamespace(score=0.9)) is True
+    assert done.wait(timeout=3.0)
+    assert order == ["ack_played", "audio_captured"]
+
+
+def test_offline_fallback_action_wake_pc_triggers_wol(tmp_path):
+    """When sub_brain is unreachable and Gemini Flash returns [ACTION:WAKE_PC], Pi fires WoL."""
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.offline_fallback import OfflineFallbackResult, PiOfflineFallback
+    from pi_node.wol import WolResult
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "pi_node": {
+                "pc_mac": "AA:BB:CC:DD:EE:FF",
+                "offline_fallback_enabled": True,
+                "ack_enabled": False,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    class FakeFallback(PiOfflineFallback):
+        def is_enabled(self) -> bool:
+            return True
+
+        def answer_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000) -> OfflineFallbackResult:
+            return OfflineFallbackResult(ok=True, reply_text="[ACTION:WAKE_PC] Waking your desktop.", used_cloud=True)
+
+    wol_calls: List[str] = []
+    handler = PiLocalIntentHandler(
+        project_root=str(tmp_path),
+        config_path="config.json",
+        offline_fallback=FakeFallback(project_root=str(tmp_path), config_path="config.json"),
+        wol_sender=lambda mac, **kw: (wol_calls.append(mac) or WolResult(ok=True, mac=mac, broadcast="255.255.255.255", port=9, packets_sent=3)),
+        speaker=lambda _txt, **kw: True,
+        enable_wake_readiness_poll=False,
+    )
+    pcm = (np.ones(1600, dtype=np.int16) * 500).tobytes()
+    res = handler.forward_pcm_to_pc(pcm)
+    assert res.intent == "wake_desktop"
+    assert wol_calls == ["AA:BB:CC:DD:EE:FF"]
+
+
+def test_gui_wake_ack_block_does_not_reference_undefined_logger():
+    """Regression test: ui/gui.py must not call undefined `logger.debug` in the wake-ack except block."""
+    gui_src = open(os.path.join(PROJECT_ROOT, "ui", "gui.py"), "r", encoding="utf-8").read()
+    assert "logger.debug(" not in gui_src
+

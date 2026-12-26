@@ -68,8 +68,40 @@ def _try_piper_wav(text: str, *, piper_model: str = "en_US-amy-medium", timeout_
         return b""
 
 
+def _trim_pcm_silence(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 24000,
+    threshold: int = 300,
+    pad_sec: float = 0.025,
+) -> bytes:
+    """Trims leading/trailing near-silence from 16-bit mono PCM so wake ack plays with zero lag."""
+    if not pcm_bytes:
+        return b""
+    samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+    if samples.size == 0:
+        return b""
+    active = np.where(np.abs(samples) > int(threshold))[0]
+    if active.size == 0:
+        return pcm_bytes
+    pad = max(0, int(round(sample_rate * pad_sec)))
+    start = max(0, int(active[0]) - pad)
+    end = min(int(samples.size), int(active[-1]) + 1 + pad)
+    return samples[start:end].tobytes()
+
+
+def _pcm_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 24000, channels: int = 1) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(int(channels))
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
 def _try_kokoro_wav(text: str, tts_engine: Any) -> bytes:
-    if tts_engine is None:
+    if tts_engine is None or not str(text or "").strip():
         return b""
     try:
         synth_fn = getattr(tts_engine, "synthesize_wav_bytes", None)
@@ -77,6 +109,14 @@ def _try_kokoro_wav(text: str, tts_engine: Any) -> bytes:
             raw = synth_fn(text)
             if raw:
                 return bytes(raw)
+        stream_fn = getattr(tts_engine, "synthesize_stream", None)
+        if callable(stream_fn):
+            chunks = [bytes(c) for c in stream_fn(text) if c]
+            pcm = b"".join(chunks)
+            if pcm:
+                rate = int(getattr(tts_engine, "sample_rate", 24000) or 24000)
+                trimmed = _trim_pcm_silence(pcm, sample_rate=rate)
+                return _pcm_to_wav_bytes(trimmed, sample_rate=rate, channels=1)
     except Exception as exc:
         logger.debug(f"[WakeAck] Kokoro generation unavailable, using fallback: {exc}")
     return b""
