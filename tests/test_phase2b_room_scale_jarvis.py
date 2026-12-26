@@ -463,3 +463,539 @@ def test_system_sleep_endpoint_and_bedside_macros(tmp_path, monkeypatch):
     assert res_gm.ok is True
     assert wols == ["AA:BB:CC:DD:EE:FF"]
     assert "28 degrees" in res_gm.spoken_text
+
+
+# ---------------------------------------------------------------------------
+# M1 Regression Tests: Open Spotify (No Creds), Awake Good Night / Good Morning,
+# Trusted /api/apps/launch, Asleep Good Morning Morning App, S2816 ALSA
+# ---------------------------------------------------------------------------
+
+
+def test_open_spotify_launches_desktop_app_without_credentials(monkeypatch):
+    from core.dispatcher import SafeOSDispatcher
+    from core.llm import LocalLLM
+    from tools.spotify_agent import SpotifyAgent
+
+    assert "spotify" in SafeOSDispatcher.ALLOWLIST
+
+    llm = LocalLLM()
+    sp_conn = llm.connector_registry.get_connector("spotify")
+    orig_agent = sp_conn.agent
+    no_cred_agent = SpotifyAgent(sp_client=None, sleep_fn=lambda _: None)
+    sp_conn.agent = no_cred_agent
+    llm.spotify_agent = no_cred_agent
+
+    launched: List[Dict[str, Any]] = []
+
+    def fake_launch_app(app_id, dry_run=False, **kw):
+        launched.append({"app_id": app_id, "dry_run": dry_run, "kw": kw})
+        return True, "Launching Spotify."
+
+    monkeypatch.setattr(llm.dispatcher, "launch_app", fake_launch_app)
+    try:
+        for phrase in ("open Spotify", "launch Spotify", "start Spotify", "Hey Libra, open my Spotify"):
+            launched.clear()
+            res = llm.plan(phrase, dry_run=False)
+            assert res["action"] == "open_app", f"{phrase!r} routed to {res}"
+            assert res["app_id"] == "spotify"
+            assert res["status"] == "success"
+            assert "isn't connected yet" not in res["voice_response"].lower()
+            assert launched and launched[0]["app_id"] == "spotify"
+
+        # Music playback utterances still route to spotify_play (and fail honestly without creds)
+        for music_phrase in ("play Daft Punk on Spotify", "play some music on spotify"):
+            llm.session_state["last_connector"] = ""
+            llm.session_state["last_action"] = ""
+            res_music = llm.plan(music_phrase, dry_run=False)
+            assert res_music["action"] == "spotify_play", f"{music_phrase!r} routed to {res_music}"
+            assert res_music["status"] == "api_unavailable"
+
+        # Credential-less fallback inside _execute_spotify_connector_action when triggered for a generic launch
+        launched.clear()
+        no_cred_conn = types.SimpleNamespace(
+            execute_tool=lambda tool, args=None, dry_run=False: {
+                "status": "api_unavailable",
+                "action": "play",
+                "voice_response": "Spotify Web API isn't connected yet.",
+            }
+        )
+        orig_registry = llm.connector_registry
+        llm.connector_registry = types.SimpleNamespace(execute=lambda tool, args=None, dry_run=False: no_cred_conn.execute_tool(tool, args, dry_run=dry_run))
+        try:
+            res_fb = llm._execute_spotify_connector_action(
+                action="play",
+                args={"action": "play", "query": ""},
+                prompt="open Spotify",
+                dry_run=False,
+                client_scope="local_desktop",
+            )
+            assert res_fb["action"] == "open_app"
+            assert res_fb["app_id"] == "spotify"
+            assert launched and launched[0]["app_id"] == "spotify"
+        finally:
+            llm.connector_registry = orig_registry
+    finally:
+        sp_conn.agent = orig_agent
+        llm.spotify_agent = orig_agent
+
+
+def test_awake_pc_good_night_voice_macro_and_pi_volume_sequence(tmp_path, monkeypatch):
+    import web.server as srv
+    from core.memory import SemanticMemory
+    from core.wake_arbitrator import reset_arbitration_state
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient, pcm_to_wav_bytes
+
+    reset_arbitration_state()
+    fake_keyring = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
+    host_token = "m1-goodnight-token-2026"
+    srv_dir = tmp_path / "srv"
+    srv_dir.mkdir()
+    cfg_file = srv_dir / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "web_server": {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "admin_email": "host@libra.local",
+                "access_token": host_token,
+            },
+            "google_oauth": {"enabled": False},
+            "pi_node": {
+                "suppress_during_gaming_shield": False,
+                "good_night_volume_pct": 25,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    state = {"transcript": "good night", "process_calls": 0}
+
+    class FakeSTT:
+        def transcribe(self, _audio_np):
+            return state["transcript"]
+
+    mem = SemanticMemory(db_path=str(srv_dir / "gn.db"))
+    fake_llm = SimpleNamespace(
+        memory=mem,
+        stt=FakeSTT(),
+        tts=None,
+        dispatcher=None,
+        model_manager=None,
+        document_rag=None,
+        vram_governor=None,
+        window_engine=None,
+    )
+
+    def fake_process_command(text, *, client_scope="remote_web", dry_run=False, session_id=None):
+        state["process_calls"] += 1
+        return {"status": "success", "action": "chat", "voice_response": "Fallback chat."}
+
+    fake_hub = SimpleNamespace(llm=fake_llm, process_command=fake_process_command)
+    app = srv.create_app(hub=fake_hub, config_path=str(cfg_file))
+
+    pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+    kokoro_wav = pcm_to_wav_bytes(pcm, sample_rate=24000)
+    kokoro_b64 = base64.b64encode(kokoro_wav).decode("ascii")
+    monkeypatch.setattr(srv, "synthesize_sentence_wav_b64", lambda _sup, _txt: kokoro_b64)
+
+    client = TestClient(app)
+    wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=16000)
+
+    # 1. Trusted pi_node -> fast-path macro_good_night, never calls process_command, includes pi_action
+    for phrase in ("good night", "goodnight", "going to sleep", "bedtime mode"):
+        state["transcript"] = phrase
+        r = client.post(
+            "/api/voice",
+            headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
+            files={"audio": ("u.wav", wav_bytes, "audio/wav")},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["action"] == "macro_good_night"
+        assert body["session_id"]
+        assert body["reply_text"] == "Good night. Putting your PC to sleep now."
+        assert body["audio_base64"] == kokoro_b64
+        assert body["pi_action"] == {"set_volume_pct": 25}
+        assert state["process_calls"] == 0
+
+    # 2. Untrusted web/Funnel caller (missing X-Libra-Client: pi_node) MUST NOT trigger sleep or receive pi_action
+    state["transcript"] = "good night"
+    r_untrusted = client.post(
+        "/api/voice",
+        headers={
+            "Authorization": f"Bearer {host_token}",
+            "X-Forwarded-For": "203.0.113.5",
+            "X-Forwarded-Host": "libra-beta.ts.net",
+        },
+        files={"audio": ("u.wav", wav_bytes, "audio/wav")},
+    )
+    assert r_untrusted.status_code == 200
+    body_u = r_untrusted.json()
+    assert body_u["action"] != "macro_good_night"
+    assert "pi_action" not in body_u
+    assert state["process_calls"] == 1
+
+    # 3. PiPCHandoffClient parses pi_action & PiLocalIntentHandler plays Kokoro FIRST, then sets ALSA volume
+    pi_dir = tmp_path / "pi"
+    pi_dir.mkdir()
+    (pi_dir / "config.json").write_text(
+        json.dumps({"pi_node": {"pc_base_url": "http://100.64.0.10:8765", "pc_access_token": host_token}}),
+        encoding="utf-8",
+    )
+
+    class FakeGNHTTP:
+        def get(self, url, timeout=0.5):
+            return _FakeResp(200, {"status": "ok"})
+
+        def post(self, url, **kw):
+            return _FakeResp(
+                200,
+                {
+                    "status": "success",
+                    "transcribed_text": "good night",
+                    "reply_text": "Good night. Putting your PC to sleep now.",
+                    "action": "macro_good_night",
+                    "session_id": "sess_gn",
+                    "audio_base64": kokoro_b64,
+                    "pi_action": {"set_volume_pct": 25},
+                },
+            )
+
+    order: List[Any] = []
+    handoff = PiPCHandoffClient(project_root=str(pi_dir), http_client=FakeGNHTTP())
+    fwd = handoff.forward_voice_pcm(pcm)
+    assert fwd.ok is True
+    assert fwd.pi_action == {"set_volume_pct": 25}
+
+    handler = PiLocalIntentHandler(
+        project_root=str(pi_dir),
+        kokoro_player=lambda wav: order.append(("kokoro", wav)) or True,
+        volume_setter=lambda pct, **kw: order.append(("volume", pct, kw.get("control"))) or True,
+        pc_handoff=handoff,
+    )
+    res = handler.forward_pcm_to_pc(pcm)
+    assert res.ok is True
+    assert order == [("kokoro", kokoro_wav), ("volume", 25, "Master")]
+
+
+def test_awake_and_asleep_good_morning_and_trusted_apps_launch(tmp_path, monkeypatch):
+    import web.server as srv
+    from core.memory import SemanticMemory
+    from core.wake_arbitrator import reset_arbitration_state
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient, pcm_to_wav_bytes
+    from pi_node.wol import WolResult
+    import pi_node.pc_handoff as pc_handoff_mod
+
+    reset_arbitration_state()
+    fake_keyring = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
+    host_token = "m1-goodmorning-token-2026"
+    srv_dir = tmp_path / "srv_gm"
+    srv_dir.mkdir()
+    cfg_file = srv_dir / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "web_server": {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "admin_email": "host@libra.local",
+                "access_token": host_token,
+            },
+            "google_oauth": {"enabled": False},
+            "pi_node": {
+                "suppress_during_gaming_shield": False,
+                "morning_volume_pct": 75,
+                "morning_app": "spotify",
+                "default_city": "Kuala Lumpur",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    launched_apps: List[Dict[str, Any]] = []
+    dispatcher_behavior = {"ok": True, "msg": "Allowlisted launch prepared for spotify.", "status": "dry_run"}
+
+    class FakeDispatcher:
+        def __init__(self):
+            self.last_launch_result: Dict[str, Any] = {}
+
+        def launch_app(self, app_id, dry_run=False, **kw):
+            launched_apps.append({"app": app_id, "dry_run": dry_run, "route": kw.get("route")})
+            self.last_launch_result = {"ok": dispatcher_behavior["ok"], "status": dispatcher_behavior["status"]}
+            return dispatcher_behavior["ok"], dispatcher_behavior["msg"]
+
+    class FakeSTT:
+        def transcribe(self, _audio_np):
+            return "good morning libra"
+
+    mem = SemanticMemory(db_path=str(srv_dir / "gm.db"))
+    fake_disp = FakeDispatcher()
+    fake_llm = SimpleNamespace(
+        memory=mem,
+        stt=FakeSTT(),
+        tts=None,
+        dispatcher=fake_disp,
+        model_manager=None,
+        document_rag=None,
+        vram_governor=None,
+        window_engine=None,
+    )
+
+    state = {"process_calls": 0}
+
+    def fake_process_command(text, *, client_scope="remote_web", dry_run=False, session_id=None):
+        state["process_calls"] += 1
+        return {"status": "success", "action": "chat", "voice_response": "Fallback."}
+
+    fake_hub = SimpleNamespace(llm=fake_llm, process_command=fake_process_command)
+    app = srv.create_app(hub=fake_hub, config_path=str(cfg_file))
+
+    pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+    kokoro_b64 = base64.b64encode(pcm_to_wav_bytes(pcm, sample_rate=24000)).decode("ascii")
+    monkeypatch.setattr(srv, "synthesize_sentence_wav_b64", lambda _sup, _txt: kokoro_b64)
+    monkeypatch.setattr(
+        pc_handoff_mod,
+        "fetch_fast_weather",
+        lambda city="Kuala Lumpur", timeout_sec=3.0: f"In {city}, it is 29 degrees Celsius and clear.",
+    )
+
+    client = TestClient(app)
+    wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=16000)
+
+    # 1. PC-awake /api/voice "good morning" for trusted pi_node
+    r_gm = client.post(
+        "/api/voice",
+        headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
+        files={"audio": ("u.wav", wav_bytes, "audio/wav")},
+    )
+    assert r_gm.status_code == 200
+    body = r_gm.json()
+    assert body["action"] == "macro_good_morning"
+    assert body["session_id"]
+    assert "29 degrees" in body["reply_text"]
+    assert body["pi_action"] == {"set_volume_pct": 75}
+    assert body["morning_app"] == "spotify"
+    assert state["process_calls"] == 0
+    assert launched_apps and launched_apps[-1]["app"] == "spotify"
+
+    # Untrusted caller cannot trigger macro_good_morning or receive pi_action
+    r_un = client.post(
+        "/api/voice",
+        headers={"Authorization": f"Bearer {host_token}"},
+        files={"audio": ("u.wav", wav_bytes, "audio/wav")},
+    )
+    assert r_un.status_code == 200
+    assert r_un.json()["action"] != "macro_good_morning"
+    assert "pi_action" not in r_un.json()
+
+    # 2. Trusted POST /api/apps/launch boundary & error handling
+    # Missing X-Libra-Client: pi_node -> 403
+    assert client.post("/api/apps/launch", headers={"Authorization": f"Bearer {host_token}"}, json={"app": "spotify"}).status_code == 403
+    # Empty app -> 400
+    assert client.post("/api/apps/launch", headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"}, json={"app": "   "}).status_code == 400
+    # Valid -> 200 ok=True
+    r_ok = client.post("/api/apps/launch", headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"}, json={"app": "spotify"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["ok"] is True
+    # Blocked binary -> 403 ok=False (never fake success)
+    dispatcher_behavior.update({"ok": False, "status": "blocked", "msg": "Not in allowlist"})
+    r_blk = client.post("/api/apps/launch", headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"}, json={"app": "cmd.exe"})
+    assert r_blk.status_code == 403
+    assert r_blk.json()["ok"] is False
+    # Not found -> 400 ok=False
+    dispatcher_behavior.update({"ok": False, "status": "not_found", "msg": "Not found"})
+    r_nf = client.post("/api/apps/launch", headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"}, json={"app": "nonexistent_app"})
+    assert r_nf.status_code == 400
+    assert r_nf.json()["ok"] is False
+    # Dispatcher None -> 503
+    fake_llm.dispatcher = None
+    assert client.post("/api/apps/launch", headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"}, json={"app": "spotify"}).status_code == 503
+
+    # 3. PC-asleep trigger_good_morning_macro restores volume to 75%, fires WoL, speaks weather, and launches morning_app once /api/health returns 200
+    pi_gm_dir = tmp_path / "pi_gm"
+    pi_gm_dir.mkdir()
+    (pi_gm_dir / "config.json").write_text(
+        json.dumps({
+            "pi_node": {
+                "pc_mac": "AA:BB:CC:DD:EE:FF",
+                "pc_base_url": "http://100.64.0.10:8765",
+                "pc_access_token": host_token,
+                "pc_wake_poll_interval_sec": 0.05,
+                "pc_wake_poll_timeout_sec": 3.0,
+                "morning_volume_pct": 75,
+                "morning_app": "spotify",
+                "default_city": "Kuala Lumpur",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    events: List[Any] = []
+    app_launch_ev = threading.Event()
+    health_state = {"n": 0}
+
+    class FakeMorningHTTP:
+        def get(self, url, timeout=0.5):
+            health_state["n"] += 1
+            if health_state["n"] < 2:
+                raise requests.exceptions.ConnectionError("booting")
+            return _FakeResp(200, {"status": "ok", "version": "12.0.0"})
+
+        def post(self, url, headers=None, json=None, timeout=5.0):
+            assert url == "http://100.64.0.10:8765/api/apps/launch"
+            assert headers.get("X-Libra-Client") == "pi_node"
+            assert json.get("app") == "spotify"
+            events.append(("launch_app", json.get("app")))
+            app_launch_ev.set()
+            return _FakeResp(200, {"ok": True, "status": "launched", "app": "spotify"})
+
+    handler_gm = PiLocalIntentHandler(
+        project_root=str(pi_gm_dir),
+        wol_sender=lambda mac, **kw: (events.append(("wol", mac)) or WolResult(ok=True, mac=mac, broadcast="255.255.255.255", port=9, packets_sent=3)),
+        speaker=lambda text, **_kw: (events.append(("speak", text)) or True),
+        volume_setter=lambda pct, **kw: (events.append(("volume", pct)) or True),
+        weather_fetcher=lambda city="Kuala Lumpur": f"In {city}, it is 30 degrees.",
+        pc_handoff=PiPCHandoffClient(project_root=str(pi_gm_dir), http_client=FakeMorningHTTP()),
+        enable_wake_readiness_poll=True,
+    )
+    res_asleep_gm = handler_gm.trigger_good_morning_macro(transcript="good morning")
+    assert res_asleep_gm.ok is True
+    assert events[0] == ("volume", 75)
+    assert events[1] == ("wol", "AA:BB:CC:DD:EE:FF")
+    assert app_launch_ev.wait(timeout=3.0)
+    assert ("launch_app", "spotify") in events
+
+
+def test_dynamic_s2816_alsa_mixer_control_discovery_and_logging(monkeypatch, caplog):
+    import logging
+    import pi_node.wol as wol_mod
+
+    monkeypatch.setattr(wol_mod.shutil, "which", lambda name: "/usr/bin/amixer" if name == "amixer" else None)
+
+    # Case 1: S2816 exposes Capture/Mic + PCM (no Master) -> excludes Mic/Capture and sets PCM
+    calls1: List[List[str]] = []
+
+    def fake_run_pcm(cmd, **kw):
+        calls1.append(cmd)
+        if "scontrols" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="Simple mixer control 'Mic',0\nSimple mixer control 'Capture',0\nSimple mixer control 'Internal Mic',0\nSimple mixer control 'PCM',0\n",
+                stderr="",
+            )
+        if "-c" in cmd and "S2816" in cmd and "PCM" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="Unable to find simple control")
+
+    monkeypatch.setattr(wol_mod.subprocess, "run", fake_run_pcm)
+    with caplog.at_level(logging.INFO, logger="libra.pi_wol"):
+        ok1 = wol_mod.set_alsa_volume(25, control="Master", card="S2816")
+    assert ok1 is True
+    assert any(c == ["/usr/bin/amixer", "-c", "S2816", "scontrols"] for c in calls1)
+    assert any(c == ["/usr/bin/amixer", "-c", "S2816", "-q", "sset", "PCM", "25%"] for c in calls1)
+    assert not any("Mic" in c or "Capture" in c or "Internal Mic" in c for c in calls1)
+    assert any("PCM" in r.message and "25%" in r.message for r in caplog.records)
+
+    # Case 2: S2816 exposes Speaker + Headphone (prioritizes Speaker before Headphone)
+    calls2: List[List[str]] = []
+
+    def fake_run_speaker(cmd, **kw):
+        calls2.append(cmd)
+        if "scontrols" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="Simple mixer control 'Headphone',0\nSimple mixer control 'Speaker',0\n",
+                stderr="",
+            )
+        if "-c" in cmd and "S2816" in cmd and "Speaker" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="fail")
+
+    monkeypatch.setattr(wol_mod.subprocess, "run", fake_run_speaker)
+    ok2 = wol_mod.set_alsa_volume(75, control="Master", card="S2816")
+    assert ok2 is True
+    assert calls2[-1] == ["/usr/bin/amixer", "-c", "S2816", "-q", "sset", "Speaker", "75%"]
+
+    # Case 3: scontrols fails -> falls back through -c S2816 (PCM, Speaker, ...) and default card Master
+    calls3: List[List[str]] = []
+
+    def fake_run_fallback(cmd, **kw):
+        calls3.append(cmd)
+        if "-c" not in cmd and "sset" in cmd and "Master" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="no such card")
+
+    monkeypatch.setattr(wol_mod.subprocess, "run", fake_run_fallback)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="libra.pi_wol"):
+        ok3 = wol_mod.set_alsa_volume(150, control="Master", card="S2816")
+    assert ok3 is True
+    assert ["/usr/bin/amixer", "-c", "S2816", "-q", "sset", "PCM", "100%"] in calls3
+    assert calls3[-1] == ["/usr/bin/amixer", "-q", "sset", "Master", "100%"]
+    assert len(caplog.records) >= 1
+
+
+def test_tentative_open_spotify_later_maybe_routes_to_chat_not_spotify_play(monkeypatch):
+    from core.llm import LocalLLM
+    from tools.spotify_agent import SpotifyAgent
+
+    llm = LocalLLM()
+    llm.call_ollama = lambda *a, **kw: '{"action": "chat", "query": ""}'
+    sp_conn = llm.connector_registry.get_connector("spotify")
+    orig_agent = sp_conn.agent
+    no_cred_agent = SpotifyAgent(sp_client=None, sleep_fn=lambda _: None)
+    sp_conn.agent = no_cred_agent
+    llm.spotify_agent = no_cred_agent
+    try:
+        # Tentative/deferred conversational utterances must NOT hit spotify_play or open_app
+        for deferred in (
+            "I want to open Spotify later maybe",
+            "maybe open Spotify later",
+            "I was thinking about opening Spotify eventually",
+        ):
+            res = llm.plan(deferred, dry_run=True)
+            assert res["action"] == "chat", f"{deferred!r} routed to {res}"
+
+        # Direct anchored launch still routes to open_app
+        res_open = llm.plan("open Spotify", dry_run=True)
+        assert res_open["action"] == "open_app"
+        assert res_open["app_id"] == "spotify"
+
+        # Music playback still routes to spotify_play
+        res_play = llm.plan("play some lo-fi on Spotify", dry_run=True)
+        assert res_play["action"] == "spotify_play"
+        assert res_play["query"] == "some lo-fi"
+
+        # Low-confidence voice stt_meta forwarded through _execute_spotify_connector_action blocks fallback launch
+        orig_registry = llm.connector_registry
+        llm.connector_registry = types.SimpleNamespace(
+            execute=lambda tool, args=None, dry_run=False: {
+                "status": "api_unavailable",
+                "action": "play",
+                "voice_response": "Spotify Web API isn't connected yet.",
+            }
+        )
+        try:
+            res_voice_blocked = llm._execute_spotify_connector_action(
+                action="play",
+                args={"action": "play", "query": ""},
+                prompt="open Spotify",
+                dry_run=True,
+                client_scope="local_desktop",
+                input_source="voice",
+                stt_meta={"is_low_confidence": True},
+            )
+            assert res_voice_blocked["status"] == "stt_guard_ignored"
+            assert res_voice_blocked["blocked_by_stt_guard"] is True
+        finally:
+            llm.connector_registry = orig_registry
+    finally:
+        sp_conn.agent = orig_agent
+        llm.spotify_agent = orig_agent

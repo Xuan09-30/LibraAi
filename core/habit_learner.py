@@ -5,6 +5,8 @@ import datetime
 import collections
 from typing import Dict, Any, Optional, List, Tuple
 
+from core.sqlite_pool import get_sqlite_pool
+
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
@@ -37,9 +39,15 @@ class HabitLearner:
     def _get_connection(self) -> sqlite3.Connection:
         if self.db_path == ":memory:":
             if self._shared_conn is None:
-                self._shared_conn = sqlite3.connect(":memory:")
+                conn = sqlite3.connect(":memory:", check_same_thread=False, timeout=15.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout=5000;")
+                    conn.execute("PRAGMA temp_store=MEMORY;")
+                except Exception:
+                    pass
+                self._shared_conn = conn
             return self._shared_conn
-        return sqlite3.connect(self.db_path)
+        return get_sqlite_pool().get_connection(self.db_path)
 
     def _init_db(self):
         """Creates user_habits table in the database."""

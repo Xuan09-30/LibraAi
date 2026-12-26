@@ -1757,6 +1757,8 @@ class LocalLLM:
         q_lower: str,
         dry_run: bool = True,
         client_scope: str = "local_desktop",
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Routes natural-language requests for registered Web App Connectors
@@ -1996,6 +1998,8 @@ class LocalLLM:
                             prompt=prompt,
                             dry_run=dry_run,
                             client_scope=client_scope,
+                            input_source=input_source,
+                            stt_meta=stt_meta,
                         )
 
         # F1. Compound search/find + play on Spotify
@@ -2025,6 +2029,8 @@ class LocalLLM:
                     prompt=prompt,
                     dry_run=dry_run,
                     client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
                 )
 
         # F2. Pause/Stop Spotify
@@ -2035,6 +2041,8 @@ class LocalLLM:
                 prompt=prompt,
                 dry_run=dry_run,
                 client_scope=client_scope,
+                input_source=input_source,
+                stt_meta=stt_meta,
             )
 
         # F3. Queue on Spotify
@@ -2052,6 +2060,8 @@ class LocalLLM:
                     prompt=prompt,
                     dry_run=dry_run,
                     client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
                 )
 
         # F4. Volume on Spotify
@@ -2067,6 +2077,8 @@ class LocalLLM:
                 prompt=prompt,
                 dry_run=dry_run,
                 client_scope=client_scope,
+                input_source=input_source,
+                stt_meta=stt_meta,
             )
 
         # F5. Pure search on Spotify
@@ -2084,6 +2096,8 @@ class LocalLLM:
                     prompt=prompt,
                     dry_run=dry_run,
                     client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
                 )
 
         # F6. Natural music-play paraphrases (e.g. "throw on Don Toliver", "put on some Daft Punk",
@@ -2120,6 +2134,8 @@ class LocalLLM:
                         prompt=prompt,
                         dry_run=dry_run,
                         client_scope=client_scope,
+                        input_source=input_source,
+                        stt_meta=stt_meta,
                     )
 
         return None
@@ -2142,6 +2158,14 @@ class LocalLLM:
         ).strip()
         return t.strip("\"'`.,?! ")
 
+    @staticmethod
+    def _is_generic_spotify_launch_request(prompt: str, query: Optional[str]) -> bool:
+        q_clean = str(query or "").strip().lower()
+        if q_clean not in ("", "spotify"):
+            return False
+        norm_prompt = strip_command_prefixes(prompt or "")
+        return bool(re.match(r"^(?:open|launch|start|fire\s+up|boot\s+up)\b", norm_prompt))
+
     def _execute_spotify_connector_action(
         self,
         action: str,
@@ -2149,6 +2173,8 @@ class LocalLLM:
         prompt: str,
         dry_run: bool = True,
         client_scope: str = "local_desktop",
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Unified Spotify Connector dispatch helper that enforces local_desktop scope,
@@ -2165,6 +2191,15 @@ class LocalLLM:
                 "voice_response": "Spotify connector is unavailable.",
             }
         res = registry.execute("spotify_control", args=args, dry_run=dry_run)
+        if res.get("status") in ("api_unavailable", "auth_required") and self._is_generic_spotify_launch_request(prompt, args.get("query")):
+            return self._dispatch_safe_app_launch(
+                "spotify",
+                prompt=prompt,
+                route="llm.spotify_launch_fallback",
+                dry_run=dry_run,
+                input_source=input_source,
+                stt_meta=stt_meta,
+            )
         if res.get("status") == "ambiguous":
             self.pending_connector_disambiguation = {
                 "tool_name": "spotify_control",
@@ -2653,6 +2688,8 @@ class LocalLLM:
             q_lower=q_lower,
             dry_run=dry_run,
             client_scope=client_scope,
+            input_source=input_source,
+            stt_meta=stt_meta,
         )
         if conn_res is not None:
             return conn_res
@@ -3713,6 +3750,60 @@ class LocalLLM:
                 )
             return self._process_response(plan_res, prompt, dry_run=dry_run)
 
+        # -------------------------------------------------------------
+        # 8.9.1 CAMERA SNAPSHOT (Local-First Main PC Webcam Vision)
+        # -------------------------------------------------------------
+        camera_snapshot_match = (
+            not self._is_close_or_negated_launch(q_lower, cmd_query)
+            and (
+                re.search(
+                    r"\b(?:camera\s+snapshot|webcam\s+snapshot|webcam\s+(?:photo|picture|image))\b",
+                    q_lower,
+                )
+                or re.search(
+                    r"\b(?:open|launch|start|use|turn\s+on|activate|check|inspect|analyze)\s+(?:my\s+|the\s+)?(?:webcam|web\s*cam|pc\s+camera|camera)\b",
+                    q_lower,
+                )
+                or re.search(
+                    r"\b(?:look|see|peek)\s+(?:through|via|with|on|at)\s+(?:my\s+|the\s+)?(?:webcam|web\s*cam|camera)\b",
+                    q_lower,
+                )
+                or re.search(
+                    r"\b(?:what(?:'s|\s+is|\s+do\s+you\s+see|\s+can\s+you\s+see)\s+(?:on|through|via|in\s+front\s+of)\s+(?:my\s+|the\s+)?(?:webcam|web\s*cam|camera))\b",
+                    q_lower,
+                )
+                or re.search(
+                    r"\b(?:take|capture|snap|grab)\s+(?:a\s+|an\s+)?(?:snapshot|photo|picture|frame|image)\s+(?:with|from|on|via|using)\s+(?:my\s+|the\s+)?(?:webcam|web\s*cam|camera)\b",
+                    q_lower,
+                )
+            )
+        )
+        if camera_snapshot_match:
+            if client_scope != "local_desktop":
+                return self._sandbox_blocked_response("camera_snapshot", client_scope=client_scope)
+            from tools.camera_tool import handle_camera_query
+
+            cam_res = handle_camera_query(
+                prompt=prompt,
+                client_scope=client_scope,
+                dry_run=dry_run,
+                model_manager=getattr(self, "model_mgr", None) or getattr(self, "model_manager", None),
+                cloud_coach=getattr(self, "cloud_coach", None),
+            )
+            plan_res = {
+                "action": "camera_snapshot",
+                "args": {"prompt": prompt},
+                "status": cam_res.get("status", "analyzed"),
+                "voice_response": cam_res.get("voice_response", ""),
+                "vision_response": cam_res.get("vision_response", ""),
+                "provider": cam_res.get("provider", "none"),
+                "snapshot_path": cam_res.get("snapshot_path", ""),
+                "escalated": bool(cam_res.get("escalated", False)),
+            }
+            if cam_res.get("error"):
+                plan_res["error"] = cam_res["error"]
+            return self._process_response(plan_res, prompt, dry_run=dry_run)
+
         # 8.2B OPEN APP — Requires explicit anchored launch intent ("open/launch/start <app>")
         # fast path: anchored start-of-command only; see core/command_normalizer.py
         known_apps_llm = {app: app for app in getattr(self.dispatcher, "ALLOWLIST", set())}
@@ -3752,6 +3843,25 @@ class LocalLLM:
             ).strip().rstrip(".?!")
 
         if open_app_match:
+            # Reject tentative/deferred conversational utterances when only caught by the fallback regex
+            # (e.g. "I want to open Spotify later maybe" -> fall through to Ollama chat).
+            if not matched_target:
+                tentative_deferral_re = re.compile(
+                    r"\b(?:maybe|later|sometime|eventually|probably|possibly|thinking\s+about)\b",
+                    re.IGNORECASE,
+                )
+                if tentative_deferral_re.search(q_lower) or tentative_deferral_re.search(raw_app):
+                    open_app_match = False
+
+        if open_app_match:
+            # ABSOLUTE SAFETY GUARD: If raw_app targets webcam / camera snapshot, never dispatch as open_app!
+            raw_app_low = raw_app.lower().strip()
+            if (
+                any(w in raw_app_low for w in ["webcam", "web cam", "camera snapshot", "webcam snapshot"])
+                or raw_app_low in ("camera", "my camera", "the camera", "pc camera")
+            ):
+                open_app_match = False
+
             # ABSOLUTE SAFETY GUARD: If raw_app contains security scan keywords, delegate to virus scanner!
             if any(w in raw_app.lower() for w in ["security scan", "virus scan", "malware scan", "scan for viruses", "scan on", "scan for", "security test"]):
                 open_app_match = False
@@ -3787,11 +3897,24 @@ class LocalLLM:
                     self._record_turn(prompt, plan_res["voice_response"])
                 return self._process_response(plan_res, prompt, dry_run=dry_run)
 
-            # Guard: If query mentions "spotify" or music playback ("open my spotify to place a music", "play some music")
+            # Guard: If query expresses music playback on Spotify ("open my spotify to play music", "play some music")
+            # Pure desktop app launch ("open Spotify", "launch Spotify", "start Spotify") falls through to open_app!
             clean_low = raw_app.lower()
-            if "spotify" in clean_low or clean_low in ["music", "some music", "a song"]:
-                query_target = re.sub(r"\b(?:open|launch|start|play|place|my|the|spotify|some|a|music|song|and|to|on|in|from)\b", "", clean_low).strip()
+            is_spotify_music_request = bool(
+                re.search(r"\b(?:music|song|songs|track|tracks|play|place|listen|album|artist|playlist)\b", clean_low)
+            )
+            query_target = re.sub(r"\b(?:open|launch|start|play|place|my|the|spotify|some|a|music|song|and|to|on|in|from)\b", "", clean_low).strip()
+            if clean_low in ["music", "some music", "a song"] or ("spotify" in clean_low and is_spotify_music_request):
                 sp_res = self.spotify_agent.play_query(query_target, dry_run=dry_run)
+                if sp_res.get("status") in ("api_unavailable", "auth_required") and self._is_generic_spotify_launch_request(prompt, query_target):
+                    return self._dispatch_safe_app_launch(
+                        "spotify",
+                        prompt=prompt,
+                        route="llm.spotify_launch_fallback",
+                        dry_run=dry_run,
+                        input_source=input_source,
+                        stt_meta=stt_meta,
+                    )
                 if sp_res.get("status") == "ambiguous":
                     self.pending_connector_disambiguation = {
                         "tool_name": "spotify_control",
@@ -4550,7 +4673,6 @@ class LocalLLM:
             or re.search(r"\bon\s+spotify\s+(?:play|listen\s+to|put\s+on)\s+(.+)[\.\?!]*$", q_lower)
             or re.search(r"\b(?:play|listen\s+to|put\s+on)(?:\s+some)?\s+music\s+on\s+spotify[\.\?!]*$", q_lower)
             or re.search(r"^(?:play|listen)\s+on\s+spotify[\.\?!]*$", q_lower)
-            or re.search(r"^(?:open|launch)\s+spotify[\.\?!]*$", q_lower)
         )
         if spotify_play_match:
             if client_scope != "local_desktop":
@@ -4560,6 +4682,15 @@ class LocalLLM:
                 raw_match_query = spotify_play_match.group(1).strip()
             spotify_query = raw_match_query.rstrip(".?!")
             sp_res = self.spotify_agent.play_query(spotify_query, dry_run=dry_run)
+            if sp_res.get("status") in ("api_unavailable", "auth_required") and self._is_generic_spotify_launch_request(prompt, spotify_query):
+                return self._dispatch_safe_app_launch(
+                    "spotify",
+                    prompt=prompt,
+                    route="llm.spotify_launch_fallback",
+                    dry_run=dry_run,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
+                )
             if sp_res.get("status") == "ambiguous":
                 self.pending_connector_disambiguation = {
                     "tool_name": "spotify_control",
@@ -5081,6 +5212,8 @@ class LocalLLM:
                     prompt=prompt,
                     dry_run=dry_run,
                     client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
                 )
                 return self._process_response(sp_plan_res, prompt, dry_run=dry_run)
 
@@ -5162,6 +5295,8 @@ class LocalLLM:
                     llm_reply=clean_reply,
                     dry_run=False,
                     client_scope=client_scope,
+                    input_source=input_source,
+                    stt_meta=stt_meta,
                 )
                 if halluc_intercept is not None:
                     return self._process_response(halluc_intercept, prompt, dry_run=False)
@@ -5197,6 +5332,8 @@ class LocalLLM:
         llm_reply: str,
         dry_run: bool = False,
         client_scope: str = "local_desktop",
+        input_source: str = "text",
+        stt_meta: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Defense-in-depth anti-hallucination guard for chat mode.
@@ -5230,6 +5367,8 @@ class LocalLLM:
                         prompt=prompt,
                         dry_run=dry_run,
                         client_scope=client_scope,
+                        input_source=input_source,
+                        stt_meta=stt_meta,
                     )
         return None
 

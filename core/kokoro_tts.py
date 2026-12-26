@@ -93,25 +93,26 @@ class KokoroTTS:
         self._load_pipeline(self.device)
 
     def _load_pipeline(self, target_device: str):
-        print(f"[Kokoro TTS] Loading 82M model onto {target_device} (Voice: {self.voice})...")
-        try:
-            self.device = target_device
-            self.pipeline = KPipeline(
-                repo_id="hexgrad/Kokoro-82M",
-                lang_code=self.lang_code,
-                device=self.device,
-            )
-            self.is_offloaded = False
-            print(f"[Kokoro TTS] Engine online on {self.device.upper()}.")
-        except Exception as e:
-            print(f"[Kokoro CUDA Warning]: {e}. Retrying on CPU...")
-            self.device = "cpu"
-            self.pipeline = KPipeline(
-                repo_id="hexgrad/Kokoro-82M",
-                lang_code=self.lang_code,
-                device="cpu",
-            )
-            self.is_offloaded = False
+        with self._lock:
+            print(f"[Kokoro TTS] Loading 82M model onto {target_device} (Voice: {self.voice})...")
+            try:
+                self.device = target_device
+                self.pipeline = KPipeline(
+                    repo_id="hexgrad/Kokoro-82M",
+                    lang_code=self.lang_code,
+                    device=self.device,
+                )
+                self.is_offloaded = False
+                print(f"[Kokoro TTS] Engine online on {self.device.upper()}.")
+            except Exception as e:
+                print(f"[Kokoro CUDA Warning]: {e}. Retrying on CPU...")
+                self.device = "cpu"
+                self.pipeline = KPipeline(
+                    repo_id="hexgrad/Kokoro-82M",
+                    lang_code=self.lang_code,
+                    device="cpu",
+                )
+                self.is_offloaded = False
 
     def offload_from_gpu(self, dry_run: bool = False) -> bool:
         """Releases Kokoro CUDA pipeline from VRAM during Gaming Light Mode."""
@@ -235,22 +236,25 @@ class KokoroTTS:
     ) -> Generator[bytes, None, None]:
         """Yields raw int16 PCM bytes per sentence with dynamic circadian & urgency prosody."""
         clean_text = normalize_for_tts(text)
-        if not self.pipeline or not clean_text.strip():
+        if not clean_text.strip():
             return
 
         prosody = self.get_prosody_config(urgency=urgency, current_hour=current_hour)
         speed = prosody["speed"]
         gain = prosody["gain"]
 
-        generator = self.pipeline(clean_text, voice=self.voice, speed=speed)
-        for _, _, audio in generator:
-            if audio is None or len(audio) == 0:
-                continue
+        with self._lock:
+            if not self.pipeline:
+                return
+            generator = self.pipeline(clean_text, voice=self.voice, speed=speed)
+            for _, _, audio in generator:
+                if audio is None or len(audio) == 0:
+                    continue
 
-            audio_np = audio.cpu().numpy() if hasattr(audio, "cpu") else np.array(audio)
-            audio_scaled = np.clip(audio_np * gain, -1.0, 1.0)
-            audio_int16 = (audio_scaled * 32767).astype(np.int16)
-            yield audio_int16.tobytes()
+                audio_np = audio.cpu().numpy() if hasattr(audio, "cpu") else np.array(audio)
+                audio_scaled = np.clip(audio_np * gain, -1.0, 1.0)
+                audio_int16 = (audio_scaled * 32767).astype(np.int16)
+                yield audio_int16.tobytes()
 
     def speak(self, text: str, urgency: str = "normal", current_hour: Optional[int] = None) -> bool:
         """Synthesizes `text` via `synthesize_stream` and plays PCM audio safely via PyAudio."""

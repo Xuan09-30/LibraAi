@@ -138,29 +138,136 @@ def send_wol_packet(
                 pass
 
 
-def set_alsa_volume(percent: int, *, control: str = "Master", timeout_sec: float = 3.0) -> bool:
-    """Sets Pi 4 ALSA playback volume (0-100%) safely via `amixer` without shell=True."""
+_CAPTURE_CONTROL_RE = re.compile(
+    r"(?:\bmic\w*|\bcapture\w*|\badc\w*|internal\s+mic|\binput\w*|\brec\d*\b|\brecord\w*)",
+    re.IGNORECASE,
+)
+_SCONTROL_NAME_RE = re.compile(r"Simple mixer control '([^']+)'")
+_PLAYBACK_CONTROL_PRIORITY = ("PCM", "Speaker", "Headphone", "Master")
+
+
+def _is_capture_control(name: str) -> bool:
+    clean = str(name or "").strip()
+    if not clean:
+        return True
+    return bool(_CAPTURE_CONTROL_RE.search(clean))
+
+
+def _discover_alsa_playback_controls(
+    amixer_bin: str,
+    card: str,
+    *,
+    timeout_sec: float = 3.0,
+) -> list[str]:
+    """Queries `amixer -c <card> scontrols` and returns non-capture playback controls."""
+    cmd = [amixer_bin, "-c", str(card), "scontrols"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        if proc.returncode != 0:
+            logger.warning(
+                "[PiSpeaker] ALSA control discovery failed (rc=%s): %s | stderr=%s",
+                proc.returncode,
+                " ".join(cmd),
+                (proc.stderr or "").strip(),
+            )
+            return []
+        found = _SCONTROL_NAME_RE.findall(proc.stdout or "")
+        playback: list[str] = []
+        seen_low: set[str] = set()
+        for name in found:
+            clean = name.strip()
+            low = clean.lower()
+            if not clean or low in seen_low or _is_capture_control(clean):
+                continue
+            seen_low.add(low)
+            playback.append(clean)
+        logger.info("[PiSpeaker] %s -> discovered playback controls=%s", " ".join(cmd), playback)
+        return playback
+    except Exception as exc:
+        logger.warning("[PiSpeaker] ALSA control discovery error: %s | err=%s", " ".join(cmd), exc)
+        return []
+
+
+def set_alsa_volume(
+    percent: int,
+    *,
+    control: str = "Master",
+    card: str = "S2816",
+    timeout_sec: float = 3.0,
+) -> bool:
+    """
+    Sets Pi 4 ALSA playback volume (0-100%) safely via `amixer` without shell=True.
+    Dynamically inspects `amixer -c <card> scontrols` (excluding capture/mic controls)
+    and falls back through PCM/Speaker/Headphone/Master on the target card and default card.
+    """
+    clamped = max(0, min(100, int(percent)))
     amixer_bin = shutil.which("amixer")
     if not amixer_bin:
+        logger.warning("[PiSpeaker] amixer not found; cannot set ALSA volume to %d%%", clamped)
         return False
-    clamped = max(0, min(100, int(percent)))
-    controls = [control] if control else []
-    for fb in ("Master", "PCM", "Speaker"):
-        if fb not in controls:
-            controls.append(fb)
-    for ctl in controls:
+
+    clean_card = str(card or "").strip()
+    clean_control = str(control or "").strip()
+    attempts: list[tuple[tuple[str, ...], str]] = []
+    seen_attempts: set[tuple[tuple[str, ...], str]] = set()
+
+    def _add_attempt(card_args: tuple[str, ...], ctl_name: str) -> None:
+        if not ctl_name or _is_capture_control(ctl_name):
+            return
+        key = (card_args, ctl_name)
+        if key not in seen_attempts:
+            seen_attempts.add(key)
+            attempts.append(key)
+
+    if clean_card:
+        card_args = ("-c", clean_card)
+        discovered = _discover_alsa_playback_controls(amixer_bin, clean_card, timeout_sec=timeout_sec)
+        if discovered:
+            disc_by_low = {c.lower(): c for c in discovered}
+            if clean_control and not _is_capture_control(clean_control):
+                matched = disc_by_low.get(clean_control.lower())
+                if matched:
+                    _add_attempt(card_args, matched)
+            for prio in _PLAYBACK_CONTROL_PRIORITY:
+                matched = disc_by_low.get(prio.lower())
+                if matched:
+                    _add_attempt(card_args, matched)
+            for rem in discovered:
+                _add_attempt(card_args, rem)
+        for fb in _PLAYBACK_CONTROL_PRIORITY:
+            _add_attempt(card_args, fb)
+
+    default_args: tuple[str, ...] = ()
+    if clean_control and not _is_capture_control(clean_control):
+        _add_attempt(default_args, clean_control)
+    for fb in _PLAYBACK_CONTROL_PRIORITY:
+        _add_attempt(default_args, fb)
+
+    for card_args, ctl in attempts:
+        cmd = [amixer_bin, *card_args, "-q", "sset", ctl, f"{clamped}%"]
         try:
             proc = subprocess.run(
-                [amixer_bin, "-q", "sset", ctl, f"{clamped}%"],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
             )
             if proc.returncode == 0:
-                logger.info(f"[PiSpeaker] Set ALSA {ctl} volume to {clamped}%")
+                logger.info("[PiSpeaker] ALSA volume command succeeded: %s (volume=%d%%)", " ".join(cmd), clamped)
                 return True
+            logger.warning(
+                "[PiSpeaker] ALSA volume command failed (rc=%s): %s | stderr=%s",
+                proc.returncode,
+                " ".join(cmd),
+                (proc.stderr or "").strip(),
+            )
         except Exception as exc:
-            logger.warning(f"[PiSpeaker] amixer {ctl} failed: {exc}")
+            logger.warning("[PiSpeaker] ALSA volume command error: %s | err=%s", " ".join(cmd), exc)
     return False
 
 

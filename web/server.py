@@ -4480,6 +4480,92 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             session_id=sid,
             client_scope=scope,
         )
+
+        # Trusted Pi 4 bedside macro fast-paths (awake Windows PC):
+        # Must remain strictly gated by `is_trusted_pi_node` so untrusted callers never trigger sleep/app launch.
+        if is_trusted_pi_node:
+            if re.search(r"\bgood\s*night\b|\bgoodnight\b|\bgoing\s+to\s+sleep\b|\bbedtime\s+mode\b", transcribed_text, re.IGNORECASE):
+                pi_cfg = _cm_load_merged_config(config_path=config_path).get("pi_node", {})
+                if not isinstance(pi_cfg, dict):
+                    pi_cfg = {}
+                raw_gn_vol = pi_cfg.get("good_night_volume_pct")
+                gn_vol = max(0, min(100, int(raw_gn_vol if raw_gn_vol is not None else 25)))
+                reply_text = "Good night. Putting your PC to sleep now."
+                audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
+                dry_run_sleep = (
+                    request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes")
+                    or os.environ.get("LIBRA_TEST_MODE") == "1"
+                    or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                    or sys.platform != "win32"
+                )
+                if not dry_run_sleep:
+                    def _delayed_voice_sleep():
+                        try:
+                            time.sleep(3.5)
+                            import ctypes
+                            ctypes.windll.powrprof.SetSuspendState(False, False, False)
+                        except Exception as slp_err:
+                            logger.warning(f"[VoiceSleep] SetSuspendState failed: {slp_err}")
+                    threading.Thread(target=_delayed_voice_sleep, daemon=True, name="LibraVoiceSleepThread").start()
+
+                return JSONResponse({
+                    "status": "success",
+                    "transcribed_text": transcribed_text,
+                    "reply_text": reply_text,
+                    "action": "macro_good_night",
+                    "session_id": sid,
+                    "client_scope": scope,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "audio_base64": audio_b64 or "",
+                    "tts_unavailable": not bool(audio_b64),
+                    "pi_action": {"set_volume_pct": gn_vol},
+                })
+
+            if re.search(r"\bgood\s*morning\b|\bgoodmorning\b|\bmorning\s+libra\b", transcribed_text, re.IGNORECASE):
+                pi_cfg = _cm_load_merged_config(config_path=config_path).get("pi_node", {})
+                if not isinstance(pi_cfg, dict):
+                    pi_cfg = {}
+                raw_gm_vol = pi_cfg.get("morning_volume_pct")
+                gm_vol = max(0, min(100, int(raw_gm_vol if raw_gm_vol is not None else 75)))
+                morning_app = str(pi_cfg.get("morning_app") or pi_cfg.get("good_morning_app") or "").strip()
+                city = str(pi_cfg.get("default_city") or "Kuala Lumpur").strip()
+
+                from pi_node.pc_handoff import fetch_fast_weather
+                weather_line = await asyncio.to_thread(fetch_fast_weather, city=city, timeout_sec=3.0)
+                reply_text = f"Good morning! {weather_line}"
+                audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
+
+                is_dry_run = (
+                    request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes")
+                    or os.environ.get("LIBRA_TEST_MODE") == "1"
+                    or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                )
+                dispatcher = getattr(supervisor.llm, "dispatcher", None)
+                if morning_app and dispatcher is not None:
+                    await asyncio.to_thread(
+                        run_in_turn_context,
+                        audio_turn_ctx,
+                        dispatcher.launch_app,
+                        morning_app,
+                        dry_run=is_dry_run,
+                        raw_trigger=transcribed_text,
+                        route="voice.good_morning",
+                    )
+
+                return JSONResponse({
+                    "status": "success",
+                    "transcribed_text": transcribed_text,
+                    "reply_text": reply_text,
+                    "action": "macro_good_morning",
+                    "session_id": sid,
+                    "client_scope": scope,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "audio_base64": audio_b64 or "",
+                    "tts_unavailable": not bool(audio_b64),
+                    "pi_action": {"set_volume_pct": gm_vol},
+                    "morning_app": morning_app,
+                })
+
         res = await asyncio.to_thread(
             run_in_turn_context,
             audio_turn_ctx,
@@ -4581,6 +4667,86 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         return JSONResponse({
             "status": "sleeping" if not dry_run_sleep else "dry_run_sleep",
             "message": "Good night. Putting your desktop to sleep now.",
+        })
+
+    @app.post("/api/apps/launch")
+    async def post_pi_apps_launch(
+        request: Request,
+        auth: Dict[str, Any] = Depends(authenticate_request),
+    ):
+        """
+        Trusted Pi 4-only endpoint to launch an allowlisted/discovered desktop app
+        (e.g. `morning_app` after Wake-on-LAN readiness). Strictly requires Host Bearer
+        token + `X-Libra-Client: pi_node`.
+        """
+        role_sys = str(auth.get("role", "guest")).lower()
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        is_pi_hdr = (request.headers.get("x-libra-client") or "").strip().lower() == "pi_node"
+        has_host_bearer = (
+            role_sys == "host"
+            and auth.get("method") in ("master_token", "user_token")
+            and auth_hdr.lower().startswith("bearer ")
+        )
+        if not (has_host_bearer and is_pi_hdr):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: /api/apps/launch is restricted to trusted pi_node Host Bearer requests.",
+            )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON request body.")
+
+        app_name = str(payload.get("app") or "").strip()
+        if not app_name:
+            raise HTTPException(status_code=400, detail="Missing or empty 'app' field.")
+
+        dispatcher = getattr(supervisor.llm, "dispatcher", None)
+        if dispatcher is None:
+            raise HTTPException(status_code=503, detail="App dispatcher unavailable")
+
+        is_dry_run = (
+            bool(payload.get("dry_run", False))
+            or request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes")
+            or os.environ.get("LIBRA_TEST_MODE") == "1"
+            or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        )
+        launch_ctx = TurnContext(
+            user_email=str(auth.get("email") or "").strip().lower(),
+            user_role=role_sys,
+            session_id="pi_node_launch",
+            client_scope="local_desktop",
+        )
+        ok, msg = await asyncio.to_thread(
+            run_in_turn_context,
+            launch_ctx,
+            dispatcher.launch_app,
+            app_name,
+            dry_run=is_dry_run,
+            raw_trigger="pi_node.morning_app",
+            route="api.pi_apps_launch",
+        )
+        last_res = getattr(dispatcher, "last_launch_result", None) or {}
+        launch_status = str(last_res.get("status") or ("dry_run" if (ok and is_dry_run) else ("launched" if ok else "error")))
+        if not ok:
+            status_code = 403 if launch_status == "blocked" else 400
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "ok": False,
+                    "status": launch_status,
+                    "app": app_name,
+                    "message": msg,
+                },
+            )
+        return JSONResponse({
+            "ok": True,
+            "status": "dry_run" if is_dry_run else "launched",
+            "app": app_name,
+            "message": msg,
         })
 
     # -----------------------------------------------------------------------

@@ -19,7 +19,7 @@ import os
 import threading
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
 
 import requests
@@ -73,6 +73,7 @@ class VoiceForwardResult:
     tts_unavailable: bool = False
     pc_offline: bool = False
     error: str = ""
+    pi_action: Dict[str, Any] = field(default_factory=dict)
 
 
 class PiPCHandoffClient:
@@ -325,6 +326,9 @@ class PiPCHandoffClient:
             if not isinstance(payload, dict):
                 return VoiceForwardResult(ok=False, status_code=200, error="Invalid JSON from /api/voice.")
 
+            raw_pi_action = payload.get("pi_action")
+            pi_action = dict(raw_pi_action) if isinstance(raw_pi_action, dict) else {}
+
             return VoiceForwardResult(
                 ok=True,
                 status_code=200,
@@ -335,6 +339,7 @@ class PiPCHandoffClient:
                 session_id=str(payload.get("session_id") or session_id or ""),
                 audio_base64=str(payload.get("audio_base64") or "").strip(),
                 tts_unavailable=bool(payload.get("tts_unavailable", False)),
+                pi_action=pi_action,
             )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as net_err:
             return VoiceForwardResult(
@@ -372,6 +377,58 @@ class PiPCHandoffClient:
             return {"ok": False, "status_code": int(resp.status_code), "error": f"HTTP {resp.status_code}"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            if owned and hasattr(sess, "close"):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+    def launch_app(self, app_name: str, *, dry_run: bool = False, timeout_sec: float = 5.0) -> Dict[str, Any]:
+        """Calls trusted Pi 4-only `POST /api/apps/launch` on the Windows Main PC."""
+        clean_app = str(app_name or "").strip()
+        if not clean_app:
+            return {"ok": False, "error": "app_name is empty."}
+
+        cfg = self._resolve_config()
+        base_url = cfg["pc_base_url"]
+        token = cfg["pc_access_token"]
+        if not base_url:
+            return {"ok": False, "error": "pc_base_url is not configured."}
+
+        headers: Dict[str, str] = {"X-Libra-Client": "pi_node"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        sess, owned = self._get_session()
+        try:
+            resp = sess.post(
+                f"{base_url}/api/apps/launch",
+                headers=headers,
+                json={"app": clean_app, "dry_run": bool(dry_run)},
+                timeout=float(timeout_sec),
+            )
+            code = int(resp.status_code)
+            data = resp.json() if hasattr(resp, "json") else {}
+            if not isinstance(data, dict):
+                data = {}
+            if code == 200 and data.get("ok") is True:
+                return {
+                    "ok": True,
+                    "status": data.get("status", "launched"),
+                    "app": data.get("app", clean_app),
+                    "message": data.get("message", ""),
+                }
+            return {
+                "ok": False,
+                "status_code": code,
+                "status": data.get("status", "error"),
+                "app": clean_app,
+                "message": data.get("message", ""),
+                "error": data.get("detail") or data.get("message") or f"HTTP {code}",
+            }
+        except Exception as exc:
+            return {"ok": False, "app": clean_app, "error": str(exc)}
         finally:
             if owned and hasattr(sess, "close"):
                 try:

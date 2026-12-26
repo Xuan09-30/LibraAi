@@ -9,6 +9,8 @@ import time
 
 import sqlite3
 
+from core.sqlite_pool import get_sqlite_pool
+
 try:
     import sqlite_vec
     SQLITE_VEC_AVAILABLE = hasattr(sqlite3.Connection, "enable_load_extension")
@@ -215,34 +217,32 @@ class SemanticMemory:
 
             self.start_vault_watchdog()
 
+    def _load_vec_extension(self, conn: sqlite3.Connection) -> None:
+        if SQLITE_VEC_AVAILABLE and sqlite_vec is not None:
+            conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(conn)
+            finally:
+                conn.enable_load_extension(False)
+
     def _get_connection(self) -> sqlite3.Connection:
         if self.db_path == ":memory:":
             if self._shared_conn is None:
                 conn = sqlite3.connect(":memory:", check_same_thread=False, timeout=15.0)
                 try:
-                    conn.execute("PRAGMA busy_timeout = 15000;")
+                    conn.execute("PRAGMA busy_timeout = 5000;")
+                    conn.execute("PRAGMA temp_store = MEMORY;")
                 except Exception:
                     pass
-                if SQLITE_VEC_AVAILABLE and sqlite_vec is not None:
-                    conn.enable_load_extension(True)
-                    sqlite_vec.load(conn)
-                    conn.enable_load_extension(False)
+                self._load_vec_extension(conn)
                 self._shared_conn = conn
             return self._shared_conn
 
-        conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA busy_timeout = 15000;")
-            conn.execute("PRAGMA cache_size = -64000;")
-        except Exception:
-            pass
-        if SQLITE_VEC_AVAILABLE and sqlite_vec is not None:
-            conn.enable_load_extension(True)
-            sqlite_vec.load(conn)
-            conn.enable_load_extension(False)
-        return conn
+        return get_sqlite_pool().get_connection(
+            self.db_path,
+            init_fn=self._load_vec_extension,
+            init_key="sqlite_vec",
+        )
 
     def _init_db(self):
 
@@ -2824,8 +2824,7 @@ class SemanticMemory:
 
             self.sync_fact_to_vault_markdown(f["id"])
 
-    def close(self):
-        """Cleanly stops background observers and closes database connections."""
+    def _cleanup_resources(self, *, close_file_pool: bool = False) -> None:
         if hasattr(self, "_vault_observer") and self._vault_observer:
             try:
                 self._vault_observer.stop()
@@ -2843,9 +2842,19 @@ class SemanticMemory:
                 pass
             self._shared_conn = None
 
+        if close_file_pool and getattr(self, "db_path", None) and self.db_path != ":memory:":
+            try:
+                get_sqlite_pool().close_db(self.db_path)
+            except Exception:
+                pass
+
+    def close(self):
+        """Cleanly stops background observers and closes database connections."""
+        self._cleanup_resources(close_file_pool=True)
+
     def __del__(self):
         try:
-            self.close()
+            self._cleanup_resources(close_file_pool=False)
         except Exception:
             pass
 

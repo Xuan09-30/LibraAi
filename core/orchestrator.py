@@ -29,6 +29,7 @@ BLOCKED_REMOTE_ACTIONS = {
     "close_app",
     "shutdown",
     "analyze_screen",
+    "camera_snapshot",
     "open_folder",
     "open_file",
     "create_folder",

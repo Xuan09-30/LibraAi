@@ -46,8 +46,11 @@ DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
     "piper_model": "en_US-amy-medium",
     "piper_http_url": "",
     "good_night_volume_pct": 25,
+    "morning_volume_pct": 75,
+    "morning_app": "",
     "good_morning_app": "",
     "alsa_mixer_control": "Master",
+    "alsa_card": "S2816",
     "default_city": "Kuala Lumpur",
     "utterance_max_sec": 4.5,
     "utterance_silence_sec": 0.9,
@@ -294,10 +297,10 @@ class PiLocalIntentHandler:
     def trigger_good_night_macro(self, *, transcript: str = "good night") -> IntentResult:
         """Phase 2B.4: Sleeps the Windows PC via trusted /api/system/sleep and lowers Pi ALSA volume."""
         cfg = self.load_config()
-        vol_pct = int(cfg.get("good_night_volume_pct", 25) or 25)
-        mixer_ctl = str(cfg.get("alsa_mixer_control") or "Master").strip()
+        raw_vol = cfg.get("good_night_volume_pct")
+        vol_pct = int(raw_vol if raw_vol is not None else 25)
         sleep_res = self.pc_handoff.sleep_pc() if (self.pc_handoff and self.pc_handoff.is_configured()) else {"ok": False}
-        self._volume_setter(vol_pct, control=mixer_ctl)
+        self._set_volume_safe(vol_pct, cfg)
         if sleep_res.get("ok"):
             spoken = "Good night. Putting your desktop to sleep and lowering speaker volume."
         else:
@@ -314,10 +317,15 @@ class PiLocalIntentHandler:
         return res
 
     def trigger_good_morning_macro(self, *, transcript: str = "good morning") -> IntentResult:
-        """Phase 2B.4: Wakes Windows PC via WoL, speaks fast Open-Meteo weather, and optionally queues morning app."""
+        """Phase 2B.4: Restores Pi ALSA volume, wakes Windows PC via WoL, speaks fast Open-Meteo weather, and launches morning app."""
         cfg = self.load_config()
+        raw_vol = cfg.get("morning_volume_pct")
+        morning_vol = int(raw_vol if raw_vol is not None else 75)
+        self._set_volume_safe(morning_vol, cfg)
+
         city = str(cfg.get("default_city") or "Kuala Lumpur").strip()
         mac = str(cfg.get("pc_mac") or "").strip()
+        morning_app = str(cfg.get("morning_app") or cfg.get("good_morning_app") or "").strip()
         wol_res = None
         if mac:
             wol_res = self._wol_sender(
@@ -331,9 +339,15 @@ class PiLocalIntentHandler:
         self._speak_safe_cfg(spoken, cfg)
 
         if wol_res and wol_res.ok and self.enable_wake_readiness_poll and self.pc_handoff and self.pc_handoff.is_configured():
+            on_ready_extra = (
+                (lambda app=morning_app: self.pc_handoff.launch_app(app))
+                if morning_app
+                else None
+            )
             self.start_pc_readiness_poll(
                 tts_command=str(cfg.get("tts_command") or "espeak-ng").strip(),
                 output_device_index=cfg.get("output_device_index"),
+                on_ready_extra=on_ready_extra,
             )
 
         res = IntentResult(
@@ -422,6 +436,7 @@ class PiLocalIntentHandler:
                         mode = self._play_kokoro_audio_b64(fwd.audio_base64)
                         if mode == "fallback_local":
                             self._speak_safe_cfg(reply, cfg)
+                        self._apply_pi_action(getattr(fwd, "pi_action", None), cfg)
                         logger.info(f"[PiIntent] Wake-and-Queue replayed command -> {fwd.transcribed_text!r}")
                 else:
                     logger.warning(f"[PiIntent] Wake-and-Queue did not reach PC: {ready.error}")
@@ -599,6 +614,7 @@ class PiLocalIntentHandler:
         *,
         tts_command: str = "espeak-ng",
         output_device_index: Optional[int] = None,
+        on_ready_extra: Optional[Callable[[], None]] = None,
     ) -> bool:
         """
         Spawns a non-blocking daemon thread polling `/api/health` over Tailscale
@@ -621,6 +637,11 @@ class PiLocalIntentHandler:
                     )
                     if callable(self._on_pc_ready):
                         self._on_pc_ready(ready_res)
+                    if callable(on_ready_extra):
+                        try:
+                            on_ready_extra()
+                        except Exception as extra_err:
+                            logger.warning(f"[PiIntent] on_ready_extra callback error: {extra_err}")
 
                 self.pc_handoff.wait_for_pc_ready(
                     stop_event=self._poll_stop_event,
@@ -758,6 +779,7 @@ class PiLocalIntentHandler:
                 playback_label = "PC Kokoro (aplay timeout; no local fallback)"
             else:
                 playback_label = "PC Kokoro (aplay)"
+            self._apply_pi_action(getattr(fwd, "pi_action", None), cfg)
             logger.info(
                 f"[PiIntent] PC voice handoff | transcribed={fwd.transcribed_text!r} | "
                 f"playback={playback_label}"
@@ -910,6 +932,29 @@ class PiLocalIntentHandler:
         except Exception as exc:
             logger.warning(f"[PiIntent] Kokoro aplay failed to start (falling back to local TTS): {exc}")
             return "fallback_local"
+
+    def _set_volume_safe(self, percent: int, cfg: Dict[str, Any]) -> bool:
+        mixer_ctl = str(cfg.get("alsa_mixer_control") or "Master").strip()
+        alsa_card = str(cfg.get("alsa_card") or "S2816").strip()
+        clamped = max(0, min(100, int(percent)))
+        try:
+            return bool(self._volume_setter(clamped, control=mixer_ctl, card=alsa_card))
+        except TypeError:
+            try:
+                return bool(self._volume_setter(clamped, control=mixer_ctl))
+            except Exception as exc:
+                logger.warning(f"[PiIntent] Volume setter error: {exc}")
+                return False
+        except Exception as exc:
+            logger.warning(f"[PiIntent] Volume setter error: {exc}")
+            return False
+
+    def _apply_pi_action(self, pi_action: Any, cfg: Dict[str, Any]) -> None:
+        if isinstance(pi_action, dict) and "set_volume_pct" in pi_action and pi_action["set_volume_pct"] is not None:
+            try:
+                self._set_volume_safe(int(pi_action["set_volume_pct"]), cfg)
+            except (TypeError, ValueError) as exc:
+                logger.warning(f"[PiIntent] Invalid set_volume_pct in pi_action: {exc}")
 
     def _speak_safe_cfg(self, text: str, cfg: Dict[str, Any]) -> None:
         self._speak_safe(
