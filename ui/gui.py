@@ -1232,7 +1232,6 @@ class VoiceAssistantWorker(QThread):
                                             ack_played = False
                                             if not is_game_active and not self.mute_tts and pyaudio is not None:
                                                 try:
-                                                    from core.config_manager import load_section
                                                     from core.wake_ack import (
                                                         DEFAULT_WAKE_ACK_REL_PATH,
                                                         ensure_wake_ack_wav,

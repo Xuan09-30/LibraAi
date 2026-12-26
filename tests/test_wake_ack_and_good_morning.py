@@ -528,3 +528,80 @@ def test_gui_wake_ack_block_does_not_reference_undefined_logger():
     gui_src = open(os.path.join(PROJECT_ROOT, "ui", "gui.py"), "r", encoding="utf-8").read()
     assert "logger.debug(" not in gui_src
 
+
+def test_voice_worker_startup_load_section_not_shadowed_by_local_import(monkeypatch):
+    """
+    Regression test for startup crash:
+      UnboundLocalError: cannot access local variable 'load_section' where it is not associated with a value
+    Verifies both structurally (co_varnames + AST check across ui/gui.py) and at runtime by
+    executing VoiceAssistantWorker._run_worker_main through its config-loading startup path.
+    """
+    import ast
+    import ui.gui as gui_mod
+
+    # 1. Structural check: `load_section` must not be bound as a local variable in `_run_worker_main`
+    assert "load_section" not in gui_mod.VoiceAssistantWorker._run_worker_main.__code__.co_varnames
+
+    # 2. Runtime execution of `_run_worker_main` up through the `load_section("wakeword", ...)` startup call
+    class _StopAfterWakewordConfig(RuntimeError):
+        pass
+
+    seen_sections: List[str] = []
+    real_load_section = gui_mod.load_section
+
+    def _spy_load_section(section, *args, **kwargs):
+        seen_sections.append(section)
+        if section == "wakeword":
+            raise _StopAfterWakewordConfig("reached wakeword config cleanly without UnboundLocalError")
+        return real_load_section(section, *args, **kwargs)
+
+    monkeypatch.setattr(gui_mod, "load_section", _spy_load_section)
+
+    fake_worker = SimpleNamespace(
+        running=False,
+        status_changed=SimpleNamespace(emit=lambda *a, **k: None),
+        telemetry_update=SimpleNamespace(emit=lambda *a, **k: None),
+        log_received=SimpleNamespace(emit=lambda *a, **k: None),
+    )
+
+    with pytest.raises(_StopAfterWakewordConfig):
+        gui_mod.VoiceAssistantWorker._run_worker_main(fake_worker)
+    assert "wakeword" in seen_sections
+
+    # 3. Module-wide AST guard: no function in ui/gui.py may load a module-level import before a nested local import of the same name
+    gui_src = open(os.path.join(PROJECT_ROOT, "ui", "gui.py"), "r", encoding="utf-8").read()
+    tree = ast.parse(gui_src)
+    mod_imports = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                mod_imports.add(alias.asname or alias.name.split(".")[0])
+
+    unbound_risks = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_imp: Dict[str, List[int]] = {}
+            loads: Dict[str, List[int]] = {}
+
+            def _walk_fn(n):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n is not node:
+                    return
+                if isinstance(n, (ast.Import, ast.ImportFrom)):
+                    for alias in n.names:
+                        nm = alias.asname or alias.name.split(".")[0]
+                        if nm in mod_imports:
+                            local_imp.setdefault(nm, []).append(n.lineno)
+                elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    loads.setdefault(n.id, []).append(n.lineno)
+                for child in ast.iter_child_nodes(n):
+                    _walk_fn(child)
+
+            _walk_fn(node)
+            for nm, imp_lines in local_imp.items():
+                early = [ln for ln in loads.get(nm, []) if ln < min(imp_lines)]
+                if early:
+                    unbound_risks.append((node.name, nm, early, imp_lines))
+
+    assert unbound_risks == [], f"Shadowed local imports risk UnboundLocalError: {unbound_risks}"
+
+
