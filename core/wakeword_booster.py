@@ -1,4 +1,5 @@
 import time
+import re
 import collections
 from typing import List, Union
 import numpy as np
@@ -178,3 +179,28 @@ class WakeWordBooster:
         self.accumulator = np.array([], dtype=np.int16)
         self.preroll_buffer.clear()
         self.consecutive_hits = 0
+
+    @staticmethod
+    def verify_post_stt_wake_address(
+        user_text: str,
+        is_game_active: bool = False,
+        in_followup_mode: bool = False,
+        from_text_input: bool = False,
+    ) -> bool:
+        """
+        Baseline Post-STT Wake-Word Verification Gate.
+        Applies ALWAYS to transcribed audio outside of an active follow-up conversation:
+          - If submitted via typed text input (from_text_input=True), always allowed.
+          - If in an active follow-up conversation window AND NOT in gaming mode, allowed.
+          - Otherwise (all initial voice activations, both desktop and gaming mode),
+            requires the transcript to explicitly address 'Libra' (e.g. 'Hey Libra', 'Libra').
+        """
+        if from_text_input:
+            return True
+        if not user_text or not str(user_text).strip():
+            return False
+        if in_followup_mode and not is_game_active:
+            return True
+        text_lower = str(user_text).lower()
+        return bool(re.search(r"\b(?:hey\s+|ok\s+|okay\s+|hello\s+|hi\s+)?libra\b", text_lower))
+

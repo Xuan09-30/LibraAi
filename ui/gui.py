@@ -30,6 +30,8 @@ import warnings
 import wave
 from typing import Any, Dict, Optional
 
+import psutil
+
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 try:
     os.chdir(PROJECT_ROOT)
@@ -38,6 +40,7 @@ except Exception:
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from core.command_normalizer import match_open_app_command, resolve_app_target, strip_command_prefixes
 from core.config_manager import load_section, save_local_config_section
 from core.version import LIBRA_VERSION, get_client_build_string, get_full_version_string
 from ui.tokens import FONT_DISPLAY, STATUS_THEMES, get_palette, get_shared_qss
@@ -173,49 +176,107 @@ if sys.platform == "win32":
 # =====================================================================
 # ATOMIC WINDOWS SINGLE-INSTANCE GUARD (STRICTLY WIN32-GUARDED)
 # =====================================================================
-_is_reload = (
-    any(arg.startswith("--reload-") or arg.startswith("--reloaded-") for arg in sys.argv)
-    or "pytest" in sys.modules
-    or os.environ.get("LIBRA_TEST_MODE") == "1"
-)
-_libra_mutex_handle = None
+SINGLETON_MUTEX_NAME = "Global\\LibraAi_GUI_Singleton"
+_singleton_mutex_handle = None
+_held_mutex_names = set()
 
-if sys.platform == "win32" and not _is_reload:
+
+def _should_fast_path_open_app(text: str, known_apps: Any) -> Optional[str]:
+    # fast path: anchored start-of-command only; see core/command_normalizer.py
+    target = match_open_app_command(text)
+    if not target:
+        return None
+    return resolve_app_target(target, known_apps)
+
+
+def acquire_single_instance(name: str = SINGLETON_MUTEX_NAME) -> bool:
+    global _singleton_mutex_handle, _held_mutex_names
+    if sys.platform != "win32":
+        return True
+
+    if name in _held_mutex_names:
+        return True
+
     ERROR_ALREADY_EXISTS = 183
-    MUTEX_NAME = "Local\\ProjectLibra_MasterInstance_Mutex_chenx"
-    try:
-        _kernel32 = ctypes.windll.kernel32
-        _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-        _kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
 
-        _libra_mutex_handle = _kernel32.CreateMutexW(None, True, MUTEX_NAME)
-        _last_err = _kernel32.GetLastError()
+    handle = kernel32.CreateMutexW(None, False, name)
+    last_err = kernel32.GetLastError()
+    if last_err == ERROR_ALREADY_EXISTS:
+        if handle:
+            kernel32.CloseHandle(handle)
+        return False
+    if not handle:
+        return False
 
-        if _last_err == ERROR_ALREADY_EXISTS or _libra_mutex_handle == 0:
-            print(
-                f"[{time.strftime('%H:%M:%S')}] [SingleInstanceGuard] Duplicate instance detected. "
-                "Signaling primary instance and terminating immediately."
-            )
-            try:
-                from PyQt6.QtCore import QCoreApplication
-                from PyQt6.QtNetwork import QLocalSocket
+    _singleton_mutex_handle = handle
+    _held_mutex_names.add(name)
+    return True
 
-                _temp_app = QCoreApplication(sys.argv)
-                _sock = QLocalSocket()
-                for _ in range(15):
-                    _sock.connectToServer("libra_instance_ipc")
-                    if _sock.waitForConnected(500):
-                        _sock.write(b"show\n")
-                        _sock.waitForBytesWritten(1000)
-                        _sock.waitForReadyRead(500)
-                        _sock.disconnectFromServer()
-                        break
-                    time.sleep(0.2)
-            except Exception:
-                pass
-            sys.exit(0)
-    except Exception:
-        pass
+
+def find_stale_gui_instances(current_pid: int, process_iter=None) -> list[int]:
+    if process_iter is None:
+        process_iter = psutil.process_iter(["pid", "name", "cmdline"])
+
+    stale_pids = []
+    for proc in process_iter:
+        try:
+            info = getattr(proc, "info", None)
+            if not isinstance(info, dict):
+                continue
+            pid = info.get("pid")
+            if pid is None or int(pid) == int(current_pid):
+                continue
+
+            name = (info.get("name") or "").lower()
+            if name not in ("python.exe", "pythonw.exe", "python", "pythonw"):
+                continue
+
+            cmdline = info.get("cmdline")
+            if not cmdline or not isinstance(cmdline, (list, tuple)):
+                continue
+
+            cmdline_str = " ".join(cmdline).lower()
+            if "ui/gui.py" in cmdline_str or "ui\\gui.py" in cmdline_str:
+                stale_pids.append(int(pid))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+
+    return stale_pids
+
+
+def terminate_stale_gui_instances(pids: list[int]) -> int:
+    terminated_count = 0
+    procs_to_wait = []
+
+    for pid in pids:
+        try:
+            p = psutil.Process(pid)
+            p.terminate()
+            procs_to_wait.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception:
+            continue
+
+    if procs_to_wait:
+        try:
+            gone, alive = psutil.wait_procs(procs_to_wait, timeout=3.0)
+            terminated_count = len(gone)
+            for p in alive:
+                try:
+                    p.kill()
+                    terminated_count += 1
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        except Exception:
+            terminated_count = len(procs_to_wait)
+
+    return terminated_count
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QRadialGradient
@@ -1345,7 +1406,7 @@ class VoiceAssistantWorker(QThread):
                     continue
 
                 clean_cmd = re.sub(r"[^a-zA-Z\s]", " ", user_text).strip().lower()
-                clean_cmd_stripped = re.sub(r"^(?:hey\s+libra|libra|please)\s+", "", clean_cmd).strip().lower()
+                clean_cmd_stripped = strip_command_prefixes(clean_cmd)
                 show_phrases = {
                     "show yourself", "show interface", "open interface", "come out",
                     "open window", "show window", "open the window", "show the window",
@@ -2758,11 +2819,12 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                 QLocalServer.removeServer("libra_instance_ipc")
             except Exception:
                 pass
-        global _libra_mutex_handle
-        if _libra_mutex_handle and sys.platform == "win32":
+        global _singleton_mutex_handle, _held_mutex_names
+        if _singleton_mutex_handle and sys.platform == "win32":
             try:
-                ctypes.windll.kernel32.CloseHandle(_libra_mutex_handle)
-                _libra_mutex_handle = None
+                ctypes.windll.kernel32.CloseHandle(_singleton_mutex_handle)
+                _singleton_mutex_handle = None
+                _held_mutex_names.discard(SINGLETON_MUTEX_NAME)
             except Exception:
                 pass
         if self.tray_icon:
@@ -2818,24 +2880,50 @@ class FuturisticVoiceAssistantUI(QMainWindow):
 
 
 if __name__ == "__main__":
+    from PyQt6.QtCore import QCoreApplication
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+    is_replace_requested = "--replace" in sys.argv
+    is_reload_restart = any(arg.startswith("--reload-count") for arg in sys.argv)
+
+    if is_reload_restart:
+        try:
+            stale_pids = find_stale_gui_instances(os.getpid())
+            if stale_pids:
+                terminate_stale_gui_instances(stale_pids)
+                time.sleep(0.2)
+        except Exception:
+            pass
+        acquire_single_instance()
+    else:
+        if not acquire_single_instance():
+            if is_replace_requested:
+                stale_pids = find_stale_gui_instances(os.getpid())
+                terminate_stale_gui_instances(stale_pids)
+                time.sleep(0.5)
+                if not acquire_single_instance():
+                    print("Libra GUI failed to acquire lock after terminating stale instances.")
+                    sys.exit(1)
+            else:
+                try:
+                    _temp_app = QCoreApplication(sys.argv)
+                    _sock = QLocalSocket()
+                    for _ in range(15):
+                        _sock.connectToServer("libra_instance_ipc")
+                        if _sock.waitForConnected(500):
+                            _sock.write(b"show\n")
+                            _sock.waitForBytesWritten(1000)
+                            _sock.waitForReadyRead(500)
+                            _sock.disconnectFromServer()
+                            break
+                        time.sleep(0.2)
+                except Exception:
+                    pass
+                print("Libra GUI is already running; pass --replace to restart it")
+                sys.exit(0)
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-
-    is_reload_restart = any(arg.startswith("--reload-count") for arg in sys.argv)
-    if not is_reload_restart:
-        socket = QLocalSocket()
-        socket.connectToServer("libra_instance_ipc")
-        if socket.waitForConnected(800):
-            socket.write(b"show\n")
-            socket.waitForBytesWritten(1000)
-            if socket.waitForReadyRead(1000):
-                reply = bytes(socket.readAll()).decode("utf-8", errors="ignore")
-                if "ok" in reply.lower():
-                    socket.disconnectFromServer()
-                    sys.exit(0)
-            socket.disconnectFromServer()
 
     ipc_server = QLocalServer()
     ipc_server.removeServer("libra_instance_ipc")
