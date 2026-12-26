@@ -1003,3 +1003,251 @@ def test_tentative_open_spotify_later_maybe_routes_to_chat_not_spotify_play(monk
     finally:
         sp_conn.agent = orig_agent
         llm.spotify_agent = orig_agent
+
+
+def test_good_night_voice_synthesizes_real_kokoro_wav_and_triggers_delayed_sleep(tmp_path, monkeypatch, caplog):
+    """
+    Verifies live 'good night' path on Windows:
+      - Uses real `synthesize_sentence_wav_b64` with a `synthesize_stream` Kokoro engine (non-empty WAV `audio_base64`)
+      - Returns `pi_action.set_volume_pct == 25`
+      - Logs `[PiGoodNight]` and actually triggers `suspend_windows_pc` after the background delay
+    """
+    import logging
+    import web.server as srv
+    from core.memory import SemanticMemory
+    from core.wake_arbitrator import reset_arbitration_state
+    from pi_node.pc_handoff import pcm_to_wav_bytes
+
+    reset_arbitration_state()
+    fake_keyring = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
+    host_token = "m2-live-gn-token-2026"
+    srv_dir = tmp_path / "srv_gn_live"
+    srv_dir.mkdir()
+    cfg_file = srv_dir / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "web_server": {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "admin_email": "host@libra.local",
+                "access_token": host_token,
+            },
+            "google_oauth": {"enabled": False},
+            "pi_node": {
+                "suppress_during_gaming_shield": False,
+                "good_night_volume_pct": 25,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    class FakeSTT:
+        def transcribe(self, _audio_np):
+            return "Hey Libra, good night"
+
+    class FakeKokoroStreamTTS:
+        sample_rate = 24000
+
+        def synthesize_stream(self, text: str):
+            assert "Good night" in text
+            yield (np.ones(2400, dtype=np.int16) * 500).tobytes()
+
+    mem = SemanticMemory(db_path=str(srv_dir / "gn_live.db"))
+    fake_llm = SimpleNamespace(
+        memory=mem,
+        stt=FakeSTT(),
+        tts=FakeKokoroStreamTTS(),
+        dispatcher=None,
+        model_manager=None,
+        document_rag=None,
+        vram_governor=None,
+        window_engine=None,
+    )
+    fake_hub = SimpleNamespace(llm=fake_llm, process_command=lambda *a, **k: {"status": "success"})
+    app = srv.create_app(hub=fake_hub, config_path=str(cfg_file))
+
+    sleep_called = threading.Event()
+    sleep_delays: List[float] = []
+
+    def fake_suspend():
+        sleep_called.set()
+        return True
+
+    def fake_sleep(sec):
+        sleep_delays.append(sec)
+
+    monkeypatch.setattr(srv, "suspend_windows_pc", fake_suspend)
+    monkeypatch.setattr(srv.time, "sleep", fake_sleep)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("LIBRA_TEST_MODE", raising=False)
+
+    client = TestClient(app)
+    pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+    wav_bytes = pcm_to_wav_bytes(pcm, sample_rate=16000)
+
+    with caplog.at_level(logging.INFO, logger="libra.web"):
+        r = client.post(
+            "/api/voice",
+            headers={"Authorization": f"Bearer {host_token}", "X-Libra-Client": "pi_node"},
+            files={"audio": ("u.wav", wav_bytes, "audio/wav")},
+        )
+
+    assert r.status_code == 200
+    body = r.json()
+    assert body["action"] == "macro_good_night"
+    assert body["pi_action"] == {"set_volume_pct": 25}
+    assert body["tts_unavailable"] is False
+    decoded_wav = base64.b64decode(body["audio_base64"])
+    assert decoded_wav[:4] == b"RIFF" and len(decoded_wav) > 44
+
+    assert sleep_called.wait(timeout=3.0), "Expected delayed Windows sleep function to be invoked"
+    assert any(3.0 <= d <= 4.0 for d in sleep_delays), f"Expected 3-4s delay, got {sleep_delays}"
+    assert any("[PiGoodNight]" in rec.message for rec in caplog.records)
+
+
+def test_suspend_windows_pc_uses_native_api_and_powershell_fallback(monkeypatch, caplog):
+    """Verifies `suspend_windows_pc` adjusts privilege, calls SetSuspendState(False, True, False), and falls back cleanly."""
+    import logging
+    import web.server as srv
+
+    priv_calls: List[bool] = []
+    monkeypatch.setattr(srv, "_enable_shutdown_privilege", lambda: (priv_calls.append(True) or True))
+
+    # Case 1: Native powrprof.SetSuspendState(False, True, False) succeeds
+    native_args: List[tuple] = []
+
+    class FakePowrprofOK:
+        class SetSuspendState:
+            argtypes = None
+            restype = None
+
+            def __new__(cls, hibernate, force, disable_wake):
+                native_args.append((hibernate, force, disable_wake))
+                return 1
+
+    fake_windll_ok = SimpleNamespace(
+        powrprof=SimpleNamespace(SetSuspendState=FakePowrprofOK.SetSuspendState),
+        kernel32=SimpleNamespace(GetLastError=lambda: 0),
+    )
+    monkeypatch.setattr(srv.ctypes, "windll", fake_windll_ok, raising=False)
+    monkeypatch.setattr(srv.sys, "platform", "win32")
+
+    ps_calls: List[List[str]] = []
+    monkeypatch.setattr(srv.subprocess, "run", lambda cmd, **kw: (ps_calls.append(cmd) or SimpleNamespace(returncode=0, stderr="")))
+
+    with caplog.at_level(logging.INFO, logger="libra.web"):
+        assert srv.suspend_windows_pc() is True
+    assert priv_calls == [True]
+    assert native_args == [(False, True, False)]
+    assert ps_calls == []
+
+    # Case 2: Native SetSuspendState returns 0 -> logs warning and falls back to PowerShell WinForms SetSuspendState
+    class FakePowrprofFail:
+        class SetSuspendState:
+            argtypes = None
+            restype = None
+
+            def __new__(cls, hibernate, force, disable_wake):
+                return 0
+
+    fake_windll_fail = SimpleNamespace(
+        powrprof=SimpleNamespace(SetSuspendState=FakePowrprofFail.SetSuspendState),
+        kernel32=SimpleNamespace(GetLastError=lambda: 1314),
+    )
+    monkeypatch.setattr(srv.ctypes, "windll", fake_windll_fail, raising=False)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="libra.web"):
+        assert srv.suspend_windows_pc() is True
+    assert len(ps_calls) == 1
+    assert "SetSuspendState" in " ".join(ps_calls[0])
+    assert any("1314" in rec.message or "SetSuspendState" in rec.message for rec in caplog.records)
+
+
+def test_pi_resolves_local_piper_onnx_path_and_logs_tts_backend(tmp_path, monkeypatch, caplog):
+    """
+    Verifies:
+      - Relative Piper model names (e.g. 'en_US-amy-medium') resolve to `~/.local/share/piper/en_US-amy-medium.onnx`
+      - `_speak_via_piper_cli` passes that full `.onnx` path to `piper` and never invokes `espeak-ng`
+      - Logs which TTS backend (`piper` vs `espeak-ng` vs `remote_wav`) was used
+    """
+    import logging
+    import pi_node.wol as wol_mod
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient, pcm_to_wav_bytes
+
+    fake_home = tmp_path / "pi_home"
+    piper_dir = fake_home / ".local" / "share" / "piper"
+    piper_dir.mkdir(parents=True)
+    onnx_file = piper_dir / "en_US-amy-medium.onnx"
+    onnx_file.write_bytes(b"FAKE_ONNX_MODEL")
+
+    resolved = wol_mod.resolve_piper_model_path("en_US-amy-medium", home_dir=str(fake_home))
+    assert resolved == str(onnx_file)
+
+    calls: List[List[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if "piper" in cmd[0]:
+            return SimpleNamespace(returncode=0, stdout=b"RIFF_PIPER_WAV", stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(wol_mod, "resolve_piper_model_path", lambda m, home_dir=None: str(onnx_file))
+    monkeypatch.setattr(wol_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("piper", "aplay", "espeak-ng") else None)
+    monkeypatch.setattr(wol_mod.subprocess, "run", fake_run)
+
+    with caplog.at_level(logging.INFO, logger="libra.pi_wol"):
+        ok = wol_mod.speak_local("Good morning from Piper.", piper_model="en_US-amy-medium")
+    assert ok is True
+    assert any(c[0] == "/usr/bin/piper" and str(onnx_file) in c for c in calls)
+    assert not any("espeak" in c[0] for c in calls)
+    assert any("piper" in rec.message.lower() for rec in caplog.records)
+
+    # Also verify remote_wav (audio_base64) plays via aplay and NEVER calls espeak-ng, logging remote_wav
+    pi_dir = tmp_path / "pi_remote_wav"
+    pi_dir.mkdir()
+    (pi_dir / "config.json").write_text(
+        json.dumps({"pi_node": {"pc_base_url": "http://100.64.0.10:8765", "pc_access_token": "tok"}}),
+        encoding="utf-8",
+    )
+    pcm = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+    kokoro_wav = pcm_to_wav_bytes(pcm, sample_rate=24000)
+    kokoro_b64 = base64.b64encode(kokoro_wav).decode("ascii")
+
+    class FakeWinHTTP:
+        def get(self, url, timeout=0.5):
+            return _FakeResp(200, {"status": "ok"})
+
+        def post(self, url, **kw):
+            return _FakeResp(
+                200,
+                {
+                    "status": "success",
+                    "transcribed_text": "good night",
+                    "reply_text": "Good night. Putting your PC to sleep now.",
+                    "action": "macro_good_night",
+                    "audio_base64": kokoro_b64,
+                    "pi_action": {"set_volume_pct": 25},
+                },
+            )
+
+    played: List[bytes] = []
+    local_tts_calls: List[str] = []
+    handler = PiLocalIntentHandler(
+        project_root=str(pi_dir),
+        kokoro_player=lambda w: (played.append(w) or True),
+        speaker=lambda t, **kw: (local_tts_calls.append(t) or True),
+        volume_setter=lambda pct, **kw: True,
+        pc_handoff=PiPCHandoffClient(project_root=str(pi_dir), http_client=FakeWinHTTP()),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="libra.pi_intent"):
+        res = handler.forward_pcm_to_pc(pcm)
+    assert res.ok is True
+    assert played == [kokoro_wav]
+    assert local_tts_calls == []
+    assert any("remote_wav" in rec.message for rec in caplog.records)
+

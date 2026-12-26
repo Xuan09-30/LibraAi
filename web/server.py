@@ -12,7 +12,9 @@ import secrets
 from datetime import datetime
 import wave
 import base64
+import ctypes
 import logging
+import subprocess
 import threading
 from typing import Optional, Dict, Any, List
 
@@ -290,52 +292,182 @@ def get_or_init_tts(supervisor):
     return tts
 
 def synthesize_sentence_wav_b64(supervisor, text: str) -> Optional[str]:
-
     """Synthesizes a sentence via Kokoro TTS, returns base64 WAV string."""
-
-    clean_text = text.strip()
-
+    clean_text = str(text or "").strip()
     if not clean_text:
-
         return None
-
     try:
-
         tts = get_or_init_tts(supervisor)
-
-        if tts and hasattr(tts, "synthesize_stream"):
-
-            chunks = list(tts.synthesize_stream(clean_text))
-
+        if not tts:
+            logger.warning("[VoiceTTS] Kokoro TTS engine unavailable; returning empty audio_base64.")
+            return None
+        if hasattr(tts, "synthesize_stream"):
+            chunks = [bytes(c) for c in tts.synthesize_stream(clean_text) if c]
             if chunks:
-
-                wav_bytes = pcm_to_wav_bytes(b"".join(chunks), sample_rate=24000)
-
+                rate = int(getattr(tts, "sample_rate", 24000) or 24000)
+                wav_bytes = pcm_to_wav_bytes(b"".join(chunks), sample_rate=rate)
                 return base64.b64encode(wav_bytes).decode("utf-8")
-
+            logger.warning(f"[VoiceTTS] Kokoro synthesize_stream returned empty audio for text={clean_text!r}")
+            return None
+        if hasattr(tts, "synthesize_wav_bytes"):
+            wav_bytes = tts.synthesize_wav_bytes(clean_text)
+            if wav_bytes:
+                return base64.b64encode(bytes(wav_bytes)).decode("utf-8")
+            logger.warning(f"[VoiceTTS] Kokoro synthesize_wav_bytes returned empty audio for text={clean_text!r}")
+            return None
+        logger.warning(f"[VoiceTTS] TTS object {type(tts).__name__} lacks synthesize_stream/synthesize_wav_bytes.")
     except Exception as e:
-
-        logger.warning(f"Sentence TTS error: {e}")
-
+        logger.warning(f"[VoiceTTS] Kokoro synthesis failed for text={clean_text!r}: {e}")
     return None
 
 def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
-
     """Packs int16 PCM bytes into standard RIFF WAV format."""
-
     buf = io.BytesIO()
-
     with wave.open(buf, "wb") as wf:
-
         wf.setnchannels(1)
-
         wf.setsampwidth(2)
-
         wf.setframerate(sample_rate)
-
         wf.writeframes(pcm_bytes)
-
     return buf.getvalue()
+
+
+def _enable_shutdown_privilege() -> bool:
+    """Enables SeShutdownPrivilege on the current Windows process token so SetSuspendState succeeds."""
+    if sys.platform != "win32":
+        return False
+    token_handle = None
+    try:
+        from ctypes import wintypes
+
+        TOKEN_ADJUST_PRIVILEGES = 0x0020
+        TOKEN_QUERY = 0x0008
+        SE_PRIVILEGE_ENABLED = 0x00000002
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+
+        h_proc = kernel32.GetCurrentProcess()
+        h_tok = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(h_proc, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(h_tok)):
+            logger.warning(f"[WindowsSleep] OpenProcessToken failed (err={kernel32.GetLastError()}).")
+            return False
+        token_handle = h_tok
+
+        luid = LUID()
+        if not advapi32.LookupPrivilegeValueW(None, "SeShutdownPrivilege", ctypes.byref(luid)):
+            logger.warning(f"[WindowsSleep] LookupPrivilegeValueW(SeShutdownPrivilege) failed (err={kernel32.GetLastError()}).")
+            return False
+
+        tp = TOKEN_PRIVILEGES()
+        tp.PrivilegeCount = 1
+        tp.Privileges[0].Luid = luid
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+
+        ok = bool(advapi32.AdjustTokenPrivileges(token_handle, False, ctypes.byref(tp), 0, None, None))
+        last_err = kernel32.GetLastError()
+        if not ok or last_err != 0:
+            logger.warning(f"[WindowsSleep] AdjustTokenPrivileges(SeShutdownPrivilege) ok={ok} err={last_err}.")
+            return ok
+        return True
+    except Exception as exc:
+        logger.warning(f"[WindowsSleep] Failed to enable SeShutdownPrivilege: {exc}")
+        return False
+    finally:
+        if token_handle is not None:
+            try:
+                ctypes.windll.kernel32.CloseHandle(token_handle)
+            except Exception:
+                pass
+
+
+def suspend_windows_pc() -> bool:
+    """
+    Suspends (sleeps) the Windows PC reliably:
+      1. Enables SeShutdownPrivilege and invokes native `powrprof.SetSuspendState(False, True, False)`.
+      2. Falls back cleanly to PowerShell `System.Windows.Forms.Application.SetSuspendState('Suspend', $false, $false)`.
+    Logs exact return codes and errors so failures are never silent.
+    """
+    if sys.platform != "win32":
+        logger.warning(f"[WindowsSleep] Suspend requested on non-Windows platform ({sys.platform}); skipping.")
+        return False
+
+    priv_ok = _enable_shutdown_privilege()
+    try:
+        powrprof = ctypes.windll.powrprof
+        set_suspend = powrprof.SetSuspendState
+        try:
+            set_suspend.argtypes = [ctypes.c_bool, ctypes.c_bool, ctypes.c_bool]
+            set_suspend.restype = ctypes.c_bool
+        except Exception:
+            pass
+        res = set_suspend(False, True, False)
+        if bool(res):
+            logger.info(f"[WindowsSleep] Native powrprof.SetSuspendState(False, True, False) succeeded (priv_ok={priv_ok}).")
+            return True
+        err_code = 0
+        try:
+            err_code = int(ctypes.windll.kernel32.GetLastError())
+        except Exception:
+            pass
+        logger.warning(
+            f"[WindowsSleep] Native powrprof.SetSuspendState returned {res!r} (GetLastError={err_code}, priv_ok={priv_ok}); "
+            "falling back to PowerShell WinForms SetSuspendState."
+        )
+    except Exception as exc:
+        logger.warning(f"[WindowsSleep] Native SetSuspendState raised {exc}; falling back to PowerShell WinForms.")
+
+    ps_cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)",
+    ]
+    try:
+        proc = subprocess.run(ps_cmd, capture_output=True, text=True, timeout=15.0)
+        if proc.returncode == 0:
+            logger.info("[WindowsSleep] PowerShell WinForms SetSuspendState succeeded (rc=0).")
+            return True
+        logger.warning(
+            f"[WindowsSleep] PowerShell WinForms SetSuspendState failed (rc={proc.returncode}): {(proc.stderr or '').strip()}"
+        )
+        return False
+    except Exception as ps_err:
+        logger.warning(f"[WindowsSleep] PowerShell WinForms SetSuspendState error: {ps_err}")
+        return False
+
+
+def schedule_windows_sleep(delay_sec: float = 3.5, *, reason: str = "PiGoodNight") -> threading.Thread:
+    """Schedules non-blocking Windows sleep after `delay_sec` so HTTP responses finish returning first."""
+    wait_s = max(0.0, float(delay_sec))
+    logger.info(f"[{reason}] Scheduling Windows sleep in {wait_s:.1f}s.")
+
+    def _sleep_worker():
+        try:
+            if wait_s > 0.0:
+                time.sleep(wait_s)
+            ok = suspend_windows_pc()
+            if ok:
+                logger.info(f"[{reason}] Windows sleep command completed (ok=True).")
+            else:
+                logger.warning(f"[{reason}] Windows sleep command failed (ok=False).")
+        except Exception as exc:
+            logger.warning(f"[{reason}] Unhandled exception in delayed sleep thread: {exc}")
+
+    t = threading.Thread(target=_sleep_worker, daemon=True, name=f"Libra{reason}SleepThread")
+    t.start()
+    return t
 
 # ---------------------------------------------------------------------------
 
@@ -4520,21 +4652,20 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 gn_vol = max(0, min(100, int(raw_gn_vol if raw_gn_vol is not None else 25)))
                 reply_text = "Good night. Putting your PC to sleep now."
                 audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
+                if not audio_b64:
+                    logger.warning("[PiGoodNight] Kokoro TTS returned empty audio_base64; Pi will fall back to local TTS.")
                 dry_run_sleep = (
                     request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes")
                     or os.environ.get("LIBRA_TEST_MODE") == "1"
                     or bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     or sys.platform != "win32"
                 )
+                logger.info(
+                    f"[PiGoodNight] Intercepted awake-PC good night | transcript={transcribed_text!r} | "
+                    f"audio_b64_len={len(audio_b64 or '')} | set_volume_pct={gn_vol} | dry_run={dry_run_sleep}"
+                )
                 if not dry_run_sleep:
-                    def _delayed_voice_sleep():
-                        try:
-                            time.sleep(3.5)
-                            import ctypes
-                            ctypes.windll.powrprof.SetSuspendState(False, False, False)
-                        except Exception as slp_err:
-                            logger.warning(f"[VoiceSleep] SetSuspendState failed: {slp_err}")
-                    threading.Thread(target=_delayed_voice_sleep, daemon=True, name="LibraVoiceSleepThread").start()
+                    schedule_windows_sleep(3.5, reason="PiGoodNight")
 
                 return JSONResponse({
                     "status": "success",
@@ -4562,6 +4693,12 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 weather_line = await asyncio.to_thread(fetch_fast_weather, city=city, timeout_sec=3.0)
                 reply_text = f"Good morning! {weather_line}"
                 audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
+                if not audio_b64:
+                    logger.warning("[PiGoodMorning] Kokoro TTS returned empty audio_base64; Pi will fall back to local TTS.")
+                logger.info(
+                    f"[PiGoodMorning] Intercepted awake-PC good morning | transcript={transcribed_text!r} | "
+                    f"audio_b64_len={len(audio_b64 or '')} | set_volume_pct={gm_vol} | morning_app={morning_app!r}"
+                )
 
                 is_dry_run = (
                     request.query_params.get("dry_run", "").strip().lower() in ("1", "true", "yes")
@@ -4682,15 +4819,7 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             or bool(os.environ.get("PYTEST_CURRENT_TEST"))
         )
         if not dry_run_sleep and sys.platform == "win32":
-            def _delayed_sleep():
-                try:
-                    time.sleep(1.5)
-                    import ctypes
-                    # SetSuspendState(bHibernate=False, bForce=False, bWakeupEventsDisabled=False)
-                    ctypes.windll.powrprof.SetSuspendState(False, False, False)
-                except Exception as slp_err:
-                    logger.warning(f"[SystemSleep] SetSuspendState failed: {slp_err}")
-            threading.Thread(target=_delayed_sleep, daemon=True, name="LibraSystemSleepThread").start()
+            schedule_windows_sleep(1.5, reason="SystemSleep")
 
         return JSONResponse({
             "status": "sleeping" if not dry_run_sleep else "dry_run_sleep",

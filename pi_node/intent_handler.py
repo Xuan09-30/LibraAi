@@ -541,6 +541,9 @@ class PiLocalIntentHandler:
             mode = self._play_kokoro_audio_b64(audio_b64) if audio_b64 else "fallback_local"
             if mode == "fallback_local" and reply:
                 self._speak_safe_cfg(reply, cfg)
+                logger.info(f"[PiIntent] Ubuntu Sub-Brain | transcript={sub_transcript!r} | backend=local_tts")
+            elif mode == "kokoro_ok":
+                logger.info(f"[PiIntent] Ubuntu Sub-Brain | transcript={sub_transcript!r} | backend=remote_wav")
             res = IntentResult(
                 intent="ubuntu_subbrain",
                 handled=True,
@@ -848,11 +851,11 @@ class PiLocalIntentHandler:
             playback_mode = self._play_kokoro_audio_b64(fwd.audio_base64)
             if playback_mode == "fallback_local":
                 self._speak_safe_cfg(reply, cfg)
-                playback_label = "local Piper/TTS"
+                playback_label = "local Piper/TTS [backend=local_tts]"
             elif playback_mode == "kokoro_timeout":
-                playback_label = "PC Kokoro (aplay timeout; no local fallback)"
+                playback_label = "PC Kokoro (aplay timeout; no local fallback) [backend=remote_wav]"
             else:
-                playback_label = "PC Kokoro (aplay)"
+                playback_label = "PC Kokoro (aplay) [backend=remote_wav]"
             self._apply_pi_action(getattr(fwd, "pi_action", None), cfg)
             logger.info(
                 f"[PiIntent] PC voice handoff | transcribed={fwd.transcribed_text!r} | "

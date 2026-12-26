@@ -9,6 +9,7 @@ speaker (with non-blocking timeouts and guaranteed socket/audio cleanup in `fina
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import socket
@@ -271,6 +272,34 @@ def set_alsa_volume(
     return False
 
 
+def resolve_piper_model_path(piper_model: str, *, home_dir: Optional[str] = None) -> str:
+    """
+    Resolves a relative Piper voice model name (e.g. `en_US-amy-medium`) to a full
+    `.onnx` file path (checking `~/.local/share/piper/<model>.onnx`, nested dirs,
+    `/usr/share/piper-voices/`, and cwd) before passing it to the `piper` CLI.
+    """
+    clean = str(piper_model or "").strip()
+    if not clean:
+        return ""
+    expanded = os.path.expanduser(clean)
+    if os.path.isfile(expanded):
+        return expanded
+
+    fname = clean if clean.lower().endswith(".onnx") else f"{clean}.onnx"
+    stem = fname[:-5] if fname.lower().endswith(".onnx") else clean
+    base_home = os.path.expanduser(home_dir) if home_dir else os.path.expanduser("~")
+    candidates = [
+        os.path.join(base_home, ".local", "share", "piper", fname),
+        os.path.join(base_home, ".local", "share", "piper", stem, fname),
+        os.path.join("/usr/share/piper-voices", fname),
+        os.path.join(os.getcwd(), fname),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return expanded
+
+
 def _speak_via_piper_http(text: str, piper_http_url: str, *, timeout_sec: float = 8.0) -> bool:
     """Requests WAV audio from an optional Piper HTTP endpoint (e.g. on chenserver) and plays via aplay."""
     clean_url = str(piper_http_url or "").strip()
@@ -290,6 +319,7 @@ def _speak_via_piper_http(text: str, piper_http_url: str, *, timeout_sec: float 
                 check=True,
                 timeout=max(30.0, timeout_sec + 15.0),
             )
+            logger.info("[PiSpeaker] TTS playback succeeded via backend=piper (http=%s)", clean_url)
             return True
     except Exception as exc:
         logger.warning(f"[PiSpeaker] Piper HTTP TTS failed: {exc}")
@@ -297,14 +327,15 @@ def _speak_via_piper_http(text: str, piper_http_url: str, *, timeout_sec: float 
 
 
 def _speak_via_piper_cli(text: str, piper_model: str, *, timeout_sec: float = 15.0) -> bool:
-    """Synthesizes natural speech locally via Piper CLI (`piper --model ... --output-raw`) -> `aplay`."""
+    """Synthesizes natural speech locally via Piper CLI (`piper --model <resolved.onnx> --output_file -`) -> `aplay`."""
     piper_bin = shutil.which("piper")
     aplay_bin = shutil.which("aplay")
     if not (piper_bin and aplay_bin and piper_model):
         return False
+    resolved_model = resolve_piper_model_path(piper_model)
     try:
         synth = subprocess.run(
-            [piper_bin, "--model", str(piper_model), "--output_file", "-"],
+            [piper_bin, "--model", resolved_model, "--output_file", "-"],
             input=text.encode("utf-8"),
             capture_output=True,
             timeout=timeout_sec,
@@ -317,9 +348,10 @@ def _speak_via_piper_cli(text: str, piper_model: str, *, timeout_sec: float = 15
                 check=True,
                 timeout=max(30.0, timeout_sec + 15.0),
             )
+            logger.info("[PiSpeaker] TTS playback succeeded via backend=piper (model=%s)", resolved_model)
             return True
     except Exception as exc:
-        logger.warning(f"[PiSpeaker] Local Piper CLI failed: {exc}")
+        logger.warning(f"[PiSpeaker] Local Piper CLI failed (model={resolved_model}): {exc}")
     return False
 
 
@@ -336,7 +368,7 @@ def speak_local(
     """
     Speaks text aloud on the Pi 4 speaker using a natural-voice priority chain:
       1. Optional Piper HTTP TTS endpoint (`piper_http_url`, e.g. chenserver)
-      2. Local Piper TTS CLI (`piper_model`, e.g. `en_US-amy-medium` / `en_US-lessac-medium`)
+      2. Local Piper TTS CLI (`piper_model`, resolving `~/.local/share/piper/<model>.onnx`)
       3. Last-resort `espeak-ng` / `espeak` (never `shell=True`)
       4. Short speaker chime fallback via `pi_node.audio_check.play_speaker_test_tone`
     """
@@ -370,6 +402,7 @@ def speak_local(
                 timeout=timeout_sec,
             )
             if proc.returncode == 0:
+                logger.info("[PiSpeaker] TTS playback succeeded via backend=espeak-ng (bin=%s)", binary)
                 return True
         except Exception as exc:
             logger.warning(f"[PiSpeaker] TTS '{binary}' failed: {exc}")
