@@ -63,6 +63,10 @@ _MAIN_BRAIN_RE = re.compile(
     r"write\s+a\s+(?:full|complete)\s+(?:app|script|program)|search\s+my\s+(?:files|vault|notes))\b",
     re.IGNORECASE,
 )
+_GOOD_MORNING_RE = re.compile(
+    r"\b(?:good\s*morning|morning\s+libra|wake\s+up\s+(?:my\s+)?pc)\b",
+    re.IGNORECASE,
+)
 
 
 def is_allowed_subbrain_bind_host(host: str) -> bool:
@@ -80,6 +84,7 @@ def is_allowed_subbrain_bind_host(host: str) -> bool:
 def classify_subbrain_intent(transcript: str) -> str:
     """
     Classifies a voice transcript into one of:
+      - `GOOD_MORNING`     (triggers Pi 4 asleep-PC Good Morning routine)
       - `REQUIRES_DESKTOP` (needs Windows PC -> triggers Pi 4 Wake-and-Queue)
       - `NEEDS_MAIN_BRAIN` (heavy task -> offer to wake Main PC)
       - `SIMPLE_QA`        (fast-path weather/time or small local Ollama)
@@ -87,6 +92,8 @@ def classify_subbrain_intent(transcript: str) -> str:
     clean = str(transcript or "").strip()
     if not clean:
         return "SIMPLE_QA"
+    if _GOOD_MORNING_RE.search(clean):
+        return "GOOD_MORNING"
     if _DESKTOP_CONTROL_RE.search(clean):
         return "REQUIRES_DESKTOP"
     if _MAIN_BRAIN_RE.search(clean):
@@ -258,8 +265,10 @@ def create_subbrain_app(
         if not text:
             return JSONResponse({
                 "status": "unrecognized",
+                "intent": "SIMPLE_QA",
                 "intent_class": "SIMPLE_QA",
                 "requires_desktop": False,
+                "transcript": "",
                 "transcribed_text": "",
                 "reply_text": "",
                 "audio_base64": "",
@@ -267,11 +276,26 @@ def create_subbrain_app(
             })
 
         intent_class = classify_subbrain_intent(text)
+        if intent_class == "GOOD_MORNING":
+            return JSONResponse({
+                "status": "good_morning",
+                "intent": "GOOD_MORNING",
+                "intent_class": "GOOD_MORNING",
+                "requires_desktop": False,
+                "transcript": text,
+                "transcribed_text": text,
+                "reply_text": "",
+                "audio_base64": "",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            })
+
         if intent_class == "REQUIRES_DESKTOP":
             return JSONResponse({
                 "status": "requires_desktop",
+                "intent": "REQUIRES_DESKTOP",
                 "intent_class": "REQUIRES_DESKTOP",
                 "requires_desktop": True,
+                "transcript": text,
                 "transcribed_text": text,
                 "reply_text": "",
                 "audio_base64": "",
@@ -283,8 +307,10 @@ def create_subbrain_app(
             audio_b64 = tts_callable(reply)
             return JSONResponse({
                 "status": "needs_main_brain",
+                "intent": "NEEDS_MAIN_BRAIN",
                 "intent_class": "NEEDS_MAIN_BRAIN",
                 "requires_desktop": False,
+                "transcript": text,
                 "transcribed_text": text,
                 "reply_text": reply,
                 "audio_base64": audio_b64,
@@ -306,9 +332,11 @@ def create_subbrain_app(
         audio_b64 = tts_callable(reply)
         return JSONResponse({
             "status": "success",
+            "intent": "SIMPLE_QA",
             "intent_class": "SIMPLE_QA",
             "requires_desktop": False,
             "fast_path": fast_path,
+            "transcript": text,
             "transcribed_text": text,
             "reply_text": reply,
             "audio_base64": audio_b64,

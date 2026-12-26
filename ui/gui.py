@@ -1218,21 +1218,61 @@ class VoiceAssistantWorker(QThread):
                                 for model_name, score in prediction.items():
                                     if "libra" in str(model_name).lower():
                                         if ww_booster.is_wakeword_triggered(score, vad_prob=vad_prob, in_game=is_game_active):
+                                            try:
+                                                from core.wake_arbitrator import mark_local_wake
+                                                mark_local_wake(active=True)
+                                            except Exception:
+                                                pass
                                             if not is_game_active:
                                                 try:
                                                     if hasattr(self, "audio_ducker"):
                                                         self.audio_ducker.duck_background_audio(target_level=0.15)
                                                 except Exception:
                                                     pass
-                                            if self.raw_chime_pcm:
+                                            ack_played = False
+                                            if not is_game_active and not self.mute_tts and pyaudio is not None:
+                                                try:
+                                                    from core.config_manager import load_section
+                                                    from core.wake_ack import (
+                                                        DEFAULT_WAKE_ACK_REL_PATH,
+                                                        ensure_wake_ack_wav,
+                                                        play_wav_blocking_pyaudio,
+                                                        resolve_wake_ack_path,
+                                                    )
+                                                    ww_cfg = load_section(
+                                                        "wakeword",
+                                                        defaults={"ack_enabled": True, "ack_sound_path": DEFAULT_WAKE_ACK_REL_PATH},
+                                                        project_root=PROJECT_ROOT,
+                                                    )
+                                                    if bool(ww_cfg.get("ack_enabled", True)):
+                                                        ack_path = resolve_wake_ack_path(
+                                                            PROJECT_ROOT,
+                                                            str(ww_cfg.get("ack_sound_path") or DEFAULT_WAKE_ACK_REL_PATH),
+                                                        )
+                                                        ensure_wake_ack_wav(ack_path, tts_engine=tts)
+                                                        # Pause/discard mic input while playing ack so Whisper never hears "Yes?"
+                                                        if self.input_stream is not None and hasattr(self.input_stream, "stop_stream"):
+                                                            try:
+                                                                self.input_stream.stop_stream()
+                                                            except Exception:
+                                                                pass
+                                                        try:
+                                                            play_wav_blocking_pyaudio(ack_path, pyaudio_mod=pyaudio)
+                                                            ack_played = True
+                                                        finally:
+                                                            if self.input_stream is not None and hasattr(self.input_stream, "start_stream"):
+                                                                try:
+                                                                    self.input_stream.start_stream()
+                                                                except Exception:
+                                                                    pass
+                                                            ww_booster.clear_preroll()
+                                                            oww_model.reset()
+                                                except Exception as ack_err:
+                                                    logger.debug(f"[WakeAck] Windows ack playback skipped: {ack_err}")
+                                            if not ack_played and self.raw_chime_pcm:
                                                 chime_gain = 0.15 if is_game_active else 0.35
                                                 scaled_chime = get_dynamic_chime_pcm(self.raw_chime_pcm, base_gain=chime_gain)
                                                 play_chime_async(scaled_chime)
-                                            try:
-                                                from core.wake_arbitrator import mark_local_wake
-                                                mark_local_wake(active=True)
-                                            except Exception:
-                                                pass
                                             triggered = True
                                             followup_turn_count = 0
                                             break

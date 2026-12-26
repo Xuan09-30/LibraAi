@@ -109,7 +109,9 @@
         "voice_lock_enabled": true,
         "custom_verifier_threshold": 0.30,
         "detection_threshold": 0.50,
-        "desktop_detection_threshold": 0.68
+        "desktop_detection_threshold": 0.68,
+        "ack_enabled": true,
+        "ack_sound_path": "assets/sounds/wake_ack.wav"
     },
     "pi_node": {
         "pc_mac": "",
@@ -125,6 +127,7 @@
         "wake_queue_poll_interval_sec": 2.0,
         "pc_voice_timeout_sec": 45.0,
         "wakeword_threshold": 0.50,
+        "ack_enabled": true,
         "suppress_during_gaming_shield": true,
         "ubuntu_subbrain_url": "",
         "ubuntu_subbrain_token": "",

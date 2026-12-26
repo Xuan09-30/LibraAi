@@ -54,6 +54,15 @@ def should_suppress_remote_pi(cooldown_sec: float = 5.0, *, now_ts: float | None
         return False
 
 
+def is_local_wake_recent(window_sec: float = 2.0, *, now_ts: float | None = None) -> bool:
+    """Returns True if `mark_local_wake()` fired within the last `window_sec` seconds."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _LOCK:
+        if _LAST_LOCAL_WAKE_TS > 0.0 and (ts - _LAST_LOCAL_WAKE_TS) <= float(window_sec):
+            return True
+        return False
+
+
 def get_arbitration_state() -> Dict[str, object]:
     with _LOCK:
         return {

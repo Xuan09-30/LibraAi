@@ -492,6 +492,10 @@ def test_open_spotify_launches_desktop_app_without_credentials(monkeypatch):
         return True, "Launching Spotify."
 
     monkeypatch.setattr(llm.dispatcher, "launch_app", fake_launch_app)
+    if getattr(llm, "window_engine", None) is not None:
+        monkeypatch.setattr(llm.window_engine, "detect_running_game", lambda *a, **k: None)
+    if getattr(llm, "vram_governor", None) is not None:
+        monkeypatch.setattr(llm.vram_governor, "is_gaming_lite_mode", lambda: False)
     try:
         for phrase in ("open Spotify", "launch Spotify", "start Spotify", "Hey Libra, open my Spotify"):
             launched.clear()

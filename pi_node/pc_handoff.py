@@ -46,6 +46,8 @@ class HealthStatus:
     status_code: int = 0
     version: str = ""
     latency_ms: float = 0.0
+    gaming_shield_active: bool = False
+    local_wake_recent: bool = False
     error: str = ""
 
 
@@ -169,6 +171,8 @@ class PiPCHandoffClient:
                     status_code=200,
                     version=str(data.get("version") or ""),
                     latency_ms=latency_ms,
+                    gaming_shield_active=bool(data.get("gaming_shield_active", False)),
+                    local_wake_recent=bool(data.get("local_wake_recent", False)),
                 )
             return HealthStatus(
                 online=False,

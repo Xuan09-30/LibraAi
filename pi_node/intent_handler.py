@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import wave
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
@@ -52,6 +53,7 @@ DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
     "alsa_mixer_control": "Master",
     "alsa_card": "S2816",
     "default_city": "Kuala Lumpur",
+    "ack_enabled": True,
     "utterance_max_sec": 4.5,
     "utterance_silence_sec": 0.9,
     "tts_command": "espeak-ng",
@@ -81,7 +83,7 @@ _DESKTOP_CMD_RE = re.compile(
 
 # Phase 2B.4: Bedside Macros
 _GOOD_NIGHT_RE = re.compile(r"\b(?:good\s*night|going\s+to\s+sleep|bedtime\s+mode)\b", re.IGNORECASE)
-_GOOD_MORNING_RE = re.compile(r"\b(?:good\s*morning|morning\s+libra)\b", re.IGNORECASE)
+_GOOD_MORNING_RE = re.compile(r"\b(?:good\s*morning|morning\s+libra|wake\s+up\s+(?:my\s+)?pc)\b", re.IGNORECASE)
 
 # Phase 2B.0: Known Whisper noise hallucinations on low-confidence wake triggers (score < 0.65)
 _NOISE_HALLUCINATIONS = frozenset({
@@ -178,6 +180,8 @@ class PiLocalIntentHandler:
         wol_sender: Optional[Callable[..., WolResult]] = None,
         speaker: Optional[Callable[..., bool]] = None,
         kokoro_player: Optional[Callable[[bytes], bool]] = None,
+        ack_player: Optional[Callable[[bytes], bool]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
         volume_setter: Optional[Callable[..., bool]] = None,
         weather_fetcher: Optional[Callable[..., str]] = None,
         subbrain_http: Optional[Any] = None,
@@ -194,6 +198,8 @@ class PiLocalIntentHandler:
         self._wol_sender = wol_sender or send_wol_packet
         self._speaker = speaker or speak_local
         self._kokoro_player = kokoro_player or self._play_wav_via_aplay
+        self._ack_player = ack_player or self._kokoro_player
+        self._sleep_fn = sleep_fn
         self._volume_setter = volume_setter or set_alsa_volume
         self._weather_fetcher = weather_fetcher or fetch_fast_weather
         self._subbrain_http = subbrain_http
@@ -516,8 +522,15 @@ class PiLocalIntentHandler:
             if not isinstance(payload, dict):
                 return None
 
-            sub_transcript = str(payload.get("transcribed_text") or transcript or "").strip()
-            if payload.get("requires_desktop") or payload.get("intent_class") == "REQUIRES_DESKTOP":
+            sub_transcript = str(payload.get("transcript") or payload.get("transcribed_text") or transcript or "").strip()
+            sub_intent = str(payload.get("intent") or payload.get("intent_class") or "").strip().upper()
+            if sub_intent == "GOOD_MORNING" or match_good_morning_macro(sub_transcript):
+                return self.trigger_good_morning_macro(transcript=sub_transcript or "good morning")
+            if match_good_night_macro(sub_transcript):
+                return self.trigger_good_night_macro(transcript=sub_transcript)
+            if match_wol_intent(sub_transcript):
+                return self.trigger_wake_desktop(transcript=sub_transcript)
+            if payload.get("requires_desktop") or sub_intent == "REQUIRES_DESKTOP":
                 return self.start_wake_and_queue(pcm_bytes, transcript=sub_transcript, cfg=cfg)
 
             reply = str(payload.get("reply_text") or "").strip()
@@ -658,6 +671,54 @@ class PiLocalIntentHandler:
     def stop_readiness_poll(self) -> None:
         self._poll_stop_event.set()
 
+    def maybe_play_wake_ack(self, *, cfg: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        Plays `wake_ack.wav` on the Pi 4 speaker right after `[WAKE]` unless Windows
+        reports `gaming_shield_active == True` or `local_wake_recent == True` after a
+        brief 120ms arbitration wait. Blocks until playback finishes so the following
+        command recording never captures "Yes?".
+        """
+        cfg = cfg or self.load_config()
+        if not bool(cfg.get("ack_enabled", True)):
+            return False
+
+        try:
+            self._sleep_fn(0.12)
+        except Exception:
+            pass
+
+        if self.pc_handoff is not None and self.pc_handoff.is_configured():
+            health = self.pc_handoff.check_pc_health(timeout_sec=0.35)
+            if health.online and (health.gaming_shield_active or health.local_wake_recent):
+                logger.info(
+                    f"[PiIntent] Suppressing Pi wake ack "
+                    f"(gaming_shield={health.gaming_shield_active}, local_wake_recent={health.local_wake_recent})."
+                )
+                return False
+
+        try:
+            from core.wake_ack import DEFAULT_WAKE_ACK_REL_PATH, ensure_wake_ack_wav, resolve_wake_ack_path
+
+            ww_cfg = load_section(
+                "wakeword",
+                defaults={"ack_enabled": True, "ack_sound_path": DEFAULT_WAKE_ACK_REL_PATH},
+                project_root=self.project_root,
+                config_path=self.config_path,
+            )
+            ack_path = resolve_wake_ack_path(
+                self.project_root,
+                str(ww_cfg.get("ack_sound_path") or DEFAULT_WAKE_ACK_REL_PATH),
+            )
+            ensure_wake_ack_wav(ack_path, piper_model=str(cfg.get("piper_model") or "en_US-amy-medium"))
+            with open(ack_path, "rb") as f:
+                wav_bytes = f.read()
+            if not wav_bytes:
+                return False
+            return bool(self._ack_player(wav_bytes))
+        except Exception as exc:
+            logger.warning(f"[PiIntent] Wake ack playback skipped: {exc}")
+            return False
+
     def _run_offline_fallback(
         self,
         *,
@@ -667,6 +728,11 @@ class PiLocalIntentHandler:
         output_device_index: Optional[int] = None,
     ) -> Optional[IntentResult]:
         """Invokes Day 11 PiOfflineFallback when PC is asleep and offline fallback is enabled."""
+        if transcript.strip():
+            if match_good_morning_macro(transcript):
+                return self.trigger_good_morning_macro(transcript=transcript)
+            if match_wol_intent(transcript):
+                return self.trigger_wake_desktop(transcript=transcript)
         if self.offline_fallback is None or not self.offline_fallback.is_enabled():
             return None
         fb_res = (
@@ -674,14 +740,22 @@ class PiLocalIntentHandler:
             if transcript.strip()
             else self.offline_fallback.answer_pcm(pcm_bytes)
         )
-        if fb_res.reply_text:
-            self._speak_safe(fb_res.reply_text, tts_command=tts_command, output_device_index=output_device_index)
+        raw_reply = str(fb_res.reply_text or "").strip()
+        upper_reply = raw_reply.upper()
+        if upper_reply.startswith("[ACTION:GOOD_MORNING]"):
+            return self.trigger_good_morning_macro(transcript=transcript or "good morning")
+        if upper_reply.startswith("[ACTION:WAKE_PC]"):
+            return self.trigger_wake_desktop(transcript=transcript or "open my desktop")
+
+        clean_reply = re.sub(r"^\[ACTION:[A-Z_]+\]\s*", "", raw_reply).strip()
+        if clean_reply:
+            self._speak_safe(clean_reply, tts_command=tts_command, output_device_index=output_device_index)
         res = IntentResult(
             intent="pc_offline_fallback",
             handled=True,
             ok=fb_res.ok,
             transcript=transcript,
-            spoken_text=fb_res.reply_text,
+            spoken_text=clean_reply,
             fallback_result=fb_res,
             error=fb_res.error,
         )
@@ -822,6 +896,7 @@ class PiLocalIntentHandler:
 
         def _worker():
             try:
+                self.maybe_play_wake_ack()
                 pcm = (
                     self._audio_capturer()
                     if callable(self._audio_capturer)

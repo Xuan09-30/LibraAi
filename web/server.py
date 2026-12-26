@@ -960,10 +960,38 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
 
     @app.get("/api/health")
     async def get_health():
+        gaming_shield_active = False
+        try:
+            llm_obj = getattr(supervisor, "llm", None)
+            win_eng = getattr(llm_obj, "window_engine", None)
+            vram_gov = getattr(llm_obj, "vram_governor", None)
+            running_game = (
+                win_eng.detect_running_game(dry_run=False)
+                if win_eng and hasattr(win_eng, "detect_running_game")
+                else None
+            )
+            lite_mode = (
+                bool(vram_gov.is_gaming_lite_mode())
+                if vram_gov and hasattr(vram_gov, "is_gaming_lite_mode")
+                else False
+            )
+            gaming_shield_active = bool(running_game or lite_mode)
+        except Exception:
+            gaming_shield_active = False
+
+        local_wake_recent = False
+        try:
+            from core.wake_arbitrator import is_local_wake_recent
+            local_wake_recent = bool(is_local_wake_recent(window_sec=2.0))
+        except Exception:
+            local_wake_recent = False
+
         return {
             "status": "ok",
             "app": "Libra",
             "version": LIBRA_VERSION,
+            "gaming_shield_active": gaming_shield_active,
+            "local_wake_recent": local_wake_recent,
             "timestamp": time.time()
         }
 

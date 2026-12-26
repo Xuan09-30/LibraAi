@@ -165,6 +165,8 @@ class PiOfflineFallback:
             f"while the user's main desktop PC is asleep (user location: {city}). "
             "Answer quick questions (weather, quick facts, reminders, short Q&A) in 1 to 2 "
             "concise, natural spoken sentences with no markdown formatting. "
+            "If the user says 'good morning' or 'morning libra', start your reply with '[ACTION:GOOD_MORNING] '. "
+            "If the user asks to wake, open, or turn on their PC/desktop, start your reply with '[ACTION:WAKE_PC] '. "
             "If the user asks to control PC apps or files, remind them to say 'open my desktop'."
         )
 
