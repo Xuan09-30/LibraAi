@@ -88,8 +88,29 @@ class SpeechToText:
         compute_type: str = "float16",
         initial_prompt: str = "Libra, Valorant, Riot, Steam, Fernando Alonso, Kepong, Kuala Lumpur, Qwen, benchmarks, benchmark, RTX 5070, RTX 5080, GPU, CPU, RAM, VRAM, Nvidia, DLSS, framerate, specs, hardware.",
         lazy_load: bool = False,
+        language: str | None = None,
+        vad_filter: bool | None = None,
+        segment_no_speech_threshold: float | None = None,
     ):
         """Initializes Faster-Whisper on CUDA float16 with CPU fallback and Gaming Light Mode switching."""
+        stt_cfg: Dict[str, Any] = {}
+        try:
+            from core.config_manager import load_section
+            stt_cfg = load_section(
+                "stt",
+                defaults={"language": "en", "vad_filter": True, "max_no_speech_prob": 0.75},
+            )
+        except Exception:
+            stt_cfg = {}
+
+        cfg_lang = str(language if language is not None else stt_cfg.get("language", "en")).strip()
+        self.language = None if cfg_lang.lower() == "auto" else (cfg_lang or "en")
+        self.vad_filter = bool(vad_filter if vad_filter is not None else stt_cfg.get("vad_filter", True))
+        self.segment_no_speech_threshold = float(
+            segment_no_speech_threshold
+            if segment_no_speech_threshold is not None
+            else stt_cfg.get("max_no_speech_prob", 0.75)
+        )
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
@@ -296,40 +317,58 @@ class SpeechToText:
                 if self.model is None:
                     return _reject("model_not_loaded")
                 if self.use_faster:
-                    segments, info = self.model.transcribe(
-                        audio_np,
-                        beam_size=1,
-                        language="en",
-                        condition_on_previous_text=False,
-                        temperature=0.0,
-                        initial_prompt=self.initial_prompt,
-                        vad_filter=True,
-                    )
-                    seg_list = list(segments)
+                    transcribe_kwargs: Dict[str, Any] = {
+                        "beam_size": 1,
+                        "condition_on_previous_text": False,
+                        "temperature": 0.0,
+                        "initial_prompt": self.initial_prompt,
+                        "vad_filter": self.vad_filter,
+                    }
+                    if self.language:
+                        transcribe_kwargs["language"] = self.language
+                    segments, info = self.model.transcribe(audio_np, **transcribe_kwargs)
+                    raw_seg_list = list(segments)
 
-                    if not hasattr(info, "no_speech_prob"):
-                        if not seg_list:
-                            info.no_speech_prob = 1.0
+                    # Drop individual segments whose no_speech_prob exceeds segment_no_speech_threshold (default 0.75)
+                    seg_thresh = float(getattr(self, "segment_no_speech_threshold", 0.75))
+                    seg_list = [
+                        s for s in raw_seg_list
+                        if float(getattr(s, "no_speech_prob", 0.0) or 0.0) <= seg_thresh
+                    ]
+
+                    if not seg_list:
+                        if raw_seg_list:
+                            no_speech_prob = max(
+                                (float(getattr(s, "no_speech_prob", 1.0) or 1.0) for s in raw_seg_list),
+                                default=1.0,
+                            )
                         else:
-                            info.no_speech_prob = max((getattr(s, "no_speech_prob", 0.0) for s in seg_list), default=0.0)
+                            no_speech_prob = float(getattr(info, "no_speech_prob", 1.0) or 1.0)
+                    else:
+                        seg_max_ns = max(
+                            (float(getattr(s, "no_speech_prob", 0.0) or 0.0) for s in seg_list),
+                            default=0.0,
+                        )
+                        info_ns = float(getattr(info, "no_speech_prob", 0.0) or 0.0)
+                        no_speech_prob = max(seg_max_ns, info_ns)
 
-                    no_speech_prob = float(getattr(info, "no_speech_prob", 0.0) or 0.0)
                     if seg_list:
                         lps = [float(getattr(s, "avg_logprob", 0.0) or 0.0) for s in seg_list]
                         crs = [float(getattr(s, "compression_ratio", 1.0) or 1.0) for s in seg_list]
                         avg_logprob = sum(lps) / len(lps)
                         compression_ratio = max(crs)
-                    text = " ".join([seg.text for seg in seg_list]).strip()
+                    text = " ".join([str(getattr(seg, "text", "") or "").strip() for seg in seg_list]).strip()
                 else:
-                    result = self.model.transcribe(
-                        audio_np,
-                        fp16=(self.device == "cuda"),
-                        beam_size=1,
-                        language="en",
-                        condition_on_previous_text=False,
-                        temperature=0.0,
-                        initial_prompt=self.initial_prompt,
-                    )
+                    ow_kwargs: Dict[str, Any] = {
+                        "fp16": (self.device == "cuda"),
+                        "beam_size": 1,
+                        "condition_on_previous_text": False,
+                        "temperature": 0.0,
+                        "initial_prompt": self.initial_prompt,
+                    }
+                    if self.language:
+                        ow_kwargs["language"] = self.language
+                    result = self.model.transcribe(audio_np, **ow_kwargs)
                     no_speech_prob = float(result.get("no_speech_prob", 0.0) or 0.0)
                     segs = result.get("segments") or []
                     if segs:

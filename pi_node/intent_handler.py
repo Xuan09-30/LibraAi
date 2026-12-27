@@ -13,6 +13,7 @@ Day 8 `PiWakeWordService` audio loop:
 from __future__ import annotations
 
 import base64
+import collections
 import io
 import logging
 import os
@@ -54,8 +55,10 @@ DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
     "alsa_card": "S2816",
     "default_city": "Kuala Lumpur",
     "ack_enabled": True,
-    "utterance_max_sec": 4.5,
-    "utterance_silence_sec": 0.9,
+    "utterance_start_timeout_sec": 3.5,
+    "wake_ack_post_delay_sec": 0.20,
+    "utterance_max_sec": 7.5,
+    "utterance_silence_sec": 1.4,
     "tts_command": "espeak-ng",
     "output_device_index": None,
 }
@@ -568,46 +571,93 @@ class PiLocalIntentHandler:
         *,
         sample_rate: int = 16000,
         chunk_size: int = 1280,
+        start_timeout_sec: Optional[float] = None,
         max_sec: Optional[float] = None,
         silence_sec: Optional[float] = None,
+        speech_rms_threshold: float = 350.0,
         input_device_index: Optional[int] = None,
+        stream_factory: Optional[Callable[[], Any]] = None,
     ) -> bytes:
-        """Captures a short bounded 16kHz mono utterance with RMS silence cutoff and `finally` cleanup."""
+        """
+        Two-phase 16kHz mono utterance capture with stale-frame flush and `finally` cleanup:
+          - Phase 1 (Wait for speech onset): listens up to `utterance_start_timeout_sec` (default 3.5s)
+            for speech energy to cross `speech_rms_threshold`. Does NOT trigger trailing-silence cutoff
+            during Phase 1. If Phase 1 times out with no speech, logs cleanly and returns `b""`.
+          - Phase 2 (Capture command): only after speech begins, captures up to `utterance_max_sec`
+            (default 7.5s) and stops once `utterance_silence_sec` (default 1.4s) of trailing silence elapses.
+        """
         cfg = self.load_config()
-        max_s = float(max_sec if max_sec is not None else cfg.get("utterance_max_sec", 4.5))
-        sil_s = float(silence_sec if silence_sec is not None else cfg.get("utterance_silence_sec", 0.9))
+        start_s = float(
+            start_timeout_sec
+            if start_timeout_sec is not None
+            else cfg.get("utterance_start_timeout_sec", 3.5)
+        )
+        max_s = float(max_sec if max_sec is not None else cfg.get("utterance_max_sec", 7.5))
+        sil_s = float(silence_sec if silence_sec is not None else cfg.get("utterance_silence_sec", 1.4))
 
-        import pyaudio
-
-        pa = pyaudio.PyAudio()
+        pa = None
         stream = None
-        chunks = []
+        chunks: list[bytes] = []
+        heard_speech = False
         try:
-            kwargs: Dict[str, Any] = {
-                "format": pyaudio.paInt16,
-                "channels": 1,
-                "rate": sample_rate,
-                "input": True,
-                "frames_per_buffer": chunk_size,
-            }
-            if input_device_index is not None:
-                kwargs["input_device_index"] = int(input_device_index)
-            stream = pa.open(**kwargs)
-            chunk_dur = chunk_size / float(sample_rate)
-            max_chunks = max(1, int(round(max_s / chunk_dur)))
-            sil_chunks_limit = max(1, int(round(sil_s / chunk_dur)))
-            heard_speech = False
-            silent_chunks = 0
+            if callable(stream_factory):
+                stream = stream_factory()
+            else:
+                import pyaudio
 
-            for _ in range(max_chunks):
+                pa = pyaudio.PyAudio()
+                kwargs: Dict[str, Any] = {
+                    "format": pyaudio.paInt16,
+                    "channels": 1,
+                    "rate": sample_rate,
+                    "input": True,
+                    "frames_per_buffer": chunk_size,
+                }
+                if input_device_index is not None:
+                    kwargs["input_device_index"] = int(input_device_index)
+                stream = pa.open(**kwargs)
+
+            # Flush any stale buffered mic frames (e.g. tail of wake_ack.wav echo)
+            if stream is not None and hasattr(stream, "get_read_available"):
+                try:
+                    avail = int(stream.get_read_available() or 0)
+                    if avail > 0:
+                        stream.read(avail, exception_on_overflow=False)
+                except Exception:
+                    pass
+
+            chunk_dur = chunk_size / float(sample_rate)
+            start_chunks_limit = max(1, int(round(start_s / chunk_dur)))
+            max_chunks_limit = max(1, int(round(max_s / chunk_dur)))
+            sil_chunks_limit = max(1, int(round(sil_s / chunk_dur)))
+
+            # Phase 1: Wait for speech onset (keep tiny 2-chunk pre-roll so first syllable isn't clipped)
+            pre_onset: collections.deque[bytes] = collections.deque(maxlen=2)
+            for _ in range(start_chunks_limit):
+                data = stream.read(chunk_size, exception_on_overflow=False)
+                arr = np.frombuffer(data, dtype=np.int16)
+                rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) if arr.size else 0.0
+                if rms >= float(speech_rms_threshold):
+                    heard_speech = True
+                    chunks.extend(pre_onset)
+                    chunks.append(data)
+                    break
+                pre_onset.append(data)
+
+            if not heard_speech:
+                logger.info("[PiWake] No speech detected after wake ack; skipping STT")
+                return b""
+
+            # Phase 2: Capture speech until trailing silence cutoff or max utterance duration
+            silent_chunks = 0
+            for _ in range(max(0, max_chunks_limit - 1)):
                 data = stream.read(chunk_size, exception_on_overflow=False)
                 chunks.append(data)
                 arr = np.frombuffer(data, dtype=np.int16)
                 rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) if arr.size else 0.0
-                if rms >= 350.0:
-                    heard_speech = True
+                if rms >= float(speech_rms_threshold):
                     silent_chunks = 0
-                elif heard_speech:
+                else:
                     silent_chunks += 1
                     if silent_chunks >= sil_chunks_limit:
                         break
@@ -618,10 +668,11 @@ class PiLocalIntentHandler:
                     stream.close()
                 except Exception:
                     pass
-            try:
-                pa.terminate()
-            except Exception:
-                pass
+            if pa is not None:
+                try:
+                    pa.terminate()
+                except Exception:
+                    pass
 
         return b"".join(chunks)
 
@@ -717,7 +768,15 @@ class PiLocalIntentHandler:
                 wav_bytes = f.read()
             if not wav_bytes:
                 return False
-            return bool(self._ack_player(wav_bytes))
+            played = bool(self._ack_player(wav_bytes))
+            if played:
+                post_delay = max(0.0, float(cfg.get("wake_ack_post_delay_sec", 0.20) or 0.0))
+                if post_delay > 0.0:
+                    try:
+                        self._sleep_fn(post_delay)
+                    except Exception:
+                        pass
+            return played
         except Exception as exc:
             logger.warning(f"[PiIntent] Wake ack playback skipped: {exc}")
             return False
@@ -905,7 +964,15 @@ class PiLocalIntentHandler:
                     if callable(self._audio_capturer)
                     else self.capture_utterance_pcm()
                 )
-                if callable(self._transcriber):
+                if not pcm:
+                    res = IntentResult(
+                        intent="no_speech_timeout",
+                        handled=True,
+                        ok=True,
+                        transcript="",
+                    )
+                    self.last_result = res
+                elif callable(self._transcriber):
                     transcript = str(self._transcriber(pcm) or "").strip()
                     if is_noise_transcript(transcript, wake_score=wake_score):
                         res = IntentResult(

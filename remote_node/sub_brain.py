@@ -41,6 +41,8 @@ DEFAULT_SUBBRAIN_PORT = 8795
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_OLLAMA_MODEL = "qwen3:1.7b"
 DEFAULT_CITY = "Kuala Lumpur"
+DEFAULT_WHISPER_LANGUAGE = "en"
+DEFAULT_MAX_NO_SPEECH_PROB = 0.75
 
 _THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
@@ -99,6 +101,57 @@ def classify_subbrain_intent(transcript: str) -> str:
     if _MAIN_BRAIN_RE.search(clean):
         return "NEEDS_MAIN_BRAIN"
     return "SIMPLE_QA"
+
+
+def _is_meaningful_transcript(text: str) -> bool:
+    """Rejects empty or punctuation-only transcripts (prevents silence hallucinations)."""
+    clean = str(text or "").strip()
+    return bool(clean and re.search(r"[a-zA-Z0-9]", clean))
+
+
+def transcribe_audio_with_whisper_model(
+    model: Any,
+    audio_np: np.ndarray,
+    *,
+    language: Optional[str] = None,
+    vad_filter: bool = True,
+    max_no_speech_prob: float = DEFAULT_MAX_NO_SPEECH_PROB,
+) -> str:
+    """
+    Runs Faster-Whisper with `language="en"` (configurable via `SUBBRAIN_WHISPER_LANGUAGE`)
+    and `vad_filter=True`, dropping segments with `no_speech_prob > max_no_speech_prob`
+    and empty/punctuation-only transcripts.
+    """
+    if model is None or audio_np is None or getattr(audio_np, "size", 0) == 0:
+        return ""
+    eff_lang = (
+        str(language).strip()
+        if language is not None
+        else (os.environ.get("SUBBRAIN_WHISPER_LANGUAGE", DEFAULT_WHISPER_LANGUAGE).strip() or DEFAULT_WHISPER_LANGUAGE)
+    )
+    kwargs: Dict[str, Any] = {
+        "beam_size": 1,
+        "vad_filter": bool(vad_filter),
+        "condition_on_previous_text": False,
+        "temperature": 0.0,
+    }
+    if eff_lang and eff_lang.lower() != "auto":
+        kwargs["language"] = eff_lang
+
+    segments, _ = model.transcribe(audio_np, **kwargs)
+    kept_parts = []
+    for seg in segments:
+        ns_prob = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+        if ns_prob > float(max_no_speech_prob):
+            continue
+        seg_text = str(getattr(seg, "text", "") or "").strip()
+        if seg_text:
+            kept_parts.append(seg_text)
+
+    combined = " ".join(kept_parts).strip()
+    if not _is_meaningful_transcript(combined):
+        return ""
+    return combined
 
 
 def _strip_think_tags(text: str) -> str:
@@ -221,8 +274,8 @@ def create_subbrain_app(
             if model is None:
                 model = WhisperModel(mdl_name, device="cpu", compute_type="int8")
                 app.state._whisper_model = model
-            segments, _ = model.transcribe(audio_np, beam_size=1)
-            return " ".join(seg.text.strip() for seg in segments).strip()
+            segments_text = transcribe_audio_with_whisper_model(model, audio_np)
+            return segments_text
         except Exception as exc:
             logger.warning(f"[SubBrain] Whisper transcription failed: {exc}")
             return ""
@@ -262,7 +315,7 @@ def create_subbrain_app(
                 except Exception:
                     pass
 
-        if not text:
+        if not _is_meaningful_transcript(text):
             return JSONResponse({
                 "status": "unrecognized",
                 "intent": "SIMPLE_QA",

@@ -4605,24 +4605,39 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
             if not stt:
                 try:
                     from core.stt import SpeechToText
-                    stt = SpeechToText()
+                    stt_cfg = _cm_load_merged_config(config_path=config_path).get("stt", {})
+                    if not isinstance(stt_cfg, dict):
+                        stt_cfg = {}
+                    stt = SpeechToText(
+                        language=str(stt_cfg.get("language") or "en"),
+                        vad_filter=bool(stt_cfg.get("vad_filter", True)),
+                        segment_no_speech_threshold=float(stt_cfg.get("max_no_speech_prob", 0.75)),
+                    )
                     supervisor.llm.stt = stt
                 except Exception as e:
                     logger.warning(f"Could not lazy-load SpeechToText: {e}")
                     return ""
             if stt and hasattr(stt, "transcribe"):
                 try:
-                    return stt.transcribe(audio_np).strip()
+                    return str(stt.transcribe(audio_np) or "").strip()
                 except Exception as e:
                     logger.error(f"Whisper transcription failed: {e}")
             return ""
 
         transcribed_text = await asyncio.to_thread(_transcribe_sync)
-        if not transcribed_text:
+        stt_obj = getattr(supervisor.llm, "stt", None)
+        stt_meta = getattr(stt_obj, "last_transcription_meta", None) if stt_obj else None
+        is_stt_rejected = bool(
+            isinstance(stt_meta, dict)
+            and (stt_meta.get("rejected") or float(stt_meta.get("no_speech_prob", 0.0) or 0.0) > 0.75)
+        )
+        has_alnum = bool(re.search(r"[a-zA-Z0-9]", transcribed_text))
+        if not transcribed_text or not has_alnum or is_stt_rejected:
             return JSONResponse({
                 "status": "unrecognized",
                 "transcribed_text": "",
-                "reply_text": "I couldn't hear any distinct speech. Please try again.",
+                "reply_text": "",
+                "audio_base64": "",
                 "action": "none",
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2)
             })
