@@ -162,6 +162,9 @@
         "device_index": 0,
         "warmup_frames": 4,
         "cache_dir": "assets/camera_cache",
-        "keep_snapshots": false
+        "keep_snapshots": false,
+        "max_width": 640,
+        "jpeg_quality": 80,
+        "vision_timeout_sec": 90
     }
 }

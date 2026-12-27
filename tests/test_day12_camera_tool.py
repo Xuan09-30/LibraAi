@@ -496,3 +496,115 @@ def test_camera_enabled_defaults_true_when_omitted_and_supports_mock_analyze_ima
     fake_mm.analyze_image.assert_called_once()
     coach.analyze_image.assert_called_once()
 
+
+class _ResizeTrackingCV2:
+    INTER_AREA = 3
+    IMWRITE_JPEG_QUALITY = 1
+
+    def __init__(self, cap: _FakeCapture):
+        self.cap = cap
+        self.resize_calls: List[Dict[str, Any]] = []
+        self.imencode_calls: List[Dict[str, Any]] = []
+
+    def VideoCapture(self, index: int):
+        return self.cap
+
+    def resize(self, frame: np.ndarray, dsize: tuple[int, int], interpolation: int | None = None) -> np.ndarray:
+        new_w, new_h = dsize
+        self.resize_calls.append({"in_shape": frame.shape, "dsize": dsize, "interpolation": interpolation})
+        pil_img = Image.fromarray(frame).resize((new_w, new_h), Image.Resampling.BILINEAR)
+        return np.asarray(pil_img)
+
+    def imencode(self, ext: str, frame: np.ndarray, params: List[int] | None = None):
+        self.imencode_calls.append({"ext": ext, "shape": frame.shape, "params": params})
+        quality = 95
+        if params and len(params) >= 2 and params[0] == self.IMWRITE_JPEG_QUALITY:
+            quality = int(params[1])
+        buf = io.BytesIO()
+        Image.fromarray(frame).convert("RGB").save(buf, format="JPEG", quality=quality)
+        return True, np.frombuffer(buf.getvalue(), dtype=np.uint8)
+
+
+def test_camera_downscales_1920x1080_to_640_jpeg_quality80_and_logs_metrics(tmp_path, caplog):
+    import base64
+    import logging
+    from tools.camera_tool import handle_camera_query
+
+    cap = _FakeCapture()
+    cap._frame = _make_dummy_frame(width=1920, height=1080)
+    cv2_stub = _ResizeTrackingCV2(cap)
+    fake_mm = _FakeModelManager(answer="I see a clean desk setup.")
+
+    with caplog.at_level(logging.INFO, logger="tools.camera_tool"):
+        res = handle_camera_query(
+            "what do you see?",
+            client_scope="local_desktop",
+            project_root=str(tmp_path),
+            model_manager=fake_mm,
+            cv2_module=cv2_stub,
+        )
+
+    assert res["status"] == "analyzed"
+    assert len(cv2_stub.resize_calls) == 1
+    assert cv2_stub.resize_calls[0]["dsize"] == (640, 360)
+    assert len(cv2_stub.imencode_calls) == 1
+    assert cv2_stub.imencode_calls[0]["shape"] == (360, 640, 3)
+    assert cv2_stub.imencode_calls[0]["params"] == [cv2_stub.IMWRITE_JPEG_QUALITY, 80]
+
+    sent_b64 = fake_mm.post_calls[0]["kwargs"]["json"]["messages"][0]["images"][0]
+    raw_jpg = base64.b64decode(sent_b64)
+    decoded_img = Image.open(io.BytesIO(raw_jpg))
+    assert decoded_img.format == "JPEG"
+    assert decoded_img.width <= 640
+    assert decoded_img.size == (640, 360)
+
+    info_messages = " ".join(r.getMessage() for r in caplog.records if r.levelno == logging.INFO)
+    assert "640x360" in info_messages
+    assert str(len(raw_jpg)) in info_messages
+    assert "s" in info_messages and ("ollama" in info_messages.lower() or "local vision" in info_messages.lower())
+
+
+def test_camera_does_not_upscale_small_frame(tmp_path):
+    import base64
+    from tools.camera_tool import handle_camera_query
+
+    cap = _FakeCapture()
+    cap._frame = _make_dummy_frame(width=320, height=240)
+    cv2_stub = _ResizeTrackingCV2(cap)
+    fake_mm = _FakeModelManager(answer="Small frame ok.")
+
+    res = handle_camera_query(
+        "what do you see?",
+        client_scope="local_desktop",
+        project_root=str(tmp_path),
+        model_manager=fake_mm,
+        cv2_module=cv2_stub,
+    )
+
+    assert res["status"] == "analyzed"
+    assert cv2_stub.resize_calls == []
+    sent_b64 = fake_mm.post_calls[0]["kwargs"]["json"]["messages"][0]["images"][0]
+    decoded_img = Image.open(io.BytesIO(base64.b64decode(sent_b64)))
+    assert decoded_img.format == "JPEG"
+    assert decoded_img.size == (320, 240)
+
+
+def test_camera_local_vision_uses_at_least_90s_timeout(tmp_path):
+    from tools.camera_tool import handle_camera_query
+
+    cap = _FakeCapture()
+    fake_mm = _FakeModelManager(answer="Cold load succeeded.")
+
+    res = handle_camera_query(
+        "describe my room",
+        client_scope="local_desktop",
+        project_root=str(tmp_path),
+        model_manager=fake_mm,
+        cv2_module=_FakeCV2(cap),
+    )
+
+    assert res["status"] == "analyzed"
+    assert len(fake_mm.post_calls) == 1
+    assert fake_mm.post_calls[0]["kwargs"]["timeout"] >= 90
+
+

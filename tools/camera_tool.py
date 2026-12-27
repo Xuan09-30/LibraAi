@@ -38,6 +38,9 @@ DEFAULT_CAMERA_CONFIG: Dict[str, Any] = {
     "warmup_frames": 4,
     "cache_dir": "assets/camera_cache",
     "keep_snapshots": False,
+    "max_width": 640,
+    "jpeg_quality": 80,
+    "vision_timeout_sec": 90,
 }
 
 CAMERA_ESCALATION_RE = re.compile(
@@ -160,12 +163,54 @@ class CameraTool:
         return os.path.abspath(os.path.join(self.project_root, raw_dir))
 
     @staticmethod
-    def _encode_and_save_frame(cv2_mod: Any, frame: Any, target_path: str) -> bytes:
-        """Encodes `frame` to JPEG bytes and writes `target_path` cleanly."""
+    def _resize_frame(cv2_mod: Any, frame: Any, max_width: int = 640) -> tuple[Any, int, int]:
+        """Downscales `frame` to at most `max_width` pixels wide, preserving aspect ratio."""
+        shape = getattr(frame, "shape", None)
+        if shape is None or len(shape) < 2:
+            return frame, 0, 0
+        orig_h, orig_w = int(shape[0]), int(shape[1])
+        if max_width > 0 and orig_w > max_width:
+            new_w = int(max_width)
+            new_h = max(1, int(round(orig_h * (new_w / float(orig_w)))))
+            if hasattr(cv2_mod, "resize"):
+                interp = getattr(cv2_mod, "INTER_AREA", 3)
+                try:
+                    resized = cv2_mod.resize(frame, (new_w, new_h), interpolation=interp)
+                    return resized, new_w, new_h
+                except TypeError:
+                    resized = cv2_mod.resize(frame, (new_w, new_h))
+                    return resized, new_w, new_h
+            try:
+                import numpy as np
+                from PIL import Image
+
+                pil_img = Image.fromarray(frame).resize((new_w, new_h), Image.Resampling.LANCZOS)
+                return np.asarray(pil_img), new_w, new_h
+            except Exception:
+                return frame, orig_w, orig_h
+        return frame, orig_w, orig_h
+
+    @staticmethod
+    def _encode_and_save_frame(
+        cv2_mod: Any,
+        frame: Any,
+        target_path: str,
+        *,
+        max_width: int = 640,
+        jpeg_quality: int = 80,
+    ) -> bytes:
+        """Resizes `frame` to <= `max_width`, encodes as JPEG (`jpeg_quality`), writes `target_path`, and logs metrics."""
+        resized_frame, out_w, out_h = CameraTool._resize_frame(cv2_mod, frame, max_width=max_width)
+        quality = max(1, min(100, int(jpeg_quality)))
+        encode_params = [int(getattr(cv2_mod, "IMWRITE_JPEG_QUALITY", 1)), quality]
+
         raw_bytes = b""
         if hasattr(cv2_mod, "imencode"):
             try:
-                enc_res = cv2_mod.imencode(".jpg", frame)
+                try:
+                    enc_res = cv2_mod.imencode(".jpg", resized_frame, encode_params)
+                except TypeError:
+                    enc_res = cv2_mod.imencode(".jpg", resized_frame)
                 if isinstance(enc_res, (tuple, list)) and len(enc_res) == 2 and enc_res[0]:
                     buf = enc_res[1]
                     if hasattr(buf, "tobytes"):
@@ -178,27 +223,52 @@ class CameraTool:
         if raw_bytes:
             with open(target_path, "wb") as fh:
                 fh.write(raw_bytes)
+            logger.info(
+                "[CameraTool] Prepared snapshot: %dx%d | jpeg_bytes=%d | quality=%d",
+                out_w,
+                out_h,
+                len(raw_bytes),
+                quality,
+            )
             return raw_bytes
 
         if hasattr(cv2_mod, "imwrite"):
-            ok_write = cv2_mod.imwrite(target_path, frame)
+            try:
+                ok_write = cv2_mod.imwrite(target_path, resized_frame, encode_params)
+            except TypeError:
+                ok_write = cv2_mod.imwrite(target_path, resized_frame)
             if not ok_write:
                 raise IOError("cv2.imwrite returned False")
             if os.path.isfile(target_path):
                 with open(target_path, "rb") as fh:
-                    return fh.read()
+                    raw_bytes = fh.read()
+                logger.info(
+                    "[CameraTool] Prepared snapshot: %dx%d | jpeg_bytes=%d | quality=%d",
+                    out_w,
+                    out_h,
+                    len(raw_bytes),
+                    quality,
+                )
+                return raw_bytes
 
         # Fallback if a mock frame needs JPEG serialization
         try:
             from PIL import Image
 
-            if hasattr(frame, "shape"):
-                img = Image.fromarray(frame)
+            if hasattr(resized_frame, "shape"):
+                img = Image.fromarray(resized_frame)
                 buf = io.BytesIO()
-                img.convert("RGB").save(buf, format="JPEG", quality=85)
+                img.convert("RGB").save(buf, format="JPEG", quality=quality)
                 raw_bytes = buf.getvalue()
                 with open(target_path, "wb") as fh:
                     fh.write(raw_bytes)
+                logger.info(
+                    "[CameraTool] Prepared snapshot: %dx%d | jpeg_bytes=%d | quality=%d",
+                    out_w,
+                    out_h,
+                    len(raw_bytes),
+                    quality,
+                )
                 return raw_bytes
         except Exception:
             pass
@@ -256,6 +326,14 @@ class CameraTool:
         except (TypeError, ValueError):
             warmup = 4
         keep = bool(keep_snapshots if keep_snapshots is not None else cam_cfg.get("keep_snapshots", False))
+        try:
+            max_width = max(1, int(cam_cfg.get("max_width", DEFAULT_CAMERA_CONFIG["max_width"])))
+        except (TypeError, ValueError):
+            max_width = int(DEFAULT_CAMERA_CONFIG["max_width"])
+        try:
+            jpeg_quality = max(1, min(100, int(cam_cfg.get("jpeg_quality", DEFAULT_CAMERA_CONFIG["jpeg_quality"]))))
+        except (TypeError, ValueError):
+            jpeg_quality = int(DEFAULT_CAMERA_CONFIG["jpeg_quality"])
         cache_dir = self._resolve_cache_dir(cam_cfg)
 
         cap = None
@@ -297,7 +375,13 @@ class CameraTool:
             fname = f"cam_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.jpg"
             tmp_path = os.path.join(cache_dir, fname)
 
-            raw_bytes = self._encode_and_save_frame(cv2_mod, frame, tmp_path)
+            raw_bytes = self._encode_and_save_frame(
+                cv2_mod,
+                frame,
+                tmp_path,
+                max_width=max_width,
+                jpeg_quality=jpeg_quality,
+            )
             if not raw_bytes:
                 out = CameraSnapshotResult(
                     status="error",
@@ -418,9 +502,28 @@ class CameraTool:
                     "num_ctx": num_ctx,
                 },
             }
+            cam_cfg = self._load_camera_config()
             try:
-                resp = mm._http_post(f"{ollama_host}/api/chat", json=payload, timeout=45)
-                if getattr(resp, "status_code", None) == 200:
+                vision_timeout = max(
+                    1.0,
+                    float(cam_cfg.get("vision_timeout_sec", DEFAULT_CAMERA_CONFIG["vision_timeout_sec"])),
+                )
+            except (TypeError, ValueError):
+                vision_timeout = float(DEFAULT_CAMERA_CONFIG["vision_timeout_sec"])
+
+            t0 = time.perf_counter()
+            try:
+                resp = mm._http_post(f"{ollama_host}/api/chat", json=payload, timeout=vision_timeout)
+                elapsed = time.perf_counter() - t0
+                status_code = getattr(resp, "status_code", None)
+                logger.info(
+                    "[CameraTool] Local vision (%s) completed in %.2fs (status=%s, timeout=%.0fs)",
+                    active_model,
+                    elapsed,
+                    status_code,
+                    vision_timeout,
+                )
+                if status_code == 200:
                     data = resp.json() if callable(getattr(resp, "json", None)) else {}
                     msg = data.get("message") if isinstance(data, dict) else {}
                     raw_content = msg.get("content", "") if isinstance(msg, dict) else ""
@@ -428,9 +531,16 @@ class CameraTool:
                     if ans:
                         return ans, active_model, ""
                     return "", active_model, "empty_vision_response"
-                return "", active_model, f"ollama_http_{getattr(resp, 'status_code', 'error')}"
+                return "", active_model, f"ollama_http_{status_code if status_code is not None else 'error'}"
             except Exception as exc:
-                logger.warning(f"[CameraTool] Local vision HTTP error: {exc}")
+                elapsed = time.perf_counter() - t0
+                logger.warning(
+                    "[CameraTool] Local vision (%s) HTTP error after %.2fs (timeout=%.0fs): %s",
+                    active_model,
+                    elapsed,
+                    vision_timeout,
+                    exc,
+                )
                 return "", active_model, f"{type(exc).__name__}: {exc}"
 
         if _has_explicit_method(mm, "analyze_screen"):
