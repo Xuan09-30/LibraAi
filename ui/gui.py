@@ -28,7 +28,7 @@ import threading
 import time
 import warnings
 import wave
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import psutil
 
@@ -214,6 +214,165 @@ def acquire_single_instance(name: str = SINGLETON_MUTEX_NAME) -> bool:
     _singleton_mutex_handle = handle
     _held_mutex_names.add(name)
     return True
+
+
+SILENT_START_FLAGS = frozenset({"--restarted-silent", "--hidden", "--minimized", "--background"})
+
+
+def resolve_windows_pythonw(
+    project_root: str = PROJECT_ROOT,
+    current_executable: Optional[str] = None,
+    platform: Optional[str] = None,
+) -> str:
+    """Resolves `venv\\Scripts\\pythonw.exe` on Windows so restarts never flash a console window."""
+    plat = platform or sys.platform
+    exe = current_executable or sys.executable
+    if plat == "win32":
+        venv_pythonw = os.path.join(project_root, "venv", "Scripts", "pythonw.exe")
+        if os.path.isfile(venv_pythonw):
+            return venv_pythonw
+        if exe:
+            sibling_pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            if os.path.isfile(sibling_pythonw):
+                return sibling_pythonw
+    return exe
+
+
+def get_detached_relaunch_popen_kwargs(
+    project_root: str = PROJECT_ROOT,
+    platform: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns detached, zero-CMD `subprocess.Popen` kwargs so the restarted child survives parent exit."""
+    plat = platform or sys.platform
+    popen_kwargs: Dict[str, Any] = {
+        "cwd": project_root,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if plat == "win32":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_process_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        popen_kwargs["creationflags"] = create_no_window | detached_process | new_process_group
+    return popen_kwargs
+
+
+def should_start_silent(argv: Sequence[str]) -> bool:
+    """Returns True when startup flags request silent/tray/background launch without stealing focus."""
+    return any(arg in SILENT_START_FLAGS for arg in argv)
+
+
+def parse_wait_pid(argv: Sequence[str]) -> Optional[int]:
+    """Parses `--wait-pid <pid>` or `--wait-pid=<pid>` from CLI arguments."""
+    args = list(argv)
+    for idx, arg in enumerate(args):
+        if arg.startswith("--wait-pid="):
+            raw = arg.split("=", 1)[1].strip()
+            try:
+                pid = int(raw)
+                return pid if pid > 0 else None
+            except ValueError:
+                return None
+        if arg == "--wait-pid" and idx + 1 < len(args):
+            try:
+                pid = int(args[idx + 1].strip())
+                return pid if pid > 0 else None
+            except ValueError:
+                return None
+    return None
+
+
+def build_relaunch_command(
+    *,
+    project_root: str = PROJECT_ROOT,
+    argv: Optional[Sequence[str]] = None,
+    current_pid: Optional[int] = None,
+    reload_count: int = 1,
+    trigger_filename: str = "source code",
+    reload_time_str: str = "",
+    silent: bool = False,
+    current_executable: Optional[str] = None,
+    platform: Optional[str] = None,
+) -> list[str]:
+    """Constructs the clean relaunch argv with `pythonw.exe`, `--wait-pid`, and optional `--restarted-silent`."""
+    python_exe = resolve_windows_pythonw(
+        project_root=project_root,
+        current_executable=current_executable,
+        platform=platform,
+    )
+    main_script = os.path.join(project_root, "ui", "gui.py")
+    cmd = [python_exe, main_script]
+
+    raw_args = list(argv[1:]) if argv is not None else list(sys.argv[1:])
+    skip_next = False
+    for arg in raw_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--wait-pid":
+            skip_next = True
+            continue
+        if (
+            arg in SILENT_START_FLAGS
+            or arg.startswith("--wait-pid=")
+            or arg.startswith("--reload-")
+            or arg.startswith("--reloaded-")
+        ):
+            continue
+        cmd.append(arg)
+
+    if silent:
+        cmd.append("--restarted-silent")
+
+    wait_pid = int(current_pid if current_pid is not None else os.getpid())
+    cmd.extend(["--wait-pid", str(wait_pid)])
+    cmd.extend([
+        f"--reload-count={int(reload_count)}",
+        f"--reloaded-from={trigger_filename}",
+        f"--reloaded-at={reload_time_str or time.strftime('%H:%M:%S')}",
+    ])
+    return cmd
+
+
+def wait_for_pid_exit(
+    pid: Optional[int],
+    timeout_sec: float = 5.0,
+    poll_interval: float = 0.1,
+    pid_exists_fn=None,
+) -> bool:
+    """Waits up to `timeout_sec` for a previous GUI PID to exit cleanly before acquiring locks/ports."""
+    if pid is None or int(pid) <= 0 or int(pid) == os.getpid():
+        return True
+    check_exists = pid_exists_fn or psutil.pid_exists
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while True:
+        try:
+            if not check_exists(int(pid)):
+                return True
+        except Exception:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(max(0.01, float(poll_interval)))
+
+
+def acquire_single_instance_with_retry(
+    name: str = SINGLETON_MUTEX_NAME,
+    timeout_sec: float = 5.0,
+    poll_interval: float = 0.1,
+    acquire_fn=None,
+) -> bool:
+    """Retries acquiring the Windows single-instance mutex up to `timeout_sec` during clean restarts."""
+    acquire = acquire_fn or acquire_single_instance
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while True:
+        if acquire(name):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(max(0.01, float(poll_interval)))
 
 
 def find_stale_gui_instances(current_pid: int, process_iter=None) -> list[int]:
@@ -2748,7 +2907,7 @@ class FuturisticVoiceAssistantUI(QMainWindow):
             self.code_reloader = CodeReloader(
                 PROJECT_ROOT,
                 reload_callback=self._on_code_changed,
-                debounce_sec=1.5,
+                debounce_sec=2.5,
             )
             self.code_reloader.start()
         except Exception as e:
@@ -2769,7 +2928,16 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return
 
-        was_visible = self.isVisible()
+        was_visible = bool(self.isVisible()) if hasattr(self, "isVisible") else True
+        was_minimized = bool(self.isMinimized()) if hasattr(self, "isMinimized") else False
+        gaming_active = bool(getattr(self, "anti_cheat_safe_mode", False))
+        worker_ref = getattr(self, "worker", None)
+        if not gaming_active and worker_ref is not None:
+            gov = getattr(worker_ref, "gaming_governor", None)
+            if gov is not None and bool(getattr(gov, "is_game_active", False)):
+                gaming_active = True
+        silent_restart = (not was_visible) or was_minimized or gaming_active
+
         self._teardown_subsystems()
 
         new_count = self.reload_count + 1
@@ -2790,32 +2958,27 @@ class FuturisticVoiceAssistantUI(QMainWindow):
         except Exception:
             pass
 
-        python_exe = os.path.join(PROJECT_ROOT, "venv", "Scripts", "pythonw.exe")
-        if not os.path.isfile(python_exe):
-            python_exe = sys.executable
-        main_script = os.path.join(PROJECT_ROOT, "ui", "gui.py")
-        cmd = [python_exe, main_script]
-        for arg in sys.argv[1:]:
-            if arg != "--hidden" and not arg.startswith("--reload-") and not arg.startswith("--reloaded-"):
-                cmd.append(arg)
-        if not was_visible:
-            cmd.append("--hidden")
-        cmd.extend([
-            f"--reload-count={new_count}",
-            f"--reloaded-from={filename}",
-            f"--reloaded-at={t_str}",
-        ])
-
-        popen_kwargs: Dict[str, Any] = {
-            "cwd": PROJECT_ROOT,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "close_fds": True,
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = 0x00000200
-        subprocess.Popen(cmd, **popen_kwargs)
+        cmd = build_relaunch_command(
+            project_root=PROJECT_ROOT,
+            argv=sys.argv,
+            current_pid=os.getpid(),
+            reload_count=new_count,
+            trigger_filename=filename,
+            reload_time_str=t_str,
+            silent=silent_restart,
+        )
+        popen_kwargs = get_detached_relaunch_popen_kwargs(project_root=PROJECT_ROOT)
+        child = subprocess.Popen(cmd, **popen_kwargs)
+        spawn_msg = (
+            f"[CodeReloader] Spawned replacement process pid={getattr(child, 'pid', 'unknown')} "
+            f"silent={silent_restart} args={cmd!r}"
+        )
+        print(spawn_msg)
+        logging.getLogger("libra.gui").info(spawn_msg)
+        try:
+            _runtime_log.flush()
+        except Exception:
+            pass
 
         QApplication.quit()
         os._exit(0)
@@ -2880,6 +3043,13 @@ class FuturisticVoiceAssistantUI(QMainWindow):
                 pass
         if self.worker is not None:
             try:
+                web_thread = getattr(self.worker, "web_thread", None)
+                web_server = getattr(web_thread, "server", None) if web_thread is not None else None
+                if web_server is not None:
+                    web_server.should_exit = True
+            except Exception:
+                pass
+            try:
                 self.worker.stop()
                 self.worker.wait(1500)
             except Exception:
@@ -2930,17 +3100,23 @@ if __name__ == "__main__":
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
     is_replace_requested = "--replace" in sys.argv
-    is_reload_restart = any(arg.startswith("--reload-count") for arg in sys.argv)
+    wait_pid = parse_wait_pid(sys.argv)
+    is_reload_restart = any(arg.startswith("--reload-count") for arg in sys.argv) or (wait_pid is not None)
+
+    if wait_pid is not None:
+        wait_for_pid_exit(wait_pid, timeout_sec=5.0, poll_interval=0.1)
 
     if is_reload_restart:
-        try:
-            stale_pids = find_stale_gui_instances(os.getpid())
-            if stale_pids:
-                terminate_stale_gui_instances(stale_pids)
-                time.sleep(0.2)
-        except Exception:
-            pass
-        acquire_single_instance()
+        if not acquire_single_instance_with_retry(timeout_sec=5.0, poll_interval=0.1):
+            try:
+                stale_pids = find_stale_gui_instances(os.getpid())
+                if stale_pids:
+                    terminate_stale_gui_instances(stale_pids)
+            except Exception:
+                pass
+            if not acquire_single_instance_with_retry(timeout_sec=2.0, poll_interval=0.1):
+                print("Libra GUI reload failed to acquire single-instance mutex.")
+                sys.exit(1)
     else:
         if not acquire_single_instance():
             if is_replace_requested:
@@ -3001,7 +3177,7 @@ if __name__ == "__main__":
     ipc_server.newConnection.connect(handle_incoming_ipc)
 
     # Single clean startup presentation (F13: removed 5x repeated focus-hijack timers)
-    if "--hidden" not in sys.argv:
+    if not should_start_silent(sys.argv):
         window.show_interface()
     else:
         _ = window.winId()

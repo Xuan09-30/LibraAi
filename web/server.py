@@ -5920,6 +5920,28 @@ def get_public_companion_url(
     return ""
 
 
+def _wait_for_port_available(host: str, port: int, timeout_sec: float = 5.0, poll_interval: float = 0.15) -> bool:
+    """Waits briefly for `host:port` to become bindable after an exiting parent releases it."""
+    import socket
+
+    bind_host = host or "127.0.0.1"
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    while True:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((bind_host, int(port)))
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(max(0.02, float(poll_interval)))
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
 def start_web_server_thread(
     hub: Optional[Any] = None,
     host: Optional[str] = None,
@@ -5934,7 +5956,14 @@ def start_web_server_thread(
 
     cfg = load_web_config(config_path)
     server_host = host or cfg.get("host", "127.0.0.1")
-    server_port = port or cfg.get("port", 8765)
+    server_port = int(port or cfg.get("port", 8765))
+
+    if not _wait_for_port_available(server_host, server_port, timeout_sec=5.0):
+        logger.warning(
+            "[WebAgent] Port %s:%s still busy after 5.0s wait; attempting Uvicorn bind anyway.",
+            server_host,
+            server_port,
+        )
 
     public_url = get_public_companion_url(config_path=config_path, port=server_port, detect_tailscale=True)
 
