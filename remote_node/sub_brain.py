@@ -26,7 +26,8 @@ import shutil
 import subprocess
 import time
 import wave
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 import requests
@@ -43,6 +44,8 @@ DEFAULT_OLLAMA_MODEL = "qwen3:1.7b"
 DEFAULT_CITY = "Kuala Lumpur"
 DEFAULT_WHISPER_LANGUAGE = "en"
 DEFAULT_MAX_NO_SPEECH_PROB = 0.75
+DEFAULT_TIMEZONE = "Asia/Kuala_Lumpur"
+DEFAULT_MORNING_VOLUME_PCT = 75
 
 _THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
@@ -51,7 +54,7 @@ _WEATHER_RE = re.compile(
     re.IGNORECASE,
 )
 _TIME_RE = re.compile(
-    r"\b(?:what\s+time\s+is\s+it|current\s+time|tell\s+me\s+the\s+time|what(?:'s|\s+is)\s+the\s+date|what\s+day\s+is\s+it)\b",
+    r"\b(?:what\s+time\s+is\s+it|what(?:'s|s|\s+is)\s+the\s+time|time\s+is\s+it|current\s+time|tell\s+me\s+the\s+time|what(?:'s|s|\s+is)\s+the\s+date|what\s+day\s+is\s+it)\b",
     re.IGNORECASE,
 )
 _DESKTOP_CONTROL_RE = re.compile(
@@ -69,6 +72,55 @@ _GOOD_MORNING_RE = re.compile(
     r"\b(?:good\s*morning|morning\s+libra|wake\s+up\s+(?:my\s+)?pc)\b",
     re.IGNORECASE,
 )
+_EXACT_GOOD_MORNING_PHRASES = frozenset({
+    "morning",
+    "good morning",
+    "goodmorning",
+    "morning libra",
+    "good morning libra",
+    "hey libra good morning",
+    "hey good morning",
+    "hi good morning",
+    "hey morning",
+    "wake up my pc",
+    "wake up pc",
+})
+
+
+def _normalize_route_text(transcript: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9\s']", " ", str(transcript or "").lower())
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def _match_good_morning(transcript: str) -> bool:
+    raw = str(transcript or "").strip()
+    if not raw:
+        return False
+    if _GOOD_MORNING_RE.search(raw):
+        return True
+    norm = _normalize_route_text(raw).replace("'", "")
+    return norm in _EXACT_GOOD_MORNING_PHRASES
+
+
+def _match_time_query(transcript: str) -> bool:
+    norm = _normalize_route_text(transcript)
+    if not norm:
+        return False
+    return bool(_TIME_RE.search(norm))
+
+
+def _get_subbrain_now() -> datetime.datetime:
+    tz_name = (os.getenv("SUBBRAIN_TIMEZONE", DEFAULT_TIMEZONE) or DEFAULT_TIMEZONE).strip()
+    try:
+        return datetime.datetime.now(ZoneInfo(tz_name))
+    except (ZoneInfoNotFoundError, Exception):
+        return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+
+
+def _format_spoken_time(now: datetime.datetime) -> str:
+    hour12 = now.hour % 12 or 12
+    ampm = "AM" if now.hour < 12 else "PM"
+    return f"It's {hour12}:{now.minute:02d} {ampm}."
 
 
 def is_allowed_subbrain_bind_host(host: str) -> bool:
@@ -94,7 +146,7 @@ def classify_subbrain_intent(transcript: str) -> str:
     clean = str(transcript or "").strip()
     if not clean:
         return "SIMPLE_QA"
-    if _GOOD_MORNING_RE.search(clean):
+    if _match_good_morning(clean):
         return "GOOD_MORNING"
     if _DESKTOP_CONTROL_RE.search(clean):
         return "REQUIRES_DESKTOP"
@@ -196,15 +248,15 @@ def _answer_fast_path(
     *,
     default_city: str = DEFAULT_CITY,
     weather_fn: Optional[Callable[[str], str]] = None,
-) -> Optional[str]:
-    """Handles weather and time/date queries in <2s without web search or LLM latency."""
+) -> Tuple[Optional[str], Optional[str]]:
+    """Handles time/date and weather queries deterministically in <2s without LLM latency."""
+    if _match_time_query(transcript):
+        now = _get_subbrain_now()
+        return "fast_time", _format_spoken_time(now)
     if _WEATHER_RE.search(transcript):
         fn = weather_fn or (lambda city: fetch_fast_weather(city=city, timeout_sec=2.5))
-        return fn(default_city)
-    if _TIME_RE.search(transcript):
-        now = datetime.datetime.now()
-        return f"It is currently {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d')}."
-    return None
+        return "fast_weather", fn(default_city)
+    return None, None
 
 
 def _query_local_ollama(
@@ -330,23 +382,43 @@ def create_subbrain_app(
 
         intent_class = classify_subbrain_intent(text)
         if intent_class == "GOOD_MORNING":
+            w_fn = weather_fn or (lambda city: fetch_fast_weather(city=city, timeout_sec=2.5))
+            try:
+                weather_line = str(w_fn(default_city) or "").strip()
+            except Exception as w_err:
+                logger.warning(f"[SubBrain] Good morning weather fetch failed: {w_err}")
+                weather_line = ""
+            reply = (
+                f"Good morning! Waking your desktop now. {weather_line}"
+                if weather_line
+                else "Good morning! Waking your desktop now."
+            )
+            audio_b64 = tts_callable(reply)
+            morning_vol = int(os.getenv("SUBBRAIN_MORNING_VOLUME_PCT", str(DEFAULT_MORNING_VOLUME_PCT)) or DEFAULT_MORNING_VOLUME_PCT)
+            logger.info("[SubBrain] transcript=%r | route=good_morning | intent=GOOD_MORNING", text)
             return JSONResponse({
                 "status": "good_morning",
                 "intent": "GOOD_MORNING",
                 "intent_class": "GOOD_MORNING",
+                "route": "good_morning",
+                "fast_path": True,
                 "requires_desktop": False,
                 "transcript": text,
                 "transcribed_text": text,
-                "reply_text": "",
-                "audio_base64": "",
+                "reply_text": reply,
+                "weather_text": weather_line,
+                "audio_base64": audio_b64,
+                "pi_action": {"set_volume_pct": morning_vol, "wake_pc": True},
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             })
 
         if intent_class == "REQUIRES_DESKTOP":
+            logger.info("[SubBrain] transcript=%r | route=requires_desktop | intent=REQUIRES_DESKTOP", text)
             return JSONResponse({
                 "status": "requires_desktop",
                 "intent": "REQUIRES_DESKTOP",
                 "intent_class": "REQUIRES_DESKTOP",
+                "route": "requires_desktop",
                 "requires_desktop": True,
                 "transcript": text,
                 "transcribed_text": text,
@@ -358,10 +430,12 @@ def create_subbrain_app(
         if intent_class == "NEEDS_MAIN_BRAIN":
             reply = "My main brain is asleep right now—want me to wake your PC?"
             audio_b64 = tts_callable(reply)
+            logger.info("[SubBrain] transcript=%r | route=needs_main_brain | intent=NEEDS_MAIN_BRAIN", text)
             return JSONResponse({
                 "status": "needs_main_brain",
                 "intent": "NEEDS_MAIN_BRAIN",
                 "intent_class": "NEEDS_MAIN_BRAIN",
+                "route": "needs_main_brain",
                 "requires_desktop": False,
                 "transcript": text,
                 "transcribed_text": text,
@@ -370,9 +444,10 @@ def create_subbrain_app(
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             })
 
-        # SIMPLE_QA: Fast-path weather/time first (<2s), else small local Ollama
-        fast_reply = _answer_fast_path(text, default_city=default_city, weather_fn=weather_fn)
+        # SIMPLE_QA: Deterministic time/weather fast-path first (<2s), else small local Ollama
+        fast_route, fast_reply = _answer_fast_path(text, default_city=default_city, weather_fn=weather_fn)
         fast_path = fast_reply is not None
+        route = fast_route or "llm"
         if fast_reply is not None:
             reply = fast_reply
         else:
@@ -382,11 +457,13 @@ def create_subbrain_app(
                 logger.warning(f"[SubBrain] Local Ollama error: {exc}")
                 reply = "My main brain is asleep and my local sub-brain is busy right now."
 
+        logger.info("[SubBrain] transcript=%r | route=%s | intent=SIMPLE_QA", text, route)
         audio_b64 = tts_callable(reply)
         return JSONResponse({
             "status": "success",
             "intent": "SIMPLE_QA",
             "intent_class": "SIMPLE_QA",
+            "route": route,
             "requires_desktop": False,
             "fast_path": fast_path,
             "transcript": text,

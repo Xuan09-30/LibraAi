@@ -144,7 +144,7 @@
         "offline_fallback_timeout_sec": 12.0,
         "default_city": "Kuala Lumpur",
         "utterance_start_timeout_sec": 3.5,
-        "wake_ack_post_delay_sec": 0.20,
+        "wake_ack_post_delay_sec": 0.08,
         "utterance_max_sec": 7.5,
         "utterance_silence_sec": 1.4,
         "tts_command": "espeak-ng",

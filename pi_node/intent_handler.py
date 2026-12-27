@@ -56,7 +56,7 @@ DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
     "default_city": "Kuala Lumpur",
     "ack_enabled": True,
     "utterance_start_timeout_sec": 3.5,
-    "wake_ack_post_delay_sec": 0.20,
+    "wake_ack_post_delay_sec": 0.08,
     "utterance_max_sec": 7.5,
     "utterance_silence_sec": 1.4,
     "tts_command": "espeak-ng",
@@ -137,7 +137,12 @@ def match_good_night_macro(transcript: str) -> bool:
 
 
 def match_good_morning_macro(transcript: str) -> bool:
-    return bool(_GOOD_MORNING_RE.search(str(transcript or "").strip()))
+    clean = str(transcript or "").strip()
+    if _GOOD_MORNING_RE.search(clean):
+        return True
+    norm = re.sub(r"[^a-zA-Z0-9\s]", " ", clean.lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return norm in ("morning", "good morning", "goodmorning", "morning libra", "good morning libra", "hey libra good morning")
 
 
 def match_wol_intent(transcript: str) -> bool:
@@ -325,10 +330,18 @@ class PiLocalIntentHandler:
         self.last_result = res
         return res
 
-    def trigger_good_morning_macro(self, *, transcript: str = "good morning") -> IntentResult:
+    def trigger_good_morning_macro(
+        self,
+        *,
+        transcript: str = "good morning",
+        volume_override: Optional[int] = None,
+        weather_override: str = "",
+        audio_b64: str = "",
+        reply_override: str = "",
+    ) -> IntentResult:
         """Phase 2B.4: Restores Pi ALSA volume, wakes Windows PC via WoL, speaks fast Open-Meteo weather, and launches morning app."""
         cfg = self.load_config()
-        raw_vol = cfg.get("morning_volume_pct")
+        raw_vol = volume_override if volume_override is not None else cfg.get("morning_volume_pct")
         morning_vol = int(raw_vol if raw_vol is not None else 75)
         self._set_volume_safe(morning_vol, cfg)
 
@@ -343,9 +356,14 @@ class PiLocalIntentHandler:
                 port=int(cfg.get("wol_port", 9) or 9),
                 repeat_count=int(cfg.get("wol_repeat_count", 3) or 3),
             )
-        weather_line = self._weather_fetcher(city=city)
-        spoken = f"Good morning! Waking your desktop now. {weather_line}" if (wol_res and wol_res.ok) else f"Good morning! {weather_line}"
-        self._speak_safe_cfg(spoken, cfg)
+        weather_line = str(weather_override or "").strip() or self._weather_fetcher(city=city)
+        spoken = (
+            str(reply_override or "").strip()
+            or (f"Good morning! Waking your desktop now. {weather_line}" if (wol_res and wol_res.ok) else f"Good morning! {weather_line}")
+        )
+        mode = self._play_kokoro_audio_b64(audio_b64) if str(audio_b64 or "").strip() else "fallback_local"
+        if mode == "fallback_local":
+            self._speak_safe_cfg(spoken, cfg)
 
         if wol_res and wol_res.ok and self.enable_wake_readiness_poll and self.pc_handoff and self.pc_handoff.is_configured():
             on_ready_extra = (
@@ -527,8 +545,21 @@ class PiLocalIntentHandler:
 
             sub_transcript = str(payload.get("transcript") or payload.get("transcribed_text") or transcript or "").strip()
             sub_intent = str(payload.get("intent") or payload.get("intent_class") or "").strip().upper()
-            if sub_intent == "GOOD_MORNING" or match_good_morning_macro(sub_transcript):
-                return self.trigger_good_morning_macro(transcript=sub_transcript or "good morning")
+            sub_pi_action = payload.get("pi_action") if isinstance(payload.get("pi_action"), dict) else {}
+            if (
+                sub_intent == "GOOD_MORNING"
+                or str(payload.get("status") or "").strip().lower() == "good_morning"
+                or bool(sub_pi_action.get("wake_pc"))
+                or match_good_morning_macro(sub_transcript)
+            ):
+                vol_ov = sub_pi_action.get("set_volume_pct")
+                return self.trigger_good_morning_macro(
+                    transcript=sub_transcript or "good morning",
+                    volume_override=int(vol_ov) if vol_ov is not None else None,
+                    weather_override=str(payload.get("weather_text") or "").strip(),
+                    audio_b64=str(payload.get("audio_base64") or "").strip(),
+                    reply_override=str(payload.get("reply_text") or "").strip(),
+                )
             if match_good_night_macro(sub_transcript):
                 return self.trigger_good_night_macro(transcript=sub_transcript)
             if match_wol_intent(sub_transcript):
@@ -631,8 +662,8 @@ class PiLocalIntentHandler:
             max_chunks_limit = max(1, int(round(max_s / chunk_dur)))
             sil_chunks_limit = max(1, int(round(sil_s / chunk_dur)))
 
-            # Phase 1: Wait for speech onset (keep tiny 2-chunk pre-roll so first syllable isn't clipped)
-            pre_onset: collections.deque[bytes] = collections.deque(maxlen=2)
+            # Phase 1: Wait for speech onset (keep 8-chunk ~640ms pre-roll so opening word is never clipped)
+            pre_onset: collections.deque[bytes] = collections.deque(maxlen=8)
             for _ in range(start_chunks_limit):
                 data = stream.read(chunk_size, exception_on_overflow=False)
                 arr = np.frombuffer(data, dtype=np.int16)
@@ -770,7 +801,7 @@ class PiLocalIntentHandler:
                 return False
             played = bool(self._ack_player(wav_bytes))
             if played:
-                post_delay = max(0.0, float(cfg.get("wake_ack_post_delay_sec", 0.20) or 0.0))
+                post_delay = max(0.0, float(cfg.get("wake_ack_post_delay_sec", 0.08) or 0.0))
                 if post_delay > 0.0:
                     try:
                         self._sleep_fn(post_delay)

@@ -74,7 +74,7 @@ def test_config_pi_node_and_stt_defaults():
 
     pi_cfg = cfg["pi_node"]
     assert float(pi_cfg["utterance_start_timeout_sec"]) == pytest.approx(3.5)
-    assert float(pi_cfg["wake_ack_post_delay_sec"]) == pytest.approx(0.20)
+    assert float(pi_cfg["wake_ack_post_delay_sec"]) == pytest.approx(0.08)
     assert float(pi_cfg["utterance_silence_sec"]) == pytest.approx(1.4)
     assert float(pi_cfg["utterance_max_sec"]) == pytest.approx(7.5)
 
@@ -154,7 +154,7 @@ def test_two_phase_recorder_aborts_on_phase1_timeout_and_skips_stt(tmp_path, cap
                 "pc_base_url": "http://100.64.0.10:8765",
                 "ack_enabled": True,
                 "utterance_start_timeout_sec": 3.5,
-                "wake_ack_post_delay_sec": 0.20,
+                "wake_ack_post_delay_sec": 0.08,
                 "utterance_silence_sec": 1.4,
                 "utterance_max_sec": 7.5,
             },
@@ -196,7 +196,7 @@ def test_two_phase_recorder_aborts_on_phase1_timeout_and_skips_stt(tmp_path, cap
 
     assert results and results[0].intent == "no_speech_timeout"
     assert voice_posts == []
-    assert any(0.18 <= s <= 0.25 for s in sleeps), f"Expected ~0.20s post-ack echo settle sleep, got {sleeps}"
+    assert any(0.05 <= s <= 0.11 for s in sleeps), f"Expected ~0.08s post-ack echo settle sleep, got {sleeps}"
     assert any("[PiWake] No speech detected after wake ack; skipping STT" in r.message for r in caplog.records)
 
 
@@ -376,3 +376,183 @@ def test_subbrain_passes_en_vad_filter_and_drops_high_no_speech_and_punctuation(
     assert body["transcript"] == ""
     assert body["reply_text"] == ""
     assert ollama_calls["n"] == 0
+
+
+def test_capture_utterance_preserves_8_chunks_640ms_pre_onset_audio(tmp_path):
+    """
+    Verifies Phase-1 rolling pre-onset buffer retains 8 chunks (~640ms @ 80ms/chunk)
+    so a quiet opening word ('What', 'Good', 'Open') is preserved when speech onset
+    crosses the RMS threshold on the second syllable.
+    """
+    from pi_node.intent_handler import PiLocalIntentHandler
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "pi_node": {
+                "utterance_start_timeout_sec": 3.5,
+                "wake_ack_post_delay_sec": 0.08,
+                "utterance_silence_sec": 1.4,
+                "utterance_max_sec": 7.5,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    # 2 early quiet chunks (amps 10, 11) + 8 pre-onset opening-word chunks (amps 101..108, all < 350 RMS)
+    # + 4 loud onset chunks (amp 1500) + 20 trailing silent chunks
+    pre_early = [_make_pcm_chunk(10), _make_pcm_chunk(11)]
+    pre_opening_word = [_make_pcm_chunk(101 + i) for i in range(8)]
+    loud_onset = [_make_pcm_chunk(1500)] * 4
+    trailing_silence = [_make_pcm_chunk(0)] * 20
+
+    fake_stream = _FakeMicStream(pre_early + pre_opening_word + loud_onset + trailing_silence)
+    handler = PiLocalIntentHandler(project_root=str(tmp_path), config_path="config.json")
+    pcm = handler.capture_utterance_pcm(stream_factory=lambda: fake_stream)
+    arr = np.frombuffer(pcm, dtype=np.int16)
+
+    # All 8 pre-onset chunks (640ms) MUST be preserved in order before the onset chunk
+    for i in range(8):
+        expected_amp = 101 + i
+        assert int(np.sum(arr == expected_amp)) == 1280, f"Pre-onset chunk {i} (amp={expected_amp}) was clipped!"
+    # Earlier chunks outside the 8-chunk window should not be included
+    assert int(np.sum(arr == 10)) == 0
+    assert int(np.sum(arr == 11)) == 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What time is it?",
+        "what's the time",
+        "time is it.",
+        "current time",
+        "tell me the time",
+    ],
+)
+def test_subbrain_deterministic_kl_time_fast_path_handles_clipped_and_full_queries(query, monkeypatch, caplog):
+    """
+    Verifies POST /subbrain/voice intercepts full and clipped time queries before Ollama,
+    returns live Asia/Kuala_Lumpur time, never invokes the LLM, and logs the matched `fast_time` route.
+    """
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    from remote_node.sub_brain import create_subbrain_app
+
+    monkeypatch.setenv("SUBBRAIN_TIMEZONE", "Asia/Kuala_Lumpur")
+    llm_calls = {"n": 0}
+    app = create_subbrain_app(
+        llm_fn=lambda _q: (llm_calls.__setitem__("n", llm_calls["n"] + 1) or "LLM SHOULD NOT RUN"),
+        tts_fn=lambda _t: "",
+    )
+    client = TestClient(app)
+
+    expected_now = dt.datetime.now(ZoneInfo("Asia/Kuala_Lumpur"))
+    expected_hour = expected_now.hour % 12 or 12
+    expected_ampm = "AM" if expected_now.hour < 12 else "PM"
+
+    with caplog.at_level(logging.INFO, logger="libra.sub_brain"):
+        resp = client.post("/subbrain/voice", data={"transcript": query})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert llm_calls["n"] == 0, f"Time query {query!r} should never call Ollama!"
+    assert body["fast_path"] is True
+    assert body["route"] == "fast_time"
+    assert f"{expected_hour}:" in body["reply_text"] and expected_ampm in body["reply_text"]
+    assert any("fast_time" in rec.message and query in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Good morning.",
+        "morning.",
+        "good morning libra",
+        "hey libra good morning",
+    ],
+)
+def test_subbrain_good_morning_handles_full_and_clipped_morning_and_pi_executes_wol_and_volume(phrase, tmp_path, caplog):
+    """
+    Verifies:
+      - POST /subbrain/voice intercepts full and clipped 'morning.' BEFORE LLM
+      - Returns KL weather briefing + pi_action {'set_volume_pct': 75, 'wake_pc': True}
+      - Logs transcript and route `good_morning`
+      - PiLocalIntentHandler restores S2816 volume to 75% and fires WoL magic packet on that response
+    """
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient
+    from pi_node.wol import WolResult
+    from remote_node.sub_brain import create_subbrain_app
+
+    llm_calls = {"n": 0}
+    sub_app = create_subbrain_app(
+        default_city="Kuala Lumpur",
+        weather_fn=lambda city="Kuala Lumpur": f"In {city}, it is 29 degrees Celsius and sunny.",
+        llm_fn=lambda _q: (llm_calls.__setitem__("n", llm_calls["n"] + 1) or "LLM SHOULD NOT RUN"),
+        tts_fn=lambda _t: "",
+    )
+    sub_client = TestClient(sub_app)
+
+    with caplog.at_level(logging.INFO, logger="libra.sub_brain"):
+        resp = sub_client.post("/subbrain/voice", data={"transcript": phrase})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert llm_calls["n"] == 0
+    assert body["status"] == "good_morning"
+    assert body["intent"] == "GOOD_MORNING"
+    assert body["route"] == "good_morning"
+    assert "Kuala Lumpur" in body["reply_text"] and "29 degrees" in body["reply_text"]
+    assert body["pi_action"] == {"set_volume_pct": 75, "wake_pc": True}
+    assert any("good_morning" in rec.message and phrase in rec.message for rec in caplog.records)
+
+    # End-to-end PiLocalIntentHandler consuming the exact sub_brain response when PC is asleep
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "pi_node": {
+                "pc_mac": "AA:BB:CC:DD:EE:FF",
+                "pc_base_url": "http://100.64.0.10:8765",
+                "ubuntu_subbrain_url": "http://100.87.162.69:8795",
+                "morning_volume_pct": 75,
+                "default_city": "Kuala Lumpur",
+                "ack_enabled": False,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    class AsleepPcHTTP:
+        def get(self, url, timeout=None):
+            raise ConnectionError("PC asleep")
+
+    class SubBrainAdapterHTTP:
+        def get(self, url, timeout=None):
+            return sub_client.get("/subbrain/health")
+
+        def post(self, url, headers=None, files=None, data=None, timeout=None):
+            return sub_client.post("/subbrain/voice", data={"transcript": phrase})
+
+    vols: List[int] = []
+    wols: List[str] = []
+    spoken: List[str] = []
+    handler = PiLocalIntentHandler(
+        project_root=str(tmp_path),
+        config_path="config.json",
+        pc_handoff=PiPCHandoffClient(project_root=str(tmp_path), config_path="config.json", http_client=AsleepPcHTTP()),
+        subbrain_http=SubBrainAdapterHTTP(),
+        wol_sender=lambda mac, **kw: (wols.append(mac) or WolResult(ok=True, mac=mac, broadcast="255.255.255.255", port=9, packets_sent=3)),
+        volume_setter=lambda pct, **kw: (vols.append(pct) or True),
+        weather_fetcher=lambda city="Kuala Lumpur": f"In {city}, it is 29 degrees Celsius and sunny.",
+        speaker=lambda txt, **kw: (spoken.append(txt) or True),
+        enable_wake_readiness_poll=False,
+    )
+    pcm = _make_pcm_chunk(1000)
+    res = handler.forward_pcm_to_pc(pcm)
+    assert res.handled is True
+    assert res.intent == "macro_good_morning"
+    assert vols == [75]
+    assert wols == ["AA:BB:CC:DD:EE:FF"]
+    assert any("Kuala Lumpur" in s for s in spoken)
+
