@@ -504,7 +504,7 @@ def test_subbrain_good_morning_handles_full_and_clipped_morning_and_pi_executes_
     assert body["intent"] == "GOOD_MORNING"
     assert body["route"] == "good_morning"
     assert "Kuala Lumpur" in body["reply_text"] and "29 degrees" in body["reply_text"]
-    assert body["pi_action"] == {"set_volume_pct": 75, "wake_pc": True}
+    assert body["pi_action"] == {"set_volume_pct": 20, "wake_pc": True}
     assert any("good_morning" in rec.message and phrase in rec.message for rec in caplog.records)
 
     # End-to-end PiLocalIntentHandler consuming the exact sub_brain response when PC is asleep
@@ -515,7 +515,7 @@ def test_subbrain_good_morning_handles_full_and_clipped_morning_and_pi_executes_
                 "pc_mac": "AA:BB:CC:DD:EE:FF",
                 "pc_base_url": "http://100.64.0.10:8765",
                 "ubuntu_subbrain_url": "http://100.87.162.69:8795",
-                "morning_volume_pct": 75,
+                "morning_volume_pct": 20,
                 "default_city": "Kuala Lumpur",
                 "ack_enabled": False,
             }
@@ -552,7 +552,330 @@ def test_subbrain_good_morning_handles_full_and_clipped_morning_and_pi_executes_
     res = handler.forward_pcm_to_pc(pcm)
     assert res.handled is True
     assert res.intent == "macro_good_morning"
-    assert vols == [75]
+    assert vols == [20]
     assert wols == ["AA:BB:CC:DD:EE:FF"]
     assert any("Kuala Lumpur" in s for s in spoken)
+
+
+# ---------------------------------------------------------------------------
+# 3. 20% Default Volume Everywhere + Deterministic Voice Volume Control
+# ---------------------------------------------------------------------------
+
+
+def test_default_and_morning_volume_is_20_everywhere(tmp_path, monkeypatch):
+    """
+    Verifies default/morning speaker volume is 20% (and night is 15%) across:
+      - config.json & DEFAULT_PI_NODE_CONFIG
+      - PiWakeWordService startup volume application
+      - remote_node/sub_brain.py (with SUBBRAIN_MORNING_VOLUME_PCT env override)
+      - web/server.py POST /api/voice good morning & good night defaults
+    """
+    import web.server as srv
+    from core.memory import SemanticMemory
+    from core.wake_arbitrator import reset_arbitration_state
+    from pi_node.intent_handler import DEFAULT_PI_NODE_CONFIG
+    from pi_node.pc_handoff import pcm_to_wav_bytes
+    from pi_node.wakeword_service import PiWakeWordService
+    from remote_node.sub_brain import DEFAULT_MORNING_VOLUME_PCT, create_subbrain_app
+
+    with open(os.path.join(PROJECT_ROOT, "config.json"), "r", encoding="utf-8") as f:
+        root_cfg = json.load(f)
+    pi_cfg = root_cfg["pi_node"]
+    assert pi_cfg["default_volume_pct"] == 20
+    assert pi_cfg["morning_volume_pct"] == 20
+    assert pi_cfg["good_night_volume_pct"] == 15
+    assert pi_cfg["night_volume_pct"] == 15
+
+    assert DEFAULT_PI_NODE_CONFIG["default_volume_pct"] == 20
+    assert DEFAULT_PI_NODE_CONFIG["morning_volume_pct"] == 20
+    assert DEFAULT_PI_NODE_CONFIG["good_night_volume_pct"] == 15
+    assert DEFAULT_PI_NODE_CONFIG["night_volume_pct"] == 15
+    assert DEFAULT_MORNING_VOLUME_PCT == 20
+
+    # PiWakeWordService applies default_volume_pct (20%) to S2816 on startup
+    startup_vols: List[tuple] = []
+    svc = PiWakeWordService(project_root=PROJECT_ROOT, config_path="config.json")
+    assert svc.apply_startup_volume(
+        volume_setter=lambda pct, control="Master", card="S2816": (startup_vols.append((pct, card)) or True)
+    ) is True
+    assert startup_vols == [(20, "S2816")]
+
+    # sub_brain defaults to 20% and respects SUBBRAIN_MORNING_VOLUME_PCT
+    monkeypatch.delenv("SUBBRAIN_MORNING_VOLUME_PCT", raising=False)
+    sub_client = TestClient(
+        create_subbrain_app(
+            weather_fn=lambda city="Kuala Lumpur": f"In {city}, it is 29 degrees.",
+            tts_fn=lambda _t: "",
+        )
+    )
+    r_sub_def = sub_client.post("/subbrain/voice", data={"transcript": "good morning"})
+    assert r_sub_def.status_code == 200
+    assert r_sub_def.json()["pi_action"] == {"set_volume_pct": 20, "wake_pc": True}
+
+    monkeypatch.setenv("SUBBRAIN_MORNING_VOLUME_PCT", "35")
+    r_sub_env = sub_client.post("/subbrain/voice", data={"transcript": "good morning"})
+    assert r_sub_env.json()["pi_action"] == {"set_volume_pct": 35, "wake_pc": True}
+    monkeypatch.delenv("SUBBRAIN_MORNING_VOLUME_PCT", raising=False)
+
+    # web/server.py POST /api/voice defaults to 20% for good morning and 15% for good night when omitted in config
+    reset_arbitration_state()
+    fake_keyring: Dict[Any, Any] = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
+    srv_dir = tmp_path / "srv_vol_def"
+    srv_dir.mkdir()
+    cfg_file = srv_dir / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "web_server": {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "admin_email": "host@libra.local",
+                "access_token": "tok-vol-def",
+            },
+            "google_oauth": {"enabled": False},
+            "pi_node": {"suppress_during_gaming_shield": False},
+        }),
+        encoding="utf-8",
+    )
+
+    state = {"text": "good morning"}
+    mem = SemanticMemory(db_path=str(srv_dir / "voldef.db"))
+    fake_llm = SimpleNamespace(
+        memory=mem,
+        stt=SimpleNamespace(transcribe=lambda _a: state["text"]),
+        tts=None,
+        dispatcher=None,
+        model_manager=None,
+        document_rag=None,
+        vram_governor=None,
+        window_engine=None,
+    )
+    app = srv.create_app(
+        hub=SimpleNamespace(llm=fake_llm, process_command=lambda *a, **k: {"status": "success"}),
+        config_path=str(cfg_file),
+    )
+    monkeypatch.setattr(srv, "synthesize_sentence_wav_b64", lambda _s, _t: "UklGRg==")
+    import pi_node.pc_handoff as pc_handoff_mod
+    monkeypatch.setattr(pc_handoff_mod, "fetch_fast_weather", lambda city="Kuala Lumpur", timeout_sec=3.0: "30C sunny.")
+
+    win_client = TestClient(app)
+    wav = pcm_to_wav_bytes(_make_pcm_chunk(500), sample_rate=16000)
+
+    r_gm = win_client.post(
+        "/api/voice",
+        headers={"Authorization": "Bearer tok-vol-def", "X-Libra-Client": "pi_node"},
+        files={"audio": ("u.wav", wav, "audio/wav")},
+    )
+    assert r_gm.status_code == 200
+    assert r_gm.json()["pi_action"] == {"set_volume_pct": 20}
+
+    state["text"] = "good night"
+    r_gn = win_client.post(
+        "/api/voice",
+        headers={"Authorization": "Bearer tok-vol-def", "X-Libra-Client": "pi_node"},
+        files={"audio": ("u.wav", wav, "audio/wav")},
+    )
+    assert r_gn.status_code == 200
+    assert r_gn.json()["pi_action"] == {"set_volume_pct": 15}
+
+
+@pytest.mark.parametrize(
+    "phrase,expected_pct",
+    [
+        ("set speaker volume to 25%", 25),
+        ("change the volume speaker to 30%", 30),
+        ("change volume to 20 percent", 20),
+        ("speaker volume 15%", 15),
+        ("volume 35", 35),
+        ("mute speaker", 0),
+        ("set speaker volume to 150%", 100),
+    ],
+)
+def test_deterministic_voice_volume_control_awake_and_asleep(phrase, expected_pct, tmp_path, monkeypatch):
+    """
+    Both Windows POST /api/voice (pi_node) and Ubuntu POST /subbrain/voice parse
+    voice volume commands deterministically without calling Ollama and return
+    `route == "set_volume"` + `pi_action.set_volume_pct`.
+    """
+    import web.server as srv
+    from core.memory import SemanticMemory
+    from core.wake_arbitrator import reset_arbitration_state
+    from pi_node.pc_handoff import pcm_to_wav_bytes
+    from remote_node.sub_brain import create_subbrain_app
+
+    # 1. Asleep PC -> Ubuntu Sub-Brain
+    sub_llm_calls = {"n": 0}
+    sub_client = TestClient(
+        create_subbrain_app(
+            llm_fn=lambda _q: (sub_llm_calls.__setitem__("n", sub_llm_calls["n"] + 1) or "LLM SHOULD NOT RUN"),
+            tts_fn=lambda _t: "",
+        )
+    )
+    r_sub = sub_client.post("/subbrain/voice", data={"transcript": phrase})
+    assert r_sub.status_code == 200
+    b_sub = r_sub.json()
+    assert sub_llm_calls["n"] == 0
+    assert b_sub["route"] == "set_volume"
+    assert b_sub["pi_action"]["set_volume_pct"] == expected_pct
+    if expected_pct == 0:
+        assert "muted" in b_sub["reply_text"].lower() or "0 percent" in b_sub["reply_text"].lower()
+    else:
+        assert f"{expected_pct} percent" in b_sub["reply_text"].lower()
+
+    # 2. Awake PC -> Windows POST /api/voice (trusted pi_node)
+    reset_arbitration_state()
+    fake_keyring: Dict[Any, Any] = {}
+    monkeypatch.setattr(srv, "_cm_get_secret", lambda s, k: fake_keyring.get((s, k)))
+    monkeypatch.setattr(srv, "_cm_set_secret", lambda s, k, v: (fake_keyring.__setitem__((s, k), v) or True))
+
+    srv_dir = tmp_path / f"srv_vol_{expected_pct}"
+    srv_dir.mkdir(exist_ok=True)
+    cfg_file = srv_dir / "config.json"
+    cfg_file.write_text(
+        json.dumps({
+            "web_server": {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "admin_email": "host@libra.local",
+                "access_token": "tok-vol-cmd",
+            },
+            "google_oauth": {"enabled": False},
+            "pi_node": {"suppress_during_gaming_shield": False},
+        }),
+        encoding="utf-8",
+    )
+
+    win_llm_calls = {"n": 0}
+    mem = SemanticMemory(db_path=str(srv_dir / "volcmd.db"))
+    fake_llm = SimpleNamespace(
+        memory=mem,
+        stt=SimpleNamespace(transcribe=lambda _a: phrase),
+        tts=None,
+        dispatcher=None,
+        model_manager=None,
+        document_rag=None,
+        vram_governor=None,
+        window_engine=None,
+    )
+    app = srv.create_app(
+        hub=SimpleNamespace(
+            llm=fake_llm,
+            process_command=lambda *a, **k: (win_llm_calls.__setitem__("n", win_llm_calls["n"] + 1) or {"status": "success"}),
+        ),
+        config_path=str(cfg_file),
+    )
+    monkeypatch.setattr(srv, "synthesize_sentence_wav_b64", lambda _s, _t: "UklGRg==")
+    win_client = TestClient(app)
+    wav = pcm_to_wav_bytes(_make_pcm_chunk(500), sample_rate=16000)
+
+    r_win = win_client.post(
+        "/api/voice",
+        headers={"Authorization": "Bearer tok-vol-cmd", "X-Libra-Client": "pi_node"},
+        files={"audio": ("u.wav", wav, "audio/wav")},
+    )
+    assert r_win.status_code == 200
+    b_win = r_win.json()
+    assert win_llm_calls["n"] == 0
+    assert b_win["action"] == "set_volume"
+    assert b_win["route"] == "set_volume"
+    assert b_win["pi_action"]["set_volume_pct"] == expected_pct
+
+
+def test_pi_intent_handler_applies_volume_before_speaking_confirmation(tmp_path):
+    """
+    For `set_volume` responses from BOTH Windows (/api/voice) and Ubuntu Sub-Brain (/subbrain/voice),
+    PiLocalIntentHandler MUST apply `pi_action.set_volume_pct` strictly BEFORE playing confirmation audio
+    so the confirmation itself speaks at the newly requested volume.
+    """
+    import base64
+    from pi_node.intent_handler import PiLocalIntentHandler
+    from pi_node.pc_handoff import PiPCHandoffClient, pcm_to_wav_bytes
+
+    pi_dir = tmp_path / "pi_vol_order"
+    pi_dir.mkdir()
+    (pi_dir / "config.json").write_text(
+        json.dumps({
+            "pi_node": {
+                "pc_base_url": "http://100.64.0.10:8765",
+                "pc_access_token": "tok-123",
+                "ubuntu_subbrain_url": "http://100.87.162.69:8795",
+                "ack_enabled": False,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    pcm = _make_pcm_chunk(600)
+    confirm_wav = pcm_to_wav_bytes(pcm, sample_rate=24000)
+    confirm_b64 = base64.b64encode(confirm_wav).decode("ascii")
+
+    # Case 1: Awake Windows PC returns set_volume
+    class AwakeVolHTTP:
+        def get(self, url, timeout=0.5):
+            return SimpleNamespace(status_code=200, json=lambda: {"status": "ok"})
+
+        def post(self, url, **kw):
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "status": "success",
+                    "transcribed_text": "change the volume speaker to 25%",
+                    "reply_text": "Speaker volume set to 25 percent.",
+                    "action": "set_volume",
+                    "route": "set_volume",
+                    "audio_base64": confirm_b64,
+                    "pi_action": {"set_volume_pct": 25, "apply_before_playback": True},
+                },
+            )
+
+    order_awake: List[Any] = []
+    handler_awake = PiLocalIntentHandler(
+        project_root=str(pi_dir),
+        pc_handoff=PiPCHandoffClient(project_root=str(pi_dir), http_client=AwakeVolHTTP()),
+        volume_setter=lambda pct, **kw: (order_awake.append(("volume", pct)) or True),
+        kokoro_player=lambda w: (order_awake.append(("audio", len(w))) or True),
+        speaker=lambda txt, **kw: (order_awake.append(("speak", txt)) or True),
+    )
+    res_awake = handler_awake.forward_pcm_to_pc(pcm)
+    assert res_awake.ok is True
+    assert order_awake == [("volume", 25), ("audio", len(confirm_wav))]
+
+    # Case 2: Asleep PC -> Ubuntu Sub-Brain returns set_volume
+    class AsleepHTTP:
+        def get(self, url, timeout=0.5):
+            raise ConnectionError("PC asleep")
+
+    class SubVolHTTP:
+        def get(self, url, timeout=1.0):
+            return SimpleNamespace(status_code=200, json=lambda: {"status": "ok"})
+
+        def post(self, url, **kw):
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "status": "success",
+                    "intent": "SET_VOLUME",
+                    "route": "set_volume",
+                    "transcript": "set volume to 30 percent",
+                    "reply_text": "Speaker volume set to 30 percent.",
+                    "audio_base64": confirm_b64,
+                    "pi_action": {"set_volume_pct": 30, "apply_before_playback": True},
+                },
+            )
+
+    order_asleep: List[Any] = []
+    handler_asleep = PiLocalIntentHandler(
+        project_root=str(pi_dir),
+        pc_handoff=PiPCHandoffClient(project_root=str(pi_dir), http_client=AsleepHTTP()),
+        subbrain_http=SubVolHTTP(),
+        volume_setter=lambda pct, **kw: (order_asleep.append(("volume", pct)) or True),
+        kokoro_player=lambda w: (order_asleep.append(("audio", len(w))) or True),
+        speaker=lambda txt, **kw: (order_asleep.append(("speak", txt)) or True),
+    )
+    res_asleep = handler_asleep.forward_pcm_to_pc(pcm)
+    assert res_asleep.ok is True
+    assert order_asleep == [("volume", 30), ("audio", len(confirm_wav))]
+
 

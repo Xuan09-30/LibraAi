@@ -164,12 +164,41 @@ class PiWakeWordService:
 
         return triggered_event
 
+    def apply_startup_volume(self, *, volume_setter: Optional[Callable[..., bool]] = None) -> bool:
+        """Applies `pi_node.default_volume_pct` (default 20%) to the S2816 speaker on startup."""
+        from core.config_manager import load_section
+        from pi_node.wol import set_alsa_volume
+
+        pi_cfg = load_section(
+            "pi_node",
+            defaults={
+                "default_volume_pct": 20,
+                "alsa_mixer_control": "Master",
+                "alsa_card": "S2816",
+            },
+            project_root=self.project_root,
+            config_path=self.config_path,
+        )
+        raw_vol = pi_cfg.get("default_volume_pct")
+        vol_pct = max(0, min(100, int(raw_vol if raw_vol is not None else 20)))
+        mixer_ctl = str(pi_cfg.get("alsa_mixer_control") or "Master").strip()
+        alsa_card = str(pi_cfg.get("alsa_card") or "S2816").strip()
+        setter = volume_setter or set_alsa_volume
+        try:
+            ok = bool(setter(vol_pct, control=mixer_ctl, card=alsa_card))
+            logger.info(f"[PiWakeWord] Applied startup speaker volume={vol_pct}% (card={alsa_card}, ok={ok})")
+            return ok
+        except Exception as exc:
+            logger.warning(f"[PiWakeWord] Failed to apply startup speaker volume={vol_pct}%: {exc}")
+            return False
+
     def stop(self):
         """Signals the audio loop to exit cleanly."""
         self._stop_event.set()
 
     def run_forever(self) -> int:
         """Opens the microphone stream and runs until `stop()` / SIGTERM / SIGINT."""
+        self.apply_startup_volume()
         res = self.load_model()
         if res.model is None:
             logger.error(f"[PiWakeWord] Failed to load wake-word model: {res.error}")

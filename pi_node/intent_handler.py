@@ -47,8 +47,10 @@ DEFAULT_PI_NODE_CONFIG: Dict[str, Any] = {
     "ubuntu_health_timeout_sec": 1.0,
     "piper_model": "en_US-amy-medium",
     "piper_http_url": "",
-    "good_night_volume_pct": 25,
-    "morning_volume_pct": 75,
+    "default_volume_pct": 20,
+    "night_volume_pct": 15,
+    "good_night_volume_pct": 15,
+    "morning_volume_pct": 20,
     "morning_app": "",
     "good_morning_app": "",
     "alsa_mixer_control": "Master",
@@ -311,8 +313,18 @@ class PiLocalIntentHandler:
     def trigger_good_night_macro(self, *, transcript: str = "good night") -> IntentResult:
         """Phase 2B.4: Sleeps the Windows PC via trusted /api/system/sleep and lowers Pi ALSA volume."""
         cfg = self.load_config()
-        raw_vol = cfg.get("good_night_volume_pct")
-        vol_pct = int(raw_vol if raw_vol is not None else 25)
+        raw_user_cfg = load_section(
+            "pi_node",
+            defaults={},
+            project_root=self.project_root,
+            config_path=self.config_path,
+        )
+        raw_vol = raw_user_cfg.get("night_volume_pct")
+        if raw_vol is None:
+            raw_vol = raw_user_cfg.get("good_night_volume_pct")
+        if raw_vol is None:
+            raw_vol = cfg.get("night_volume_pct", 15)
+        vol_pct = int(raw_vol if raw_vol is not None else 15)
         sleep_res = self.pc_handoff.sleep_pc() if (self.pc_handoff and self.pc_handoff.is_configured()) else {"ok": False}
         self._set_volume_safe(vol_pct, cfg)
         if sleep_res.get("ok"):
@@ -341,8 +353,12 @@ class PiLocalIntentHandler:
     ) -> IntentResult:
         """Phase 2B.4: Restores Pi ALSA volume, wakes Windows PC via WoL, speaks fast Open-Meteo weather, and launches morning app."""
         cfg = self.load_config()
-        raw_vol = volume_override if volume_override is not None else cfg.get("morning_volume_pct")
-        morning_vol = int(raw_vol if raw_vol is not None else 75)
+        raw_vol = volume_override
+        if raw_vol is None:
+            raw_vol = cfg.get("morning_volume_pct")
+        if raw_vol is None:
+            raw_vol = cfg.get("default_volume_pct")
+        morning_vol = int(raw_vol if raw_vol is not None else 20)
         self._set_volume_safe(morning_vol, cfg)
 
         city = str(cfg.get("default_city") or "Kuala Lumpur").strip()
@@ -571,6 +587,9 @@ class PiLocalIntentHandler:
             audio_b64 = str(payload.get("audio_base64") or "").strip()
             if not reply and not audio_b64:
                 return None
+
+            if sub_pi_action and "set_volume_pct" in sub_pi_action:
+                self._apply_pi_action(sub_pi_action, cfg)
 
             mode = self._play_kokoro_audio_b64(audio_b64) if audio_b64 else "fallback_local"
             if mode == "fallback_local" and reply:
@@ -938,6 +957,13 @@ class PiLocalIntentHandler:
             if fwd.session_id:
                 self._session_id = fwd.session_id
             reply = fwd.reply_text or "Done."
+            pi_action_payload = getattr(fwd, "pi_action", None)
+            apply_before = bool(
+                fwd.action == "set_volume"
+                or (isinstance(pi_action_payload, dict) and pi_action_payload.get("apply_before_playback"))
+            )
+            if apply_before:
+                self._apply_pi_action(pi_action_payload, cfg)
             playback_mode = self._play_kokoro_audio_b64(fwd.audio_base64)
             if playback_mode == "fallback_local":
                 self._speak_safe_cfg(reply, cfg)
@@ -946,7 +972,8 @@ class PiLocalIntentHandler:
                 playback_label = "PC Kokoro (aplay timeout; no local fallback) [backend=remote_wav]"
             else:
                 playback_label = "PC Kokoro (aplay) [backend=remote_wav]"
-            self._apply_pi_action(getattr(fwd, "pi_action", None), cfg)
+            if not apply_before:
+                self._apply_pi_action(pi_action_payload, cfg)
             logger.info(
                 f"[PiIntent] PC voice handoff | transcribed={fwd.transcribed_text!r} | "
                 f"playback={playback_label}"

@@ -146,6 +146,51 @@ _CAPTURE_CONTROL_RE = re.compile(
 _SCONTROL_NAME_RE = re.compile(r"Simple mixer control '([^']+)'")
 _PLAYBACK_CONTROL_PRIORITY = ("PCM", "Speaker", "Headphone", "Master")
 
+_VOLUME_EXCLUDE_RE = re.compile(r"\b(?:timer|alarm|reminder|weather|temperature|degrees|minute|minutes|second|seconds|hour|hours)\b", re.IGNORECASE)
+_MUTE_SPEAKER_RE = re.compile(
+    r"\b(?:mute(?:\s+(?:the|my|pi))?\s+(?:speaker|volume|audio|sound)|(?:speaker|volume)\s+mute)\b",
+    re.IGNORECASE,
+)
+_VOLUME_SET_RE = re.compile(
+    r"(?:\b(?:set|change|turn|adjust|put|make|keep)\b.{0,30}\b(?:volume|speaker)\b.{0,20}?\b(\d{1,3})\s*(?:%|percent)?\b)"
+    r"|(?:\b(?:speaker\s+volume|volume\s+speaker|volume)\b(?:\s+(?:to|at|level))?\s+(\d{1,3})\s*(?:%|percent)?\b)",
+    re.IGNORECASE,
+)
+
+
+def parse_speaker_volume_command(transcript: str) -> Optional[int]:
+    """
+    Deterministically parses natural Pi speaker volume commands without calling an LLM.
+    Examples:
+      - 'set speaker volume to 25%' -> 25
+      - 'change the volume speaker to 30%' -> 30
+      - 'change volume to 20 percent' -> 20
+      - 'speaker volume 15%' -> 15
+      - 'volume 35' -> 35
+      - 'mute speaker' -> 0
+    Clamps 0/'mute' to 0, 1..4 to 5, and >100 to 100. Returns None if not a volume command.
+    """
+    clean = str(transcript or "").strip()
+    if not clean or _VOLUME_EXCLUDE_RE.search(clean):
+        return None
+    if _MUTE_SPEAKER_RE.search(clean):
+        return 0
+    m = _VOLUME_SET_RE.search(clean)
+    if not m:
+        return None
+    raw_num = m.group(1) or m.group(2)
+    if raw_num is None:
+        return None
+    try:
+        val = int(raw_num)
+    except ValueError:
+        return None
+    if val <= 0:
+        return 0
+    if val < 5:
+        return 5
+    return min(100, val)
+
 
 def _is_capture_control(name: str) -> bool:
     clean = str(name or "").strip()

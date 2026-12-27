@@ -4659,12 +4659,43 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
         # Trusted Pi 4 bedside macro fast-paths (awake Windows PC):
         # Must remain strictly gated by `is_trusted_pi_node` so untrusted callers never trigger sleep/app launch.
         if is_trusted_pi_node:
+            from pi_node.wol import parse_speaker_volume_command
+            parsed_vol_pct = parse_speaker_volume_command(transcribed_text)
+            if parsed_vol_pct is not None:
+                reply_text = (
+                    "Speaker volume muted."
+                    if parsed_vol_pct == 0
+                    else f"Speaker volume set to {parsed_vol_pct} percent."
+                )
+                audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
+                if not audio_b64:
+                    logger.warning("[PiSetVolume] Kokoro TTS returned empty audio_base64; Pi will fall back to local TTS.")
+                logger.info(
+                    f"[PiSetVolume] Intercepted awake-PC speaker volume command | transcript={transcribed_text!r} | "
+                    f"route=set_volume | set_volume_pct={parsed_vol_pct} | audio_b64_len={len(audio_b64 or '')}"
+                )
+                return JSONResponse({
+                    "status": "success",
+                    "transcribed_text": transcribed_text,
+                    "reply_text": reply_text,
+                    "action": "set_volume",
+                    "route": "set_volume",
+                    "session_id": sid,
+                    "client_scope": scope,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "audio_base64": audio_b64 or "",
+                    "tts_unavailable": not bool(audio_b64),
+                    "pi_action": {"set_volume_pct": parsed_vol_pct, "apply_before_playback": True},
+                })
+
             if re.search(r"\bgood\s*night\b|\bgoodnight\b|\bgoing\s+to\s+sleep\b|\bbedtime\s+mode\b", transcribed_text, re.IGNORECASE):
                 pi_cfg = _cm_load_merged_config(config_path=config_path).get("pi_node", {})
                 if not isinstance(pi_cfg, dict):
                     pi_cfg = {}
-                raw_gn_vol = pi_cfg.get("good_night_volume_pct")
-                gn_vol = max(0, min(100, int(raw_gn_vol if raw_gn_vol is not None else 25)))
+                raw_gn_vol = pi_cfg.get("night_volume_pct")
+                if raw_gn_vol is None:
+                    raw_gn_vol = pi_cfg.get("good_night_volume_pct")
+                gn_vol = max(0, min(100, int(raw_gn_vol if raw_gn_vol is not None else 15)))
                 reply_text = "Good night. Putting your PC to sleep now."
                 audio_b64 = await asyncio.to_thread(synthesize_sentence_wav_b64, supervisor, reply_text)
                 if not audio_b64:
@@ -4700,7 +4731,9 @@ def create_app(hub: Optional[Any] = None, config_path: str = "config.json") -> F
                 if not isinstance(pi_cfg, dict):
                     pi_cfg = {}
                 raw_gm_vol = pi_cfg.get("morning_volume_pct")
-                gm_vol = max(0, min(100, int(raw_gm_vol if raw_gm_vol is not None else 75)))
+                if raw_gm_vol is None:
+                    raw_gm_vol = pi_cfg.get("default_volume_pct")
+                gm_vol = max(0, min(100, int(raw_gm_vol if raw_gm_vol is not None else 20)))
                 morning_app = str(pi_cfg.get("morning_app") or pi_cfg.get("good_morning_app") or "").strip()
                 city = str(pi_cfg.get("default_city") or "Kuala Lumpur").strip()
 

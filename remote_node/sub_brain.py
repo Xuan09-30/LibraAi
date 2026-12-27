@@ -35,6 +35,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.responses import JSONResponse
 
 from pi_node.pc_handoff import fetch_fast_weather
+from pi_node.wol import parse_speaker_volume_command
 
 logger = logging.getLogger("libra.sub_brain")
 
@@ -45,7 +46,7 @@ DEFAULT_CITY = "Kuala Lumpur"
 DEFAULT_WHISPER_LANGUAGE = "en"
 DEFAULT_MAX_NO_SPEECH_PROB = 0.75
 DEFAULT_TIMEZONE = "Asia/Kuala_Lumpur"
-DEFAULT_MORNING_VOLUME_PCT = 75
+DEFAULT_MORNING_VOLUME_PCT = 20
 
 _THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
@@ -148,6 +149,8 @@ def classify_subbrain_intent(transcript: str) -> str:
         return "SIMPLE_QA"
     if _match_good_morning(clean):
         return "GOOD_MORNING"
+    if parse_speaker_volume_command(clean) is not None:
+        return "SET_VOLUME"
     if _DESKTOP_CONTROL_RE.search(clean):
         return "REQUIRES_DESKTOP"
     if _MAIN_BRAIN_RE.search(clean):
@@ -411,6 +414,27 @@ def create_subbrain_app(
                 "pi_action": {"set_volume_pct": morning_vol, "wake_pc": True},
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             })
+
+        if intent_class == "SET_VOLUME":
+            vol_pct = parse_speaker_volume_command(text)
+            if vol_pct is not None:
+                reply = "Speaker volume muted." if vol_pct == 0 else f"Speaker volume set to {vol_pct} percent."
+                audio_b64 = tts_callable(reply)
+                logger.info("[SubBrain] transcript=%r | route=set_volume | intent=SET_VOLUME | pct=%d", text, vol_pct)
+                return JSONResponse({
+                    "status": "success",
+                    "intent": "SET_VOLUME",
+                    "intent_class": "SET_VOLUME",
+                    "route": "set_volume",
+                    "fast_path": True,
+                    "requires_desktop": False,
+                    "transcript": text,
+                    "transcribed_text": text,
+                    "reply_text": reply,
+                    "audio_base64": audio_b64,
+                    "pi_action": {"set_volume_pct": vol_pct, "apply_before_playback": True},
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                })
 
         if intent_class == "REQUIRES_DESKTOP":
             logger.info("[SubBrain] transcript=%r | route=requires_desktop | intent=REQUIRES_DESKTOP", text)
